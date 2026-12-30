@@ -32,7 +32,7 @@ permissions:
 
 jobs:
   plan:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
@@ -60,7 +60,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.skip == 'false'
     name: Go / ${{ matrix.database }} / ${{ matrix.cluster }} / 1 of 1
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -79,7 +79,9 @@ jobs:
         run: |
           mkdir results
           date +%s > results/start
-          python3 -m venv "$RUNNER_TEMP/bench"
+          # Use the hosted runner's cached Python 3.12 even when Ubuntu's default changes.
+          python_bin=$(find "$RUNNER_TOOL_CACHE/Python" -path '*/3.12.*/x64/bin/python3.12' | sort -V | tail -1)
+          "${python_bin:-python3.12}" -m venv "$RUNNER_TEMP/bench"
           source "$RUNNER_TEMP/bench/bin/activate"
           echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
           python -m pip install --only-binary=:all: --no-deps -r requirements.txt
@@ -105,7 +107,7 @@ jobs:
   report:
     needs: [plan, test]
     if: always() && needs.plan.result == 'success' && needs.plan.outputs.skip == 'false'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7.0.1

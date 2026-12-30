@@ -1,4 +1,4 @@
-# GitHub-hosted Ubuntu 24.04, Python 3.12. Includes transitive dependencies.
+# GitHub-hosted Ubuntu, Python 3.12. Includes transitive dependencies.
 pytest==8.4.2
 httpx==0.28.1
 playwright==1.55.0
