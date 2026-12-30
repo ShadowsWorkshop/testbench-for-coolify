@@ -1,0 +1,123 @@
+# Coolify test plan
+
+Checkboxes track verification. Phase 1 has eight implemented cases in [Core](tests/test_core.py) and [Deployment](tests/test_deployment.py). Check an item only after the case runs in GitHub Actions and the report shows the expected result for each applicable profile. Keep the ID when a test moves to another file or shard.
+
+Run shared Go cases on **both PostgreSQL and SQLite**. A profile name always refers to Coolify's own database. Use synthetic data and a clean browser context for each case. Use the API for setup where helpful, but perform the action under test through the specified interface.
+
+## Phase 1
+
+The first run has two clusters on each database. Run the same cases in both profiles. API paths below use the `/api/v1` prefix unless an absolute path already starts with `/api/`.
+
+### Setup for every shard
+
+- [ ] Check the pulled image against the planned digest and verify the requested database profile. Fail if SQLite silently starts with PostgreSQL or Redis as a dependency.
+- [ ] Wait for `GET /api/health`. Check migration, seeder and initialization results. Confirm the seeded account can obtain an API token, then read `GET /version` and `GET /teams/current`.
+- [ ] Give each case a unique resource name and record its UUIDs. If setup fails, report the failed step once and mark dependent cases as blocked.
+
+### Core
+
+- [ ] **CORE-01 · Smoke · Sign-in.** Open `/login`, sign in as the seeded owner and reach the dashboard at `/`. Open `/projects`, reload and confirm the selected team remains visible. Sign out and confirm the protected page returns to sign-in.
+- [ ] **CORE-02 · Smoke · Project round trip.** Create a project through the Svelte form. Find it once in `GET /projects`. Rename it with `PATCH /projects/{uuid}`, reload the dashboard project list and search for the new name. Delete it through the UI and verify it disappears from the API list.
+- [ ] **CORE-03 · Standard · Environments.** Create a project through `POST /projects`. Expect HTTP 201, a UUID and one `production` environment. Add `Staging` and look it up by `staging` and by UUID. Rename it, confirm its UUID is unchanged and remove it. Verify only the original `production` environment remains.
+- [ ] **CORE-04 · Standard · Validation.** Leave the required project name blank. Confirm the form blocks submission and the project count stays unchanged. Correct the name and submit successfully. Send a separate API request with only a description. Expect HTTP 422, a name error and no extra project.
+- [ ] **CORE-05 · Standard · API access.** Confirm the version endpoint requires authentication. Use a read-only token to list projects and check that a project change is refused. Verify the original project still has its old name.
+
+### Deployment
+
+Use a tiny HTTP application from a pinned fixture image. The response must include only a known, non-sensitive test value such as `TEST_MARKER`. Generate a different value for each deployment so a stale container cannot pass the check.
+
+- [ ] **DEP-01 · Smoke · Real deployment.** Run the complete sequence below as one case.
+  1. Confirm the worker is ready. Find the seeded server and its destination. Request `POST /servers/{uuid}/validate` and wait for a usable server.
+  2. Create a project and environment. Create a Docker image application with `POST /applications/dockerimage`. Set the marker with `POST /applications/{uuid}/envs`.
+  3. Send `POST /deploy` with the application UUID. Match the returned `resource_uuid` and capture its `deployment_uuid`. A queued response alone cannot pass this case.
+  4. Follow `GET /deployments/{uuid}` until success, failure or the deadline. Check that the dashboard shows the same deployment and its logs.
+  5. Request the application from the runner. Require HTTP 200 and the exact marker. Delete the application and verify its container and endpoint disappear.
+- [ ] **DEP-02 · Standard · Redeploy.** Start a separate application with marker A. Edit its runtime variable through the dashboard and deploy again. Require a new deployment ID and marker B. Restart the application and confirm B remains.
+- [ ] **DEP-03 · Standard · Failure recovery.** Deploy a fixture with a deliberate build error. Check the deployment details and dashboard for a failed status and the known error. Fix the fixture, deploy again and verify the worker serves the new marker.
+
+### Prove the workflow
+
+- [ ] The first scheduled run starts four jobs on one digest. A second check of the same completed digest skips the matrix. A new digest starts all four jobs.
+- [ ] Manually select `DEP-01` and SQLite on an unchanged digest. Only the SQLite deployment job runs. An unknown ID fails during planning.
+- [ ] In a disposable workflow test, simulate an assertion failure in one shard. The other three finish, the summary names the failed step and the overall run fails.
+- [ ] Simulate a missing result file. The summary identifies the missing shard and the next scheduled check can retry that digest.
+- [ ] Inspect public output with synthetic credentials. Confirm that logs, screenshots and any retained trace contain no credentials or session data.
+- [ ] Record startup, case, cleanup and total times. Identify the slowest shard before increasing parallelism.
+
+## Phase 2
+
+Add cases by feature. Keep the first two clusters until timings justify a split. Start with standard coverage. Put recovery tests, disruptive changes and expensive builds in the full suite.
+
+### Dashboard and teams
+
+- [ ] **UI-01** · Switch the projects page between grid and table. Search, sort and page through a known set. Confirm the same project opens in both views.
+- [ ] **UI-02** · Open a project, environment and resource from the dashboard and from the canvas. Check that both routes show the same names, counts and resource state after a change.
+- [ ] **UI-03** · Invite a fixture account through the local mail service, accept the invitation and switch teams. Confirm each team sees its own projects and the selected team survives reload.
+- [ ] **UI-04** · Change a member's role and verify the permitted dashboard actions and API responses for that role. Remove the member and confirm the team list updates.
+- [ ] **UI-05** · Test registration on a separate unseeded instance. Complete first-run setup. Exercise password reset through the local mail service and sign in with the new password.
+- [ ] **UI-06** · Create and revoke a token on the API tokens page. Verify the token works before revocation and fails afterwards. Keep token values out of recordings.
+- [ ] **UI-07** · Navigate between two deployments in the resource history. Verify the URL, selected row and log content change together. Reload a direct link to the older deployment.
+- [ ] **UI-08** · Change a setting, discard it and reload. Repeat with Save. Verify only the saved value persists. Repeat in a narrow browser viewport.
+
+### Applications and deployment queue
+
+- [ ] **APP-01** · Create an application through the Docker image form. Paste a full reference, check the parsed fields and verify that a tag and digest cannot both be submitted.
+- [ ] **APP-02** · Deploy an inline Dockerfile and a multi-container Compose fixture. Check the HTTP response and communication between the Compose services.
+- [ ] **APP-03** · Build a small repository from a local Git fixture with Railpack and, where supported, Nixpacks. Verify the served commit marker after a second push.
+- [ ] **APP-04** · Upload a static site archive, replace it and check that new files appear and removed files no longer resolve.
+- [ ] **APP-05** · Deploy two revisions, roll back to the earlier image and check its marker. Stop, start and restart it while observing the endpoint and status.
+- [ ] **APP-06** · Queue two deployments with one available slot. Cancel the waiting deployment with `POST /deployments/{uuid}/cancel`. Verify it never replaces the running revision and the next deployment can proceed.
+- [ ] **APP-07** · Deploy two tagged applications together. Check both markers and confirm an untagged application keeps its previous revision.
+- [ ] **APP-08** · Set a shared variable for a project and reference it from one environment. Change the value, redeploy and check expansion. Confirm another project's value is unchanged.
+- [ ] **APP-09** · Run a scheduled task on demand. Check its execution record, completion state and exactly one observable effect in the test workload.
+
+### Go workers and persistence
+
+- [ ] **GO-01** · Compare Settings → Workers with `GET /workers`. Pause and resume a worker in an isolated job. Confirm queued work waits and then completes once.
+- [ ] **GO-02** · Change worker slots and check the reported capacity. Induce a controlled failed job, inspect its entry and retry it after removing the cause.
+- [ ] **GO-03** · Create projects with mixed case, punctuation and Unicode. Verify filtered lists, ordering and stored values after restarting Coolify. Compare the two database profiles by logical record.
+- [ ] **GO-04** · Submit independent project changes while a deployment runs. Check all writes and the deployment result after completion. Report database lock errors separately.
+- [ ] **GO-05** · On SQLite, take a consistent backup with `coolify db:dump`. Change a project, restore with `coolify db:restore` and restart. Check the earlier value, then run a fresh deployment. Do not expect queued jobs or cached entries in the backup.
+- [ ] **GO-06** · On SQLite, attempt to restore a damaged fixture backup. Confirm the command refuses it and the original project data remains readable.
+- [ ] **GO-07** · Create two environments in a project. Give the second the first environment's UUID as its name. Look up the first by UUID and verify the API returns the first environment. Check that the second remains accessible by its own UUID.
+
+### Databases and one-click services
+
+- [ ] **DB-01** · Deploy PostgreSQL, MySQL and Redis as separate workloads. Write a marker with each native client, restart the resource and read the marker back.
+- [ ] **DB-02** · Back up a deployed PostgreSQL database to local S3-compatible storage. Verify the object, import into a clean database and compare the rows.
+- [ ] **DB-03** · Test a database import failure with a malformed fixture. Confirm that both the activity record and dashboard report the failure and a valid import can follow.
+- [ ] **SVC-01** · Pick Umami in the one-click service UI. Check that its own PostgreSQL service becomes healthy and Umami answers `/api/heartbeat`. Repeat with SQLite as Coolify's database.
+- [ ] **SVC-02** · Check Umami's application and database entries through `/services/{uuid}/applications` and `/services/{uuid}/databases`. Restart the service and confirm its data persists. Delete it with its disposable storage and verify cleanup.
+
+Keep the one-click selection small. Add a template only when it exercises behavior the current fixtures miss.
+
+### Infrastructure and external services
+
+- [ ] **INF-01** · Add a second disposable SSH target. Validate it, create a destination and deploy to it. Check that the workload runs only on the selected target.
+- [ ] **INF-02** · Route two test hostnames through the proxy using runner-local name resolution. Restart the proxy, verify each marker and remove one route without affecting the other.
+- [ ] **INF-03** · Attach a persistent volume, write a marker and redeploy. Check the marker and the configured storage path in the UI.
+- [ ] **INT-01** · Point email notifications at a local SMTP sink. Trigger a deployment failure and check the captured recipient, resource and outcome. No email leaves the runner.
+- [ ] **INT-02** · Simulate a Git provider push for a tracked branch and an unrelated branch. Confirm only the tracked branch deploys. Use fixture repositories and identities.
+- [ ] **INT-03** · Make the local storage service temporarily unavailable. Verify the backup reports failure. Restore the service and confirm a new backup succeeds.
+
+## Phase 3
+
+- [ ] **REF-01** · Run shared project, environment and deployment cases against PHP `4.7.13` and Go on PostgreSQL. Compare user-visible outcomes. Normalize generated IDs, timestamps and hostnames. Record intentional differences, including Go-only worker controls.
+- [ ] **REF-02** · When the upgrade path is supported, populate PHP with projects, variables, a team and a running fixture. Upgrade a disposable copy to Go on PostgreSQL. Confirm sign-in, record counts, variable expansion and a new deployment.
+- [ ] **REF-03** · For each confirmed regression, retain the smallest reproducing case, its affected image digest and expected behavior. Verify it on the fixed image and keep it in the appropriate suite.
+
+The reviewed installer accepts SQLite for a fresh installation and refuses a change of database on an existing instance. An in-place PostgreSQL-to-SQLite conversion is outside this plan until Coolify supports it.
+
+## Source references
+
+These paths refer to the Coolify `laravel-go` snapshot at `91b7f5c5cc97fc48dc5e9c9b29f6179af5083918`. They explain the planned checks. The running image digest identifies the actual build under test.
+
+| Area | Files in Coolify |
+| --- | --- |
+| Image selection and startup | `.github/workflows/go-image.yaml`, `backend/README.md`, `scripts/install.sh`, `docker-compose.sqlite.yml` |
+| Seeding, tokens and recovery | `backend/internal/operator/seed.go`, `token.go` and `database.go` in the same directory |
+| API and web routes | `backend/routes/api.go`, `backend/routes/webhooks.go`, `backend/routes/web/web.go`, `backend/bootstrap/web/routes.json` |
+| Project and environment rules | `backend/handlers/api/projects/writer.go`, `validation.go` and `environment.go` in the same directory |
+| Dashboard | `resources/js/inertia/pages/` under `Auth`, `Project`, `Resource`, `Settings`, `Server` and `Team` |
+| Deployment | `backend/handlers/api/deployments/deploy.go`, `backend/internal/deployqueue/queue.go`, `resources/js/inertia/components/resource-create/DockerImage.svelte` |
+| Databases and services | `backend/internal/databases/engines.go`, `templates/compose/umami.yaml` |

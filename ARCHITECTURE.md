@@ -1,0 +1,95 @@
+# Testbench architecture
+
+The [first milestone](TEST-PLAN.md#phase-1) uses one GitHub Actions workflow with three stages. Only the middle stage needs a Coolify instance.
+
+## Run selection
+
+| Stage | Jobs | Output |
+| --- | --- | --- |
+| Plan | 1 | Immutable image reference, selected cases and expected shards, or a reason to skip |
+| Test | 4 initially | One result file per shard and diagnostics for failures |
+| Report | 1 | Actions summary, overall outcome and a record of completed scheduled checks |
+
+Use one workflow concurrency group for scheduled and manual runs. Keep the active run alive. Limit the test matrix to 16 concurrent jobs with `fail-fast: false`. This leaves four of the requested 20 slots available to other work when the matrix is full. Other workflows can still affect queue time.
+
+### Scheduled runs
+
+1. Check `ghcr.io/coollabsio/coolify:go` twice daily, at 00:17 and 12:17 UTC (`17 0,12 * * *`).
+2. Resolve the tag once. Pass the same `ghcr.io/coollabsio/coolify@sha256:…` reference to every shard. Record the source revision when available. The Go publisher also produces `go-<commit>` tags.
+3. Read the most recent completed scheduled check record from this workflow's default-branch artifacts. Compare its digest with the resolved digest. On a match, write the skip reason and start no runners for tests.
+4. If the digest changed or the record is missing or expired, run `standard` on both databases. Fail visibly if the registry cannot resolve the image.
+5. Write a new record only when all planned cases have results. A completed run with assertion failures counts as tested and remains red. A cancelled run, setup failure, timeout with missing results or incomplete report must leave the image eligible for another check.
+
+The record contains the digest, testbench revision, run ID and outcome. The planner reads the digest from the artifact name. A skipped run leaves the previous record in place. This design needs no repository writes. After a testbench-only change, use a manual run to test the same image again.
+
+### Manual runs
+
+Accept only a tag or SHA-256 digest in the fixed Coolify image repository. Validate each input before building the matrix. Do not interpolate input into shell commands. Manual runs bypass the digest check and never update the scheduled record.
+
+Select the suite and cluster, then split the matching cases across the selected databases. An exact test ID overrides the suite and selects its own cluster. Reject unknown IDs, conflicting filters and empty selections. Phase 1 supports Go images. Add PHP with its own startup procedure in phase 3 and reject PHP with SQLite.
+
+| Suite | Selection | Initial wall-clock goal |
+| --- | --- | --- |
+| `smoke` | Startup, sign-in and one working deployment | 3–5 minutes |
+| `standard` | Smoke plus routine regression cases | 10–15 minutes |
+| `full` | Standard plus slow, disruptive and recovery cases | 20–30 minutes |
+
+These are planning targets. Measure before setting time limits. All three suites can share the same cases until the larger sets exist.
+
+## Clusters and shards
+
+A **cluster** groups related scenarios. A **shard** runs a subset of one cluster in one job. Keep each complete user workflow in one shard. Use readable job names such as `Go / SQLite / Deployment / 1 of 2`.
+
+| Phase 1 cluster | PostgreSQL | SQLite |
+| --- | --- | --- |
+| Core | 1 of 1 | 1 of 1 |
+| Deployment | 1 of 1 | 1 of 1 |
+
+Start with one shard per cluster and database. Run cases in sequence inside each shard. Each case creates its own data and must work alone. A single-case run must include its setup and cleanup.
+
+Record setup, test and cleanup times separately. When a cluster delays the run, split the slowest scenarios across shards. Later, assign the longest measured cases first to the shard with the lowest total time. Use the same assignment for both databases and a stable ID order for ties. Compare time saved with the cost of starting another instance.
+
+## Inside one test job
+
+1. **Prepare the runner.** Use a fresh GitHub-hosted Linux runner. Install pinned Python test dependencies there. Install Chromium only for browser cases. Start only the local service fixtures this shard needs.
+2. **Start Coolify.** Use a reviewed production Compose configuration with the resolved image digest. Generate fresh credentials and storage per job. Disable automatic updates. Keep the dashboard, API and test workloads on the runner's private network.
+3. **Seed the instance.** Set `ROOT_USERNAME`, `ROOT_USER_EMAIL` and `ROOT_USER_PASSWORD` before startup. Let Go run its production migrations, seeder and initialization. Use `coolify api:token` with explicit abilities for cases that need the API. This command also enables the API.
+4. **Check readiness.** Wait for `/api/health`, inspect migration, seeder and initialization logs for failures, then verify authenticated `GET /api/v1/version` and the seeded team. Check worker readiness before deploying. The server can accept requests while initialization is incomplete.
+5. **Prepare deployment jobs.** The seeded localhost server uses an ephemeral SSH key restricted to the runner's Coolify bridge network. Check the server and destination through Coolify. Build the marker application and push it to a registry bound to the runner's loopback interface. Read the deployed container's address from Docker and check its HTTP response from the runner.
+6. **Run and observe.** Use bounded waits for specific states. Stop polling on a terminal failure and retain the last observed state. Never rerun a failed assertion automatically.
+7. **Finish.** Collect safe evidence before cleanup. Remove only resources owned by the case. Save results even when a test fails. The runner and all remaining containers are disposable.
+
+### Installation profiles
+
+| Profile | Go configuration | Evidence |
+| --- | --- | --- |
+| PostgreSQL | `DB_CONNECTION=pgsql` with PostgreSQL and Redis | Both services are ready and Coolify can persist and read a project. |
+| SQLite | `DB_CONNECTION=sqlite` with the production SQLite Compose override | Coolify uses its mounted SQLite directory. No PostgreSQL or Redis service backs Coolify. |
+
+SQLite stores application data, the queue and the cache in separate files. A successful project write proves little about job execution. Each profile must also complete a deployment. A workload such as Umami can have its own PostgreSQL container in either profile.
+
+## Test code
+
+Use Python with pytest for discovery and fixtures, HTTPX for API calls and Playwright for browser workflows. Keep workflow YAML focused on job selection and runner setup.
+
+| Location | Responsibility |
+| --- | --- |
+| `.github/workflows/` | Schedule, manual inputs, job matrix and report |
+| `ci/` | Run selection, Compose profiles, startup, diagnostics and result comparison |
+| `tests/bench.py` and `tests/conftest.py` | API client, browser fixtures, waits and per-case results |
+| `tests/test_<cluster>.py` | Scenarios grouped by feature with stable IDs. Suite membership is in `ci/plan.py`. |
+| `fixtures/` | Small test workloads and local substitutes for external services |
+
+Keep expected outcomes in the tests. Use shared helpers for repeated steps. Prefer browser roles and labels. Exercise dashboard-only actions through the browser. Verify a deployment with an independent HTTP request. Simulate external APIs such as SMTP delivery, S3 storage and Git hosting on the runner. Keep Coolify, its database, the worker and Docker real.
+
+The local `source/` directory is read-only reference material. Exclude it from commits, workflow inputs and artifacts. The published testbench must work without either local checkout.
+
+## Results and public logs
+
+The report job runs even when a shard fails. Compare the plan with the received results. Mark missing, duplicate or unexpected cases as report errors. Show setup failures separately from product assertions. A skipped case needs a reason and cannot count as a pass.
+
+Group results by cluster, then show PostgreSQL and SQLite side by side. Include test ID, elapsed time, failed step, expected and actual result, and a link to the job. Record the digest and testbench revision so a manual run can reproduce the failure.
+
+Use fresh synthetic data and minimal workflow permissions. Mask generated credentials before any output. Publish only selected, sanitized log lines and screenshots. Browser traces can contain request bodies, cookies and page content. Withhold any trace or file that cannot be made safe for a public repository. Never upload environment files, browser profiles, database dumps or raw headers.
+
+Use the GitHub Actions summary and run artifacts for reporting. No separate site is planned.
