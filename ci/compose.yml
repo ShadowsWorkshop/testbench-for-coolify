@@ -1,0 +1,53 @@
+services:
+  coolify:
+    image: ghcr.io/coollabsio/coolify@${DIGEST:?}
+    container_name: coolify
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    env_file: /data/coolify/source/.env
+    ports:
+      - "127.0.0.1:8000:8080"
+      - "127.0.0.1:6001:6001"
+    volumes:
+      - /data/coolify/source/.env:/var/www/html/.env:ro
+      - /data/coolify/ssh:/var/www/html/storage/app/ssh
+      - /data/coolify/applications:/var/www/html/storage/app/applications
+      - /data/coolify/databases:/var/www/html/storage/app/databases
+      - /data/coolify/services:/var/www/html/storage/app/services
+      - /data/coolify/backups:/var/www/html/storage/app/backups
+      - /data/coolify/images:/var/www/html/storage/app/images
+      - /data/coolify/sqlite:/var/www/html/storage/app/sqlite
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/api/health && curl -fsS http://127.0.0.1:6001/up"]
+      interval: 3s
+      timeout: 3s
+      retries: 60
+
+  postgres:
+    profiles: [postgres]
+    image: postgres:15.15-alpine
+    container_name: coolify-db
+    environment:
+      POSTGRES_USER: coolify
+      POSTGRES_DB: coolify
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "coolify"]
+      interval: 2s
+      retries: 30
+
+  redis:
+    profiles: [postgres]
+    image: redis:7.4.7-alpine
+    container_name: coolify-redis
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD}"]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 30
+
+networks:
+  default:
+    name: coolify
+    external: true

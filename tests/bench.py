@@ -1,0 +1,101 @@
+import os
+import re
+import secrets
+import subprocess
+import time
+
+import httpx
+
+BASE = "http://127.0.0.1:8000"
+EMAIL = "bench@example.com"
+
+
+class CheckFailed(AssertionError):
+    """Only use messages safe for a public report."""
+
+
+def check(condition, message):
+    if not condition:
+        raise CheckFailed(message)
+
+
+def wait(probe, expected, timeout=60):
+    end = time.monotonic() + timeout
+    while True:
+        value = probe()
+        if value:
+            return value
+        if time.monotonic() >= end:
+            raise CheckFailed(f"Expected {expected} within {timeout}s. Still unavailable")
+        time.sleep(2)
+
+
+def name():
+    return "bench-" + secrets.token_hex(6)
+
+
+def docker(*args, logs=False):
+    return subprocess.check_output(
+        ["docker", *args], text=True, timeout=30,
+        stderr=subprocess.STDOUT if logs else subprocess.DEVNULL,
+    ).strip()
+
+
+def token(abilities):
+    output = docker("exec", "coolify", "coolify", "api:token", name(),
+                    "--abilities=" + abilities, "--days=1")
+    value = output.splitlines()[-1]
+    check(re.fullmatch(r"[0-9]+\|\S+", value), "No API token returned")
+    return value
+
+
+class Bench:
+    def __init__(self):
+        self.step = "Check production startup"
+        self.http = httpx.Client(base_url=BASE + "/api/v1/", timeout=20, trust_env=False)
+        self.server = None
+
+    def start(self):
+        def ready():
+            logs = docker("logs", "coolify", logs=True)
+            for index in (1, 2, 3):
+                check(f"Step {index} of 3 failed" not in logs, f"Go startup step {index} failed")
+            return all(f"Step {n} of 3 is complete" in logs for n in (1, 2, 3))
+
+        wait(ready, "three successful Go startup steps", 180)
+        self.step = "Enable API for seeded owner"
+        self.http.headers["Authorization"] = "Bearer " + token("root")
+        check(self.api("GET", "version"), "Empty version response")
+        self.team = self.api("GET", "teams/current")["name"]
+        check(self.team == "Root Team", "Unexpected seed team")
+        if os.environ["CLUSTER"] == "deployment":
+            self.prepare_server()
+
+    def prepare_server(self):
+        self.step = "Wait for a worker and validate localhost"
+        wait(lambda: any(n["state"] == "running" for n in self.api("GET", "workers")["nodes"] or []),
+             "a running worker")
+        server = next(s for s in self.api("GET", "servers") if s["name"] == "localhost")
+        self.server = server["uuid"]
+        route = "servers/" + self.server
+        self.api("POST", route + "/validate", 201, {})
+
+        def usable():
+            settings = self.api("GET", route)["settings"]
+            return settings["is_usable"] and settings["is_reachable"]
+
+        wait(usable, "a reachable Docker host")
+        check(self.api("GET", route + "/destinations"), "Missing Docker destination")
+
+    def api(self, method, path, status=200, data=None, *, bearer=None):
+        headers = {} if bearer is None else {"Authorization": "Bearer " + bearer}
+        response = self.http.request(method, path, json=data, headers=headers)
+        check(response.status_code == status,
+              f"{method} {path.split('/')[0]} expected HTTP {status}, got {response.status_code}")
+        if path == "version":
+            return response.text.strip()
+        return response.json() if response.content else None
+
+    def project(self):
+        self.step = "Create project"
+        return self.api("POST", "projects", 201, {"name": name()})["uuid"]

@@ -1,0 +1,130 @@
+name: Test Coolify
+on:
+  schedule:
+    - cron: '17 0,12 * * *'
+  workflow_dispatch:
+    inputs:
+      image:
+        description: Go image tag or sha256 digest
+        default: go
+        required: true
+      database:
+        type: choice
+        options: [both, postgres, sqlite]
+        default: both
+      suite:
+        type: choice
+        options: [standard, smoke, full]
+        default: standard
+      cluster:
+        type: choice
+        options: [all, core, deployment]
+        default: all
+      test_id:
+        description: Optional case ID (overrides suite)
+
+concurrency:
+  group: coolify-testbench
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      digest: ${{ steps.plan.outputs.digest }}
+      skip: ${{ steps.plan.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check testbench and case selection
+        run: |
+          python3 -m compileall -q ci tests
+          python3 -m unittest discover -s ci
+      - name: Resolve Coolify image and select cases
+        id: plan
+        env:
+          INPUTS: ${{ toJSON(inputs) }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 ci/plan.py
+
+  test:
+    needs: plan
+    if: needs.plan.outputs.skip == 'false'
+    name: Go / ${{ matrix.database }} / ${{ matrix.cluster }} / 1 of 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 16
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      DATABASE: ${{ matrix.database }}
+      CLUSTER: ${{ matrix.cluster }}
+      CASES: ${{ join(matrix.cases, ' ') }}
+      DIGEST: ${{ needs.plan.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install test dependencies
+        run: |
+          mkdir results
+          date +%s > results/start
+          python3 -m venv "$RUNNER_TEMP/bench"
+          source "$RUNNER_TEMP/bench/bin/activate"
+          echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
+          python -m pip install --only-binary=:all: --no-deps -r requirements.txt
+          python -m pip check
+          if [[ "$CASES" == *CORE-01* || "$CASES" == *CORE-02* || "$CASES" == *CORE-04* || "$CLUSTER" == deployment ]]; then
+            python -m playwright install --with-deps chromium --only-shell
+          fi
+      - name: Start seeded production instance
+        run: bash ci/start.sh
+      - name: Run selected scenarios
+        run: python -m pytest tests -q --tb=no --disable-warnings
+      - name: Collect safe diagnostics
+        if: always()
+        run: python3 ci/diagnostics.py
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: results-${{ matrix.database }}-${{ matrix.cluster }}
+          path: results/
+          if-no-files-found: error
+          retention-days: 7
+
+  report:
+    needs: [plan, test]
+    if: always() && needs.plan.result == 'success' && needs.plan.outputs.skip == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: results-*
+          path: shards
+      - name: Compare results
+        id: report
+        env:
+          MATRIX: ${{ needs.plan.outputs.matrix }}
+          DIGEST: ${{ needs.plan.outputs.digest }}
+        run: python3 ci/report.py
+      - uses: actions/upload-artifact@v7.0.2
+        if: always() && github.event_name == 'schedule' && !cancelled() && steps.report.outputs.complete == 'true'
+        with:
+          name: checked-go-${{ steps.report.outputs.hash }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: checked.json
+          retention-days: 30
+          if-no-files-found: error

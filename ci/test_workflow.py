@@ -1,0 +1,79 @@
+"""Run on the planner before launching any Coolify jobs."""
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from plan import main, previous_digest, resolve, select
+from report import evaluate
+
+DIGEST = "sha256:" + "a" * 64
+
+
+class WorkflowTests(unittest.TestCase):
+    def test_image_and_completed_record(self):
+        manifest = f"Name: ghcr.io/coollabsio/coolify:go\nDigest:    {DIGEST}\n"
+        with patch("plan.subprocess.check_output", return_value=manifest):
+            self.assertEqual(resolve("go"), DIGEST)
+        marker = dict(name="checked-go-" + DIGEST[7:] + "-42-1", expired=False,
+                      workflow_run={"head_branch": "main"})
+        artifacts = [dict(marker, expired=True), dict(marker, name="results-sqlite-core"), marker]
+        with patch.dict(os.environ, GITHUB_API_URL="https://example.invalid",
+                        GITHUB_REPOSITORY="fixture/test", GH_TOKEN="fixture", GITHUB_REF_NAME="main"):
+            with patch("plan.urlopen", return_value=io.StringIO(json.dumps({"artifacts": artifacts}))):
+                self.assertEqual(previous_digest(), DIGEST)
+
+    def test_matrix(self):
+        jobs = select({})["include"]
+        self.assertEqual(len(jobs), 4)
+        self.assertEqual(sum(len(j["cases"]) for j in jobs), 16)
+        smoke = select({"suite": "smoke"})["include"]
+        self.assertEqual(sum(len(j["cases"]) for j in smoke), 6)
+        one = select(dict(database="sqlite", test_id="DEP-01"))
+        self.assertEqual(one["include"], [dict(database="sqlite", cluster="deployment", cases=["DEP-01"])])
+        with self.assertRaises(ValueError):
+            select(dict(test_id="DEP-01", cluster="core"))
+        with self.assertRaises(ValueError):
+            select(dict(test_id="unknown"))
+        with self.assertRaises(ValueError):
+            resolve("other/repository:go")
+
+    def test_skip_only_completed_schedule(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "GITHUB_OUTPUT": tmp + "/output", "GITHUB_STEP_SUMMARY": tmp + "/summary", "INPUTS": "{}",
+        }), patch("plan.resolve", return_value=DIGEST), patch("plan.previous_digest") as previous:
+            for event, old, skip in [("schedule", DIGEST, True), ("schedule", None, False),
+                                     ("schedule", "older", False), ("workflow_dispatch", DIGEST, False)]:
+                previous.return_value = old
+                os.environ["GITHUB_EVENT_NAME"] = event
+                Path(tmp + "/output").write_text("")
+                main()
+                self.assertIn("skip=" + str(skip).lower(), Path(tmp + "/output").read_text())
+
+    def test_failed_case_and_incomplete_shard(self):
+        matrix = select({})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for job in matrix["include"]:
+                folder = root / f"results-{job['database']}-{job['cluster']}"
+                folder.mkdir()
+                meta = dict(job, digest=DIGEST, elapsed=1)
+                (folder / "job.json").write_text(json.dumps(meta))
+                rows = [dict(id=case, status="passed", seconds=1) for case in job["cases"]]
+                path = folder / "cases.json"
+                path.write_text(json.dumps(rows))
+            self.assertEqual(evaluate(matrix, root, DIGEST)[:2], (True, True))
+            rows[0].update(status="failed", detail="known failure")
+            path.write_text(json.dumps(rows))
+            complete, passed, table = evaluate(matrix, root, DIGEST)
+            self.assertTrue(complete)
+            self.assertFalse(passed)
+            self.assertIn("known failure", table)
+            for invalid in [rows[:-1], rows + rows[:1], [dict(r, status="blocked") for r in rows]]:
+                path.write_text(json.dumps(invalid))
+                self.assertEqual(evaluate(matrix, root, DIGEST)[:2], (False, False))
+            path.unlink()
+            self.assertEqual(evaluate(matrix, root, DIGEST)[:2], (False, False))
