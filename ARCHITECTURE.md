@@ -7,7 +7,7 @@ The [first milestone](TEST-PLAN.md#phase-1) uses one GitHub Actions workflow wit
 | Stage | Jobs | Output |
 | --- | --- | --- |
 | Plan | 1 | Immutable image reference, selected cases and expected shards, or a reason to skip |
-| Test | 4 initially | One result file per shard and diagnostics for failures |
+| Test | 4 smoke or 10 standard | One result file per shard and diagnostics for failures |
 | Report | 1 | Actions summary, overall outcome and a record of completed scheduled checks |
 
 Use one workflow concurrency group for scheduled and manual runs. Keep the active run alive. Limit the test matrix to 16 concurrent jobs with `fail-fast: false`. This leaves four of the requested 20 slots available to other work when the matrix is full. Other workflows can still affect queue time.
@@ -40,12 +40,17 @@ These are planning targets. Measure before setting time limits. All three suites
 
 A **cluster** groups related scenarios. A **shard** runs a subset of one cluster in one job. Keep each complete user workflow in one shard. Use readable job names such as `Go / SQLite / Deployment / 1 of 2`.
 
-| Phase 1 cluster | PostgreSQL | SQLite |
+| Standard cluster | PostgreSQL | SQLite |
 | --- | --- | --- |
 | Core | 1 of 1 | 1 of 1 |
 | Deployment | 1 of 1 | 1 of 1 |
+| Compose | 1 of 1 | 1 of 1 |
+| Databases | 1 of 1 | 1 of 1 |
+| Services | 1 of 1 | 1 of 1 |
 
-Start with one shard per cluster and database. Run cases in sequence inside each shard. Each case creates its own data and must work alone. A single-case run must include its setup and cleanup.
+Smoke selects only Core and Deployment. Each shard runs its cases in sequence. Each case creates its own data and must work alone. A single-case run must include its setup and cleanup.
+
+The database cases record the container start time before requesting a restart. They wait for a different start time and a healthy container before reading the marker through the native client. The service cases also check Coolify's activity result and make a direct HTTP request on the service network.
 
 Record setup, test and cleanup times separately. When a cluster delays the run, split the slowest scenarios across shards. Later, assign the longest measured cases first to the shard with the lowest total time. Use the same assignment for both databases and a stable ID order for ties. Compare time saved with the cost of starting another instance.
 

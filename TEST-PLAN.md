@@ -37,7 +37,7 @@ Use a tiny HTTP application from a pinned fixture image. The response must inclu
 
 ### Prove the workflow
 
-- [ ] The first scheduled run starts four jobs on one digest. A second check of the same completed digest skips the matrix. A new digest starts all four jobs.
+- [ ] The first scheduled run starts ten standard jobs on one digest. A second check of the same completed digest skips the matrix. A new digest starts all ten jobs.
 - [ ] Manually select `DEP-01` and SQLite on an unchanged digest. Only the SQLite deployment job runs. An unknown ID fails during planning.
 - [ ] In a disposable workflow test, simulate an assertion failure in one shard. The other three finish, the summary names the failed step and the overall run fails.
 - [ ] Simulate a missing result file. The summary identifies the missing shard and the next scheduled check can retry that digest.
@@ -46,7 +46,7 @@ Use a tiny HTTP application from a pinned fixture image. The response must inclu
 
 ## Phase 2
 
-Add cases by feature. Keep the first two clusters until timings justify a split. Start with standard coverage. Put recovery tests, disruptive changes and expensive builds in the full suite.
+The standard suite adds [Compose](tests/test_compose.py), [databases](tests/test_databases.py) and [services](tests/test_services.py). Each cluster runs once per profile. Put disruptive changes and expensive builds in the full suite.
 
 ### Dashboard and teams
 
@@ -62,7 +62,7 @@ Add cases by feature. Keep the first two clusters until timings justify a split.
 ### Applications and deployment queue
 
 - [ ] **APP-01** · Create an application through the Docker image form. Paste a full reference, check the parsed fields and verify that a tag and digest cannot both be submitted.
-- [ ] **APP-02** · Deploy an inline Dockerfile and a multi-container Compose fixture. Check the HTTP response and communication between the Compose services.
+- [ ] **APP-02** · Deploy a two-container Compose fixture. Request the gateway and check that it returns the unique marker from the origin. DEP-03 covers an inline Dockerfile.
 - [ ] **APP-03** · Build a small repository from a local Git fixture with Railpack and, where supported, Nixpacks. Verify the served commit marker after a second push.
 - [ ] **APP-04** · Upload a static site archive, replace it and check that new files appear and removed files no longer resolve.
 - [ ] **APP-05** · Deploy two revisions, roll back to the earlier image and check its marker. Stop, start and restart it while observing the endpoint and status.
@@ -83,9 +83,11 @@ Add cases by feature. Keep the first two clusters until timings justify a split.
 
 ### Databases and one-click services
 
-- [ ] **DB-01** · Deploy PostgreSQL, MySQL and Redis as separate workloads. Write a marker with each native client, restart the resource and read the marker back.
+- [ ] **DB-01** · Deploy PostgreSQL. Write a row with `psql`, restart through Coolify and verify the row.
 - [ ] **DB-02** · Back up a deployed PostgreSQL database to local S3-compatible storage. Verify the object, import into a clean database and compare the rows.
 - [ ] **DB-03** · Test a database import failure with a malformed fixture. Confirm that both the activity record and dashboard report the failure and a valid import can follow.
+- [ ] **DB-04** · Deploy MySQL. Write a row with `mysql`, restart through Coolify and verify the row.
+- [ ] **DB-05** · Deploy Redis. Use `redis-cli` to set a key, restart through Coolify and verify its value.
 - [ ] **SVC-01** · Pick Umami in the one-click service UI. Check that its own PostgreSQL service becomes healthy and Umami answers `/api/heartbeat`. Repeat with SQLite as Coolify's database.
 - [ ] **SVC-02** · Check Umami's application and database entries through `/services/{uuid}/applications` and `/services/{uuid}/databases`. Restart the service and confirm its data persists. Delete it with its disposable storage and verify cleanup.
 

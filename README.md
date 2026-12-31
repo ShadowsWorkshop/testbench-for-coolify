@@ -2,7 +2,7 @@
 
 Testbench checks Coolify images from a user's point of view. It signs in through Chromium, uses the public API, deploys real workloads and checks what those workloads serve.
 
-**Status** · Phase 1 is implemented and awaits its first GitHub Actions run. All checks run on disposable GitHub-hosted runners. No local Python, Docker or Coolify setup is required.
+**Status** · Phase 1 passed on both databases. Phase 2 adds Compose, database persistence and Umami. All checks run on disposable GitHub-hosted runners. No local Python, Docker or Coolify setup is required.
 
 ## What we want to catch
 
@@ -27,28 +27,31 @@ The database in this table stores Coolify's own data. Either Go installation can
 | Image | `go` | Use `go`, a `go-<commit>` tag or the `sha256:…` digest from a previous report |
 | Database | `both` | Select `postgres`, `sqlite` or both |
 | Suite | `standard` | Select `smoke`, `standard` or `full` |
-| Cluster | `all` | Select a feature group such as `core` or `deployment` |
+| Cluster | `all` | Select `core`, `deployment`, `compose`, `databases` or `services` |
 | Test ID | Empty | Run one case from the [test plan](TEST-PLAN.md) |
 
 For example, to reproduce a failed deployment on SQLite, select its recorded image digest, choose `sqlite` and enter `DEP-01`. To compare the two databases, keep `both`.
 
 ## First run
 
-Select `smoke` and leave the other inputs at their defaults. This runs sign-in, the project round trip and one deployment on both databases. Then run `standard` for all eight cases per database. The `full` suite has the same coverage until the slower cases are added.
+Select `smoke` and leave the other inputs at their defaults. This runs sign-in, the project round trip and one deployment on both databases. Select `standard` for all 14 cases per database. The `full` suite has the same coverage until the slower cases are added.
 
-Four jobs run in parallel. Each gets its own seeded production instance.
+Smoke uses four parallel test jobs. Standard uses ten. Each gets its own seeded production instance.
 
 | Cluster | PostgreSQL | SQLite | What proves it works |
 | --- | --- | --- | --- |
 | Core | 1 job | 1 job | A user signs in, changes a project and sees the same data through the API and dashboard. |
 | Deployment | 1 job | 1 job | Coolify deploys a test application. An HTTP request returns the value set for this run. |
+| Compose | 1 job | 1 job | A gateway retrieves the expected value from another container by service name. |
+| Databases | 1 job | 1 job | PostgreSQL, MySQL and Redis each retain a value across a verified restart. |
+| Services | 1 job | 1 job | Umami starts from the dashboard and API, answers its heartbeat and retains data after restart. |
 
 The Actions summary compares both databases by test ID. Open the matching `results-<database>-<cluster>` artifact for timings, selected startup events and failure evidence. A browser failure can include a response timeline and a masked screenshot of the dashboard or project list. The workflow omits raw browser traces, credentials and complete container logs.
 
 ## Roadmap
 
-1. Prove the four jobs work and measure startup and test times.
-2. Expand dashboard coverage, deployment methods, databases, infrastructure and a small selection of one-click services. Start with Umami. Simulate external providers on the runner.
+1. Measure the slowest jobs and split long clusters when that reduces total time.
+2. Expand dashboard coverage, deployment methods, backup and restore, and infrastructure. Simulate external providers on the runner.
 3. Compare shared behavior with PHP, test supported upgrades and balance shards using measured times.
 
 Every confirmed bug gets a regression test that stays in the suite after the fix.
