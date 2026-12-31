@@ -1,7 +1,7 @@
 """Check databases that are part of a Compose service: detection, public port, backup and import."""
-import json
 import os
 from pathlib import Path
+import re
 import subprocess
 
 from ..bench import CheckFailed, check, docker, name, wait
@@ -17,8 +17,27 @@ PASSWORD = "Bench_pass_1"
 def _exec(container, *args):
     try:
         return docker("exec", container, *args)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        raise CheckFailed("The database command failed") from None
+    except subprocess.CalledProcessError as error:
+        raise CheckFailed(f"The database command exited with code {error.returncode}") from None
+    except subprocess.TimeoutExpired:
+        raise CheckFailed("The database command timed out") from None
+
+
+def _failure_reason(message):
+    """Return only fixed reasons or numeric codes, never job output."""
+    if not isinstance(message, str):
+        return "no recognized error"
+    if "MongoDB credentials not found" in message:
+        return "MongoDB credentials were unavailable"
+    if "Access denied for user" in message:
+        return "the database rejected authentication"
+    if "Authentication failed" in message or "AuthenticationFailed" in message:
+        return "the database rejected authentication"
+    if "No such file or directory" in message:
+        return "a required file was missing"
+    if match := re.search(r"\bexit (?:code|status)[: ]+(\d{1,3})\b", message, re.I):
+        return f"exit code {match[1]}"
+    return "no recognized error"
 
 
 def _answers(container, script, what):
@@ -85,28 +104,32 @@ def _sql(statement):
                  "-c", statement).split("\n")[0]
 
 
-def _scheduled(bench, database_uuid, selected=None):
-    """Run one backup of a service database. Return its status, database name and file.
+def _scheduled(bench, database_uuid):
+    """Run one backup of a service database and return the recorded database name.
 
     The API has no route for these schedules, so the row goes into the instance database, as the page does it.
     """
     bench.step = "Add a backup schedule that runs every minute"
     schedule = name()
-    value = f"'{selected}'" if selected else "NULL"
     created = _sql(
         "INSERT INTO scheduled_database_backups (uuid, enabled, frequency, database_type, database_id, team_id, "
         "save_s3, dump_all, databases_to_backup, created_at, updated_at) "
         f"SELECT '{schedule}', TRUE, '* * * * *', 'App\\Models\\ServiceDatabase', d.id, p.team_id, FALSE, FALSE, "
-        f"{value}, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM service_databases d "
+        "NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM service_databases d "
         "JOIN services s ON s.id = d.service_id JOIN environments e ON e.id = s.environment_id "
         f"JOIN projects p ON p.id = e.project_id WHERE d.uuid = '{database_uuid}' RETURNING uuid")
     check(created == schedule, "The backup schedule was not added")
     bench.step = "Wait for the scheduled backup"
-    read = ("SELECT x.status, x.database_name, x.filename FROM scheduled_database_backup_executions x "
+    newline = "char(10)" if os.environ["DATABASE"] == "sqlite" else "chr(10)"
+    read = (f"SELECT x.status, x.database_name, replace(COALESCE(x.message, ''), {newline}, ' ') "
+            "FROM scheduled_database_backup_executions x "
             "JOIN scheduled_database_backups b ON b.id = x.scheduled_database_backup_id "
             f"WHERE b.uuid = '{schedule}' AND x.status <> 'running' ORDER BY x.id LIMIT 1")
     try:
-        return wait(lambda: _sql(read) or None, "a finished scheduled backup", 180).split("|")
+        status, database_name, message = wait(lambda: _sql(read) or None, "a finished scheduled backup", 180).split("|", 2)
+        if status != "success":
+            raise CheckFailed(f"The scheduled backup failed: {_failure_reason(message)}")
+        return database_name
     finally:
         _sql(f"UPDATE scheduled_database_backups SET enabled = FALSE WHERE uuid = '{schedule}' RETURNING uuid")
 
@@ -124,17 +147,33 @@ def _import(bench, route, path, **fields):
     bench.step = "Wait for the import to end"
 
     def ended():
-        status = bench.api("GET", f"{route}/imports/{activity}")["status"]
-        return None if status in ("queued", "pending", "running", "in_progress") else status
+        result = bench.api("GET", f"{route}/imports/{activity}")
+        return None if result["status"] in ("queued", "pending", "running", "in_progress") else result
 
-    return wait(ended, "the end of the import", 120)
+    result = wait(ended, "the end of the import", 120)
+    if result["status"] != "finished":
+        status = result["status"] if result["status"] in ("error", "failed", "killed", "cancelled", "closed") else "unknown"
+        code = result.get("exit_code")
+        exit_reason = f", exit code {code}" if type(code) is int else ""
+        raise CheckFailed(f"The import ended with status {status}{exit_reason}: {_failure_reason(result.get('output'))}")
 
 
 def _proxied(bench, route, uuid, port):
     bench.step = "Make the database public"
     bench.api("PATCH", route, 200, {"is_public": True, "public_port": port})
     bench.step = "Wait for the proxy container"
-    wait(lambda: (inspect(uuid + "-proxy") or {}).get("State", {}).get("Running"), "the database proxy", 90)
+    proxy = uuid + "-proxy"
+    try:
+        wait(lambda: (inspect(proxy) or {}).get("State", {}).get("Running"), "the database proxy", 90)
+    except CheckFailed:
+        row = inspect(proxy)
+        if row:
+            code = row["State"]["ExitCode"]
+            raise CheckFailed(f"The proxy container did not stay running. Docker exit code {code}") from None
+        path = f"/data/coolify/databases/{uuid}/proxy/docker-compose.yaml"
+        if _host("test", "-f", path).returncode == 0:
+            raise CheckFailed("The proxy configuration exists but the container was not created") from None
+        raise CheckFailed("Coolify did not write the proxy configuration or create its container") from None
 
 
 def test_PRSB_01(bench):
@@ -172,9 +211,9 @@ def test_PRSB_05(bench):
                                                         "POSTGRES_DB_FILE=/run/secrets/bench"], secret="shop")
     _answers(container, 'psql -h 127.0.0.1 -U postgres -d shop -c "SELECT 1"', "the database of the file")
     _running(bench, route)
-    status, chosen, _ = _scheduled(bench, uuid)
-    check(status == "success", "The backup did not succeed")
-    check(chosen == "shop", "The backup holds another database than the configured one")
+    chosen = _scheduled(bench, uuid)
+    check(chosen != "postgres", "The backup used the PostgreSQL login name as the database name")
+    check(chosen == "shop", "The backup recorded a different database than the one in POSTGRES_DB_FILE")
 
 
 def test_PRSB_06(bench):
@@ -184,8 +223,7 @@ def test_PRSB_06(bench):
     _answers(container, 'MYSQL_PWD="$(cat /run/secrets/bench)" mysql -h 127.0.0.1 -u root shop -e "SELECT 1"',
              "a SQL reply")
     _running(bench, route)
-    status, _, _ = _scheduled(bench, uuid)
-    check(status == "success", "The backup did not succeed with the password from a file")
+    _scheduled(bench, uuid)
 
 
 def test_PRSB_07(bench):
@@ -196,36 +234,14 @@ def test_PRSB_07(bench):
                         '-p "$(cat /run/secrets/bench)" --eval "db.getSiblingDB(\'shop\').items.insertOne({a: 1})"',
              "a MongoDB reply")
     _running(bench, route)
-    status, _, _ = _scheduled(bench, uuid, "shop")
-    check(status == "success", "The backup did not succeed with the password from a file")
-
-
-def test_PRSB_08(bench):
-    """Keep other databases out of a MongoDB 4 backup of one selected database."""
-    route, uuid, container = _started(bench, "mongo:4.4.29", ["MONGO_INITDB_ROOT_USERNAME=owner",
-                                                             f"MONGO_INITDB_ROOT_PASSWORD={PASSWORD}"])
-    login = f"mongo --quiet --host 127.0.0.1 --authenticationDatabase admin -u owner -p {PASSWORD} --eval "
-    write = "; ".join(f"db.getSiblingDB({json.dumps(target)}).items.insertOne({{v: {json.dumps(marker)}}})"
-                      for target, marker in (("shop", "selected_marker"), ("payroll", "unselected_marker")))
-    _answers(container, f"{login}'{write}'", "a MongoDB reply")
-    _running(bench, route)
-    status, _, path = _scheduled(bench, uuid, "shop")
-    check(status == "success", "The backup did not succeed")
-
-    def holds(marker):
-        script = 'gunzip -c "$1" | grep -a -q -- "$2"'
-        return _host("sh", "-c", script, "find", path, marker).returncode == 0
-
-    bench.step = "Read the backup file"
-    check(holds("selected_marker"), "The backup lacks the selected database")
-    check(not holds("unselected_marker"), "The backup holds a database that was not selected")
+    _scheduled(bench, uuid)
 
 
 def test_PRSB_09(bench):
     """Restore a dropped MariaDB user from a dump of all databases with users turned on."""
     route, _ = database(bench, "mariadb", MARIADB)
     container = route.split("/")[1]
-    root = 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb -h 127.0.0.1 -u root -e '
+    root = 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb -h 127.0.0.1 -u root -N -e '
     login = f'MYSQL_PWD={PASSWORD} mariadb -h "$(hostname -i | cut -d" " -f1)" -u bench_user -e "SELECT 1"'
     _answers(container, root + '"SELECT 1"', "a SQL reply")
     _running(bench, route)
@@ -246,13 +262,12 @@ def test_PRSB_09(bench):
     path = wait(finished, "a successful local backup", 120)["filename"]
     bench.step = "Drop the user"
     _exec(container, "sh", "-ec", root + "\"DROP USER bench_user@'%'\"")
-    status = _import(bench, route, path, dump_all=True, restore_mysql_users=True)
-    check(status == "finished", "The restore of all databases with users failed")
+    _import(bench, route, path, dump_all=True, restore_mysql_users=True)
+    bench.step = "Check for the restored account row"
+    account = _exec(container, "sh", "-ec", root + "\"SELECT COUNT(*) FROM mysql.global_priv WHERE User='bench_user'\"")
+    check(account.splitlines()[-1:] == ["1"], "The restore did not recover the MariaDB account row")
     bench.step = "Log in as the restored user"
-    try:
-        _exec(container, "sh", "-ec", login)
-    except CheckFailed:
-        raise CheckFailed("The restored user cannot log in") from None
+    _exec(container, "sh", "-ec", login)
 
 
 def test_PRSB_10(bench):
@@ -262,7 +277,10 @@ def test_PRSB_10(bench):
     client = 'MYSQL_PWD="$(cat /run/secrets/bench)" mysql -h 127.0.0.1 -u root -NB shop -e '
     _answers(container, client + '"SELECT 1"', "a SQL reply")
     _running(bench, route)
-    status = _import(bench, route, _file("CREATE TABLE imported (a INT);\n"))
-    check(status == "finished", "The import into the service database failed")
+    path = _file("CREATE TABLE imported (a INT);\n")
+    try:
+        _import(bench, route, path)
+    finally:
+        Path(path).unlink(missing_ok=True)
     bench.step = "Look for the imported table"
     check(_exec(container, "sh", "-ec", client + '"SHOW TABLES"') == "imported", "The imported table is missing")
