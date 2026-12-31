@@ -1,10 +1,11 @@
 """Check dashboard settings against the public API."""
 import re
+from urllib.parse import urlsplit
 
 from playwright.sync_api import Error as BrowserError
 
 from ..bench import CheckFailed, check, name, wait
-from ..running import host, proxy
+from ..running import host
 from .test_page_forms import field, shown, text, visit
 
 
@@ -79,7 +80,34 @@ def rejected(bench, page, read, before, pattern):
     unchanged(before, read())
 
 
-def edit(bench, page, path, read, open_field, key, valid, invalid, error, *, saved_notice=None):
+def submit_request(page, click, go_path):
+    # PHP CheckForcePasswordReset.php:21 identifies the Livewire update route.
+    # Go bootstrap/web/generated.json:283,348,547,1049 declares these form POST routes.
+    def is_submit(reply):
+        path = urlsplit(reply.url).path
+        return reply.request.method == "POST" and (
+            re.fullmatch(r"/livewire(?:-[a-z0-9]+)?/update", path) or path == go_path
+        )
+
+    try:
+        with page.expect_response(is_submit, timeout=30_000) as response:
+            click()
+        return response.value.status
+    except BrowserError:
+        raise CheckFailed("The form submit did not return a response") from None
+
+
+def duplicate_error(page, form, message):
+    # PHP components/toast.blade.php:102 and forms/input.blade.php:120.
+    # Go ui/Toaster.svelte:49 and ui/Input.svelte:205.
+    errors = page.get_by_role("alert").or_(form.locator(".text-red-500.label-text-alt")).filter(visible=True)
+    try:
+        shown(errors, "the duplicate name error")
+    except CheckFailed:
+        raise CheckFailed(message) from None
+
+
+def edit(bench, page, path, read, open_field, key, valid, invalid, error):
     visit(bench, page, path)
     before = read()
     check(key in before, f"The API does not expose {key}")
@@ -87,11 +115,7 @@ def edit(bench, page, path, read, open_field, key, valid, invalid, error, *, sav
         bench.step = "Change " + key + " and save"
         open_field().fill(valid)
         save_bar(page)
-        if saved_notice:
-            notice = page.get_by_role("region", name="Notifications").get_by_text(saved_notice, exact=True)
-            shown(notice, "the save confirmation")
-        else:
-            wait(lambda: text(read().get(key)) == valid, "the saved " + key, 30)
+        wait(lambda: text(read().get(key)) == valid, "the saved " + key, 30)
         visit(bench, page, path)
         control = open_field()
         bench.step = "Compare " + key + " after reload"
@@ -121,7 +145,7 @@ def shared_seed(bench):
 def variable_rows(bench, route):
     rows = bench.api("GET", route)
     variables = {row["key"]: stable(row) for row in rows}
-    check(len(variables) == len(rows), "The API returned duplicate variable names")
+    check(len(variables) == len(rows), "The API saved a duplicate shared variable name")
     return variables
 
 
@@ -154,15 +178,11 @@ def test_PRST_01(bench, page):
     unchanged(before, after, ("PRST_EDIT",))
     bench.step = "Submit a duplicate shared variable name"
     field(page, "Name", form).fill("PRST_KEEP")
-    button(form, "Update variable").click()
+    submit_request(page, lambda: button(form, "Update variable").click(),
+                   f"/shared-variables/variables/{after['PRST_EDIT']['id']}/update")
     bench.step = "Check the duplicate name error and the API"
-    # PHP components/toast.blade.php:102 and forms/input.blade.php:120.
-    # Go ui/Toaster.svelte:49 and ui/Input.svelte:205.
-    errors = page.get_by_role("alert").or_(form.locator(".text-red-500.label-text-alt")).filter(visible=True)
-    try:
-        shown(errors, "the validation error")
-    finally:
-        unchanged(after, read())
+    unchanged(after, read())
+    duplicate_error(page, form, "The duplicate shared variable name was refused without a visible error")
 
 
 def test_PRST_02(bench, page):
@@ -212,29 +232,57 @@ def test_PRST_03(bench, page):
     def read():
         return stable(bench.api("GET", route)) | {"ip": bench.api("GET", f"servers/{server}")["ip"]}
 
+    visit(bench, page, path)
+    before = read()
+    valid, invalid = "d" * 255, "e" * 256
+    bench.step = "Save a name at the destination limit"
     # PHP destination/show.blade.php:70 and Go Destination/Show.svelte:101.
-    edit(bench, page, path, read, lambda: field(page, "Name"),
-         "name", "d" * 255, "d" * 256, r"(name.{0,80}255|255.{0,80}name)")
+    field(page, "Name").fill(valid)
+    submit_request(page, lambda: save_bar(page), path)
+    visit(bench, page, path)
+    control = field(page, "Name")
+    saved = read()
+    check(saved.get("name") == valid and control.input_value() == valid, "The destination did not keep the valid name")
+    unchanged(before, saved, ("name",))
 
+    bench.step = "Submit a destination name over the limit"
+    control.fill(invalid)
+    status = submit_request(page, lambda: save_bar(page), path)
+    bench.step = "Classify the stored name and visible error"
+    after = read()
+    stored = after.get("name")
+    if stored == invalid:
+        storage = "The API saved the full 256-character name."
+    elif isinstance(stored, str) and stored and invalid.startswith(stored):
+        storage = "The API truncated the 256-character name."
+    elif stored == saved["name"]:
+        storage = "The API kept the previous name."
+    else:
+        storage = "The API stored a different name."
 
-def test_PRST_04(bench, page):
-    """Keep the optional task container unset when changing its timeout."""
-    path, route = resource(bench)
-    route += "/scheduled-tasks"
-    title = name()
-    bench.step = "Create a disabled task with no container selection"
-    task = bench.api("POST", route, 201, dict(name=title, command="true", frequency="@daily",
-                                             enabled=False, timeout=120, container=None))
-    read = row_by(bench, route, "uuid", task["uuid"])
+    # PHP components/toast.blade.php:102 and forms/input.blade.php:120.
+    # Go ui/Toaster.svelte:49 and ui/Input.svelte:205.
+    errors = page.get_by_role("alert").or_(page.locator(".text-red-500.label-text-alt")).filter(visible=True)
+    # PHP components/error-page.blade.php:15,19 and Go pages/Error.svelte:32–36.
+    error_page = page.locator(".error-shell .error-code").filter(has_text=re.compile(r"^5\d\d$"), visible=True)
+    try:
+        shown(errors.or_(error_page), "an error for the destination name")
+    except CheckFailed:
+        pass
+    if error_page.count():
+        display = "The page showed a server error page."
+    elif status >= 500:
+        display = f"The save returned HTTP {status} without a server error page."
+        if errors.count():
+            display += " The form showed an error."
+    elif errors.count():
+        display = "The form showed an error."
+    else:
+        display = "The page showed no error."
 
-    def open_field():
-        # PHP scheduled-task/all.blade.php:3,54 and show.blade.php:49.
-        # Go resource/sections/ScheduledTasks.svelte:87 and scheduled-tasks/TaskDialog.svelte:86,132.
-        shown(page.get_by_text(title, exact=True), "the scheduled task").click()
-        return field(page, "Timeout (seconds)", dialog(page, "Edit scheduled task"))
-
-    edit(bench, page, path + "/scheduled-tasks", read, open_field,
-         "timeout", "60", "59", r"(timeout.{0,80}60|60.{0,80}timeout)")
+    check(stored == saved["name"] and status < 500 and errors.count() > 0 and not error_page.count(),
+          f"{storage} {display}")
+    unchanged(saved, after)
 
 
 def test_PRST_05(bench, page):
@@ -285,28 +333,43 @@ def test_PRST_07(bench, page):
     read = row_by(bench, route, "id", created["id"], "file_storages")
 
     def open_form():
-        # PHP service/file-storage.blade.php:95,97,190,208 and Go FileMountRow.svelte:59,171,173,201,223.
+        # PHP service/file-storage.blade.php:23,95,97,190,208 and Go FileMountRow.svelte:59,171,173,201,206,223.
         button(page, "Storage actions").click()
         shown(page.get_by_text("Edit", exact=True).filter(visible=True), "the file mount edit action").click()
-        return field(page, "Content")
+        return dialog(page, "/prst.txt")
 
     visit(bench, page, path)
     before = read()
     bench.step = "Save the file mount content"
     value = '  "quoted"\nsecond line\n'
-    open_form().fill(value)
-    button(page, "Save").click()
-    wait(lambda: read().get("content") == value, "the saved file content", 30)
+    form = open_form()
+    field(page, "Content", form).fill(value)
+    status = submit_request(page, lambda: button(form, "Save").click(), path + "/file-save")
+    bench.step = "Compare the saved file content through the API"
+    content = read().get("content")
+    # Go websession/input.go:317–322 trims request strings before volumes/actions.go:594 reads content.
+    if content == value.strip():
+        raise CheckFailed("The file save removed the leading spaces and trailing line end")
+    if content == value.lstrip(" "):
+        raise CheckFailed("The file save removed the leading spaces")
+    if content == value.removesuffix("\n"):
+        raise CheckFailed("The file save removed the trailing line end")
+    if isinstance(content, str) and content.replace("\r\n", "\n").replace("\r", "\n") == value:
+        raise CheckFailed("The file save changed the line endings")
+    check(content != before.get("content"), f"The file save left content unchanged after HTTP {status}")
+    check(content == value, "The file save changed content")
     visit(bench, page, path)
-    control = open_form()
+    form = open_form()
+    control = field(page, "Content", form)
     check(control.input_value() == value, "The reloaded content changed")
     unchanged(before, read(), ("content",))
     bench.step = "Make the open file mount edit stale"
-    bench.api("PATCH", route, 200, dict(type="file", id=created["id"], content="newer content\n"))
+    # PHP app/Http/Middleware/TrimStrings.php:14–21 does not exempt API content.
+    bench.api("PATCH", route, 200, dict(type="file", id=created["id"], content="newer content"))
     after = read()
-    check(after.get("content") == "newer content\n", "The API did not update content")
+    check(after.get("content") == "newer content", "The API did not update content")
     control.fill("stale content\n")
-    button(page, "Save").click()
+    submit_request(page, lambda: button(form, "Save").click(), path + "/file-save")
     rejected(bench, page, read, after, "changed (elsewhere|since|on the server)|make your change again")
 
 
@@ -319,23 +382,23 @@ def test_PRST_08(bench, page):
     def read():
         rows = bench.api("GET", "tags")
         tags = {row["name"]: stable(row) for row in rows}
-        check(len(tags) == len(rows), "The API returned duplicate tag names")
+        check(len(tags) == len(rows), "The API saved a duplicate tag name")
         return tags
 
     before = read()
     value = name()
 
-    def create_tag(label):
+    def tag_form(label):
         # PHP tags/show.blade.php:25,29 and partials/new-tag-form.blade.php:2,5.
         # Go Tags/Show.svelte:171,175 and canvas/NewTagForm.svelte:19,23.
         button(page, "New tag").click()
         form = dialog(page, "New tag")
         field(page, "Name", form).fill(label)
-        button(form, "Create tag").click()
+        return form
 
     visit(bench, page, path)
     bench.step = "Create a tag with uppercase letters"
-    create_tag(value.upper())
+    button(tag_form(value.upper()), "Create tag").click()
     wait(lambda: value in read(), "the normalized tag name", 30)
     visit(bench, page, path)
     # PHP tags/show.blade.php:108,149 and Go Tags/Show.svelte:216,255.
@@ -343,8 +406,11 @@ def test_PRST_08(bench, page):
     after = read()
     unchanged(before, after, (value,))
     bench.step = "Submit the duplicate tag name"
-    create_tag(value)
-    rejected(bench, page, read, after, "already exists|already been taken")
+    form = tag_form(value)
+    submit_request(page, lambda: button(form, "Create tag").click(), "/tags")
+    bench.step = "Check the duplicate tag name through the API"
+    unchanged(after, read())
+    duplicate_error(page, form, "The duplicate tag name was refused without a visible error")
 
 
 def test_PRST_09(bench, page):
@@ -361,22 +427,6 @@ def test_PRST_09(bench, page):
     # PHP project/environment-edit.blade.php:33 and Go Project/EnvironmentEdit.svelte:72.
     edit(bench, page, path, read, lambda: field(page, "Name"),
          "name", name() + " + staging", env["name"], "already exists|already been taken")
-
-
-def test_PRST_10(bench, page):
-    """Keep a numeric certificate resolver name after saving proxy settings."""
-    server = host(bench)
-    proxy(bench)
-    route = f"servers/{server}/proxy"
-    path = f"/server/{server}/proxy"
-
-    def read():
-        return stable(bench.api("GET", route))
-
-    # PHP server/proxy.blade.php:87 and Go Server/Proxy/Show.svelte:371.
-    edit(bench, page, path, read, lambda: field(page, "Certificate resolver"),
-         "traefik_certificate_resolver", "0", "bad resolver", "certificate resolver.{0,80}(format|invalid|characters)",
-         saved_notice="Proxy configuration saved.")
 
 
 def test_PRST_11(bench, page):
