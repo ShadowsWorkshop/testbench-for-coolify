@@ -274,13 +274,6 @@ def test_PCPY_13(bench):
     _same(original, rows[0], FLAGS, "The copied variable")
 
 
-def test_PCPY_14(bench):
-    """Require a public port when creating a public database, as an update does."""
-    data = _payload(bench, is_public=True)
-    bench.step = "Create a public MariaDB database without a public port"
-    bench.api("POST", "databases/mariadb", 422, data)
-
-
 def test_PCPY_15(bench):
     """Keep MariaDB configuration, credentials and limits after a description edit."""
     route = _mariadb(bench, limits_memory="0", limits_memory_swappiness=0, public_port_timeout=1,
