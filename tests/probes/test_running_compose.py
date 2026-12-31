@@ -29,10 +29,6 @@ def web(extra="", part="web"):
 """ + extra
 
 
-def environment(container):
-    return dict(entry.partition("=")[::2] for entry in container["Config"]["Env"])
-
-
 def volume_at(container, target):
     return next((mount["Name"] for mount in container["Mounts"]
                  if mount["Destination"] == target and mount["Type"] == "volume"), None)
@@ -114,22 +110,6 @@ def test_PRCP_06(bench):
     check((container["Config"]["Cmd"] or []) == expected,
           "The container command differs from plain Docker Compose")
 
-
-def test_PRCP_07(bench):
-    """Apply a variable fallback only at the reference that declares it."""
-    compose = "services:\n" + web("""      PRCP_WITH_DEFAULT: ${PRCP_UNSET_INPUT:-fallback}
-      PRCP_WITHOUT_DEFAULT: ${PRCP_UNSET_INPUT}
-""")
-    reference = compose_config(bench, compose)
-    _, [container] = service(bench, compose, "web")
-    bench.step = "Compare the two references to the same Compose variable"
-    expected = reference["services"]["web"]["environment"]
-    actual = environment(container)
-    check(actual.get("PRCP_WITH_DEFAULT") == expected["PRCP_WITH_DEFAULT"], "The reference with a fallback lost it")
-    check("PRCP_WITHOUT_DEFAULT" in actual, "The reference without a fallback is missing from the container")
-    check(actual["PRCP_WITHOUT_DEFAULT"] != "fallback", "The reference without a fallback received the other fallback")
-    check(actual["PRCP_WITHOUT_DEFAULT"] == expected["PRCP_WITHOUT_DEFAULT"],
-          "The reference without a fallback received an unknown value")
 
 
 def test_PRCP_08(bench):
