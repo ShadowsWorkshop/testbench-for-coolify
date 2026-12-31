@@ -57,6 +57,7 @@ KNOWN = {
     "PCPY-10": (13149, ALL, "Two public databases use the same port"),
     "PCPY-04": (13150, ALL, "POST applications expected HTTP 201, got 500"),
     "PPRJ-01": (13151, ALL, "The KeyDB database is missing from the environment details"),
+    "PPRJ-02": (13119, ("php",), "POST projects expected HTTP 409, got 500"),
     "PPRJ-03": (13119, ("php",), "PATCH projects expected HTTP 409, got 500"),
     "PPRJ-04": (13152, ALL, "GET projects expected HTTP 200, got 404"),
     "PPRJ-09": (13153, ALL, "The tagged application is missing from the filtered list"),
@@ -65,6 +66,8 @@ KNOWN = {
     "PCON-02": (13155, ALL, "POST github-apps expected HTTP 201, got 500"),
     "PCON-03": (13155, ALL, "Expected HTTP 200 or 422, got 500"),
     "PCON-12": (13155, ALL, "Expected HTTP 200 or 422, got 500"),
+    # 13113 is the open pull request with the fix.
+    "PCON-13": (13113, ALL, "POST gitlab-apps expected HTTP 201, got 422 for html_url"),
 }
 
 
