@@ -17,7 +17,7 @@ Use one workflow concurrency group for scheduled and manual runs. Keep the activ
 1. Check `ghcr.io/coollabsio/coolify:go` twice daily, at 00:17 and 12:17 UTC (`17 0,12 * * *`).
 2. Resolve the Go tag and PHP `4.8.0-rc.2.20261230.1` once each. Pin every job to the matching digest and record both digests in the report.
 3. Read the most recent completed scheduled check record from this workflow's default-branch artifacts. Compare its digest with the resolved digest. On a match, run the 18 hunt shards with the new run ID as the seed.
-4. If the digest changed or the record is missing or expired, run all 40 jobs in the `hunt` suite. Fail visibly if the registry cannot resolve the image.
+4. If the digest changed or the record is missing or expired, run every job in the `hunt` suite. Fail visibly if the registry cannot resolve the image.
 5. Write a new record only when all planned cases have results. A completed run with assertion failures counts as tested and remains red. A cancelled run, setup failure, timeout with missing results or incomplete report must leave the image eligible for another check.
 
 The record contains the digest, testbench revision, run ID and outcome. The planner reads the digest from the artifact name. This design needs no repository writes. After a testbench-only change, use a manual run to test the same image again.

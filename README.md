@@ -34,7 +34,7 @@ Keep the private identity outside the repository and Actions. A fork needs its o
 
 ## GitHub Actions workflow
 
-**Automatic runs** check the `go` tag at 00:17 and 12:17 UTC with a fresh seed. A new digest or a missing check record starts all 40 test jobs. A matching completed digest starts the 18 hunt jobs. A failed assertion counts as a completed check. Missing or blocked cases leave the run incomplete. Check records expire after 30 days.
+**Automatic runs** check the `go` tag at 00:17 and 12:17 UTC with a fresh seed. A new digest or a missing check record starts every test job. A matching completed digest starts only the hunt jobs. A failed assertion counts as a completed check. Missing or blocked cases leave the run incomplete. Check records expire after 30 days.
 
 **Manual runs** start from **Actions → Functional tests → Run workflow**. The [workflow](.github/workflows/test.yml) always runs the selected checks, even for an unchanged image. Run titles show the suite or case ID, any selected cluster, the database selection and the run number.
 
@@ -51,9 +51,15 @@ For example, to reproduce a failed deployment on SQLite, select its recorded ima
 
 ## Hunt
 
-Select suite `hunt` and leave cluster set to `all` for 338 checks in 40 test jobs, with up to 20 running at once. Select cluster `hunt` alone to run the 228 generated checks in 18 jobs.
+Select suite `hunt` and leave cluster set to `all` for every check, with up to 20 jobs running at once. Select cluster `hunt` alone to run the generated checks and the probes.
 
 The [76 cases](ci/hunt.py) cover projects, environments, Docker images, inline Dockerfiles, application variables and PostgreSQL settings. Go on PostgreSQL, Go on SQLite and PHP on PostgreSQL receive the same inputs. Each case plans six trials with four actions per trial, for 5,472 actions across all profiles. A case stops at its first failure. The report counts attempted actions separately from diagnostic replays and flags differences in saved values, field types and validation results.
+
+### Probes
+
+[tests/probes](tests/probes) holds one test for each suspected bug, found by reading the Coolify source. Each probe checks one behavior on its own resources, so one bug cannot hide another. Probes run in the hunt cluster on all three profiles.
+
+To add one, write a `test_AREA_01(bench)` function with a one-line docstring in a file there. The planner uses the function name as the case ID and the docstring as the title.
 
 ### Known issues
 
