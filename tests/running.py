@@ -1,8 +1,11 @@
 """Start resources on the disposable Docker host and read what Docker really runs."""
 import json
+import os
 import subprocess
 
 import httpx
+
+from ci.security import postgres_query, sqlite_query
 
 from .bench import CheckFailed, check, docker, name, token, wait
 from .deployment import containers, create, deploy, encoded
@@ -110,7 +113,11 @@ def withdrawn(hostname, path="/"):
         code = status(hostname)
         return code in (404, 503) and code == status(name() + ".127.0.0.1.sslip.io")
 
-    wait(unrouted, "the proxy to drop the old route", 45)
+    try:
+        wait(unrouted, "the proxy to drop the old route", 45)
+    except CheckFailed:
+        old, unknown = status(hostname), status(name() + ".127.0.0.1.sslip.io")
+        raise CheckFailed(f"The path without a route answers HTTP {old}, an unknown host HTTP {unknown}") from None
 
 
 def proxy(bench):
@@ -136,3 +143,11 @@ def proxy(bench):
         saved = str(bench.api("GET", route).get("status"))
         saved = saved if saved in ("running", "restarting", "starting", "exited", "error", "None") else "another value"
         raise CheckFailed(f"The proxy did not start after a {action}: {state}. Saved status: {saved}") from None
+
+
+def skipped_start(uuid):
+    """Say if Coolify dropped a start because the lock of the previous start was still held."""
+    sql = ("SELECT count(*) FROM activity_log WHERE description LIKE '%another start of this database is still running%' "
+           f"AND CAST(properties AS TEXT) LIKE '%{uuid}%'")
+    rows = sqlite_query(sql) if os.environ["DATABASE"] == "sqlite" else postgres_query(sql, "coolify")
+    return int(rows[0][0]) > 0

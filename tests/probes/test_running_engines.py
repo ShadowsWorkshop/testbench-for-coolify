@@ -7,7 +7,7 @@ import subprocess
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from ..bench import CheckFailed, check, docker, name, wait
-from ..running import host, inspect, running
+from ..running import host, inspect, running, skipped_start
 
 IMAGES = {
     "mysql": "mysql:8.4.7",
@@ -15,7 +15,7 @@ IMAGES = {
     "mongodb": "mongo:7.0.28",
     "keydb": "eqalpha/keydb:x86_64_v6.3.4",
     "redis": "redis:7.4.7-alpine",
-    "dragonfly": "dragonflydb/dragonfly:v1.26.2",
+    "dragonfly": "docker.dragonflydb.io/dragonflydb/dragonfly:v1.26.2",
     "clickhouse": "clickhouse/clickhouse-server:24.8.4.13",
     "postgresql": "postgres:15.15-alpine",
 }
@@ -47,7 +47,13 @@ def _start(bench, route, container, previous=None):
              "a stopped database", 120)
     bench.step = "Request database start"
     bench.api("POST", route + "/start", 200, {})
-    return running(bench, container, previous)["Id"]
+    try:
+        return running(bench, container, previous)["Id"]
+    except CheckFailed:
+        if not previous:
+            raise
+        check(not skipped_start(container), "Coolify accepted the start after a stop, but its record has a skipped start")
+        raise CheckFailed("Coolify accepted the start after a stop, but no container runs") from None
 
 
 def _command(*args):
@@ -350,7 +356,7 @@ def _mysql_tls(container, parsed, mode):
     return _command("exec", container, "mysql", "--protocol=TCP", "--connect-timeout=3",
                     "-h", parsed.hostname, "-P", str(parsed.port), "-u", unquote(parsed.username or ""),
                     "-p" + unquote(parsed.password or ""), "--ssl-mode=" + mode, "-NBr",
-                    "SHOW SESSION STATUS LIKE 'Ssl_cipher'")
+                    "-e", "SHOW SESSION STATUS LIKE 'Ssl_cipher'")
 
 
 def test_PREN_14(bench):
