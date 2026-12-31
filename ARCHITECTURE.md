@@ -7,7 +7,7 @@ The [first milestone](TEST-PLAN.md#phase-1) uses one GitHub Actions workflow wit
 | Stage | Jobs | Output |
 | --- | --- | --- |
 | Plan | 1 | Immutable image reference, selected cases and expected shards, or a reason to skip |
-| Test | 4 smoke or 10 standard | One result file per shard and diagnostics for failures |
+| Test | 4 smoke or 12 standard | One result file per shard and diagnostics for failures |
 | Report | 1 | Actions summary, overall outcome and a record of completed scheduled checks |
 
 Use one workflow concurrency group for scheduled and manual runs. Keep the active run alive. Limit the test matrix to 16 concurrent jobs with `fail-fast: false`. This leaves four of the requested 20 slots available to other work when the matrix is full. Other workflows can still affect queue time.
@@ -47,8 +47,11 @@ A **cluster** groups related scenarios. A **shard** runs a subset of one cluster
 | Compose | 1 of 1 | 1 of 1 |
 | Databases | 1 of 1 | 1 of 1 |
 | Services | 1 of 1 | 1 of 1 |
+| Runtime | 1 of 1 | 1 of 1 |
 
 Smoke selects only Core and Deployment. Each shard runs its cases in sequence. Each case creates its own data and must work alone. A single-case run must include its setup and cleanup.
+
+The runtime jobs isolate the Coolify restart from the other clusters. They first check concurrent project changes during an active deployment. They then restart the Coolify container and check stored projects through the API and dashboard. A standalone `GO-03` run skips the fixture registry. A standalone `GO-04` run skips Chromium.
 
 The database cases record the container start time before requesting a restart. They wait for a different start time and a healthy container before reading the marker through the native client. The service cases also check Coolify's activity result and make a direct HTTP request on the service network.
 
@@ -56,7 +59,7 @@ Record setup, test and cleanup times separately. When a cluster delays the run, 
 
 ## Inside one test job
 
-1. **Prepare the runner.** Use a fresh GitHub-hosted Linux runner. Install pinned Python test dependencies there. Install Chromium only for browser cases. Start only the local service fixtures this shard needs.
+1. **Prepare the runner.** Use a fresh GitHub-hosted Linux runner. Install pinned Python test dependencies there. Browser jobs install Playwright's Chromium headless shell and check that it launches. Only a failed launch triggers system package installation and a second launch check. Start only the local service fixtures this shard needs.
 2. **Start Coolify.** Use a reviewed production Compose configuration with the resolved image digest. Generate fresh credentials and storage per job. Disable automatic updates. Keep the dashboard, API and test workloads on the runner's private network.
 3. **Seed the instance.** Set `ROOT_USERNAME`, `ROOT_USER_EMAIL` and `ROOT_USER_PASSWORD` before startup. Let Go run its production migrations, seeder and initialization. Use `coolify api:token` with explicit abilities for cases that need the API. This command also enables the API.
 4. **Check readiness.** Wait for `/api/health`, inspect migration, seeder and initialization logs for failures, then verify authenticated `GET /api/v1/version` and the seeded team. Check worker readiness before deploying. The server can accept requests while initialization is incomplete.

@@ -16,28 +16,28 @@ The first run has two clusters on each database. Run the same cases in both prof
 
 ### Core
 
-- [ ] **CORE-01 · Smoke · Sign-in.** Open `/login`, sign in as the seeded owner and reach the dashboard at `/`. Open `/projects`, reload and confirm the selected team remains visible. Sign out and confirm the protected page returns to sign-in.
-- [ ] **CORE-02 · Smoke · Project round trip.** Create a project through the Svelte form. Find it once in `GET /projects`. Rename it with `PATCH /projects/{uuid}`, reload the dashboard project list and search for the new name. Delete it through the UI and verify it disappears from the API list.
-- [ ] **CORE-03 · Standard · Environments.** Create a project through `POST /projects`. Expect HTTP 201, a UUID and one `production` environment. Add `Staging` and look it up by `staging` and by UUID. Rename it, confirm its UUID is unchanged and remove it. Verify only the original `production` environment remains.
-- [ ] **CORE-04 · Standard · Validation.** Leave the required project name blank. Confirm the form blocks submission and the project count stays unchanged. Correct the name and submit successfully. Send a separate API request with only a description. Expect HTTP 422, a name error and no extra project.
-- [ ] **CORE-05 · Standard · API access.** Confirm the version endpoint requires authentication. Use a read-only token to list projects and check that a project change is refused. Verify the original project still has its old name.
+- [x] **CORE-01 · Smoke · Sign-in.** Open `/login`, sign in as the seeded owner and reach the dashboard at `/`. Open `/projects`, reload and confirm the selected team remains visible. Sign out and confirm the protected page returns to sign-in.
+- [x] **CORE-02 · Smoke · Project round trip.** Create a project through the Svelte form. Find it once in `GET /projects`. Rename it with `PATCH /projects/{uuid}`, reload the dashboard project list and search for the new name. Delete it through the UI and verify it disappears from the API list.
+- [x] **CORE-03 · Standard · Environments.** Create a project through `POST /projects`. Expect HTTP 201, a UUID and one `production` environment. Add `Staging` and look it up by `staging` and by UUID. Rename it, confirm its UUID is unchanged and remove it. Verify only the original `production` environment remains.
+- [x] **CORE-04 · Standard · Validation.** Leave the required project name blank. Confirm the form blocks submission and the project count stays unchanged. Correct the name and submit successfully. Send a separate API request with only a description. Expect HTTP 422, a name error and no extra project.
+- [x] **CORE-05 · Standard · API access.** Confirm the version endpoint requires authentication. Use a read-only token to list projects and check that a project change is refused. Verify the original project still has its old name.
 
 ### Deployment
 
 Use a tiny HTTP application from a pinned fixture image. The response must include only a known, non-sensitive test value such as `TEST_MARKER`. Generate a different value for each deployment so a stale container cannot pass the check.
 
-- [ ] **DEP-01 · Smoke · Real deployment.** Run the complete sequence below as one case.
+- [x] **DEP-01 · Smoke · Real deployment.** Run the complete sequence below as one case.
   1. Confirm the worker is ready. Find the seeded server and its destination. Request `POST /servers/{uuid}/validate` and wait for a usable server.
   2. Create a project and environment. Create a Docker image application with `POST /applications/dockerimage`. Set the marker with `POST /applications/{uuid}/envs`.
   3. Send `POST /deploy` with the application UUID. Match the returned `resource_uuid` and capture its `deployment_uuid`. A queued response alone cannot pass this case.
   4. Follow `GET /deployments/{uuid}` until success, failure or the deadline. Check that the dashboard shows the same deployment and its logs.
   5. Request the application from the runner. Require HTTP 200 and the exact marker. Delete the application and verify its container and endpoint disappear.
-- [ ] **DEP-02 · Standard · Redeploy.** Start a separate application with marker A. Edit its runtime variable through the dashboard and deploy again. Require a new deployment ID and marker B. Restart the application and confirm B remains.
-- [ ] **DEP-03 · Standard · Failure recovery.** Deploy a fixture with a deliberate build error. Check the deployment details and dashboard for a failed status and the known error. Fix the fixture, deploy again and verify the worker serves the new marker.
+- [x] **DEP-02 · Standard · Redeploy.** Start a separate application with marker A. Edit its runtime variable through the dashboard and deploy again. Require a new deployment ID and marker B. Restart the application and confirm B remains.
+- [x] **DEP-03 · Standard · Failure recovery.** Deploy a fixture with a deliberate build error. Check the deployment details and dashboard for a failed status and the known error. Fix the fixture, deploy again and verify the worker serves the new marker.
 
 ### Prove the workflow
 
-- [ ] The first scheduled run starts ten standard jobs on one digest. A second check of the same completed digest skips the matrix. A new digest starts all ten jobs.
+- [ ] The first scheduled run starts twelve standard jobs on one digest. A second check of the same completed digest skips the matrix. A new digest starts all twelve jobs.
 - [ ] Manually select `DEP-01` and SQLite on an unchanged digest. Only the SQLite deployment job runs. An unknown ID fails during planning.
 - [ ] In a disposable workflow test, simulate an assertion failure in one shard. The other three finish, the summary names the failed step and the overall run fails.
 - [ ] Simulate a missing result file. The summary identifies the missing shard and the next scheduled check can retry that digest.
@@ -46,7 +46,7 @@ Use a tiny HTTP application from a pinned fixture image. The response must inclu
 
 ## Phase 2
 
-The standard suite adds [Compose](tests/test_compose.py), [databases](tests/test_databases.py) and [services](tests/test_services.py). Each cluster runs once per profile. Put disruptive changes and expensive builds in the full suite.
+The standard suite adds [Compose](tests/test_compose.py), [databases](tests/test_databases.py) and [services](tests/test_services.py). The core cluster also runs [dashboard cases](tests/test_dashboard.py). The [runtime cluster](tests/test_runtime.py) checks concurrent writes and restart persistence in a separate instance. Each cluster runs once per profile.
 
 ### Dashboard and teams
 
@@ -62,7 +62,7 @@ The standard suite adds [Compose](tests/test_compose.py), [databases](tests/test
 ### Applications and deployment queue
 
 - [ ] **APP-01** · Create an application through the Docker image form. Paste a full reference, check the parsed fields and verify that a tag and digest cannot both be submitted.
-- [ ] **APP-02** · Deploy a two-container Compose fixture. Request the gateway and check that it returns the unique marker from the origin. DEP-03 covers an inline Dockerfile.
+- [x] **APP-02** · Deploy a two-container Compose fixture. Request the gateway and check that it returns the unique marker from the origin. DEP-03 covers an inline Dockerfile.
 - [ ] **APP-03** · Build a small repository from a local Git fixture with Railpack and, where supported, Nixpacks. Verify the served commit marker after a second push.
 - [ ] **APP-04** · Upload a static site archive, replace it and check that new files appear and removed files no longer resolve.
 - [ ] **APP-05** · Deploy two revisions, roll back to the earlier image and check its marker. Stop, start and restart it while observing the endpoint and status.
@@ -83,13 +83,13 @@ The standard suite adds [Compose](tests/test_compose.py), [databases](tests/test
 
 ### Databases and one-click services
 
-- [ ] **DB-01** · Deploy PostgreSQL. Write a row with `psql`, restart through Coolify and verify the row.
+- [x] **DB-01** · Deploy PostgreSQL. Write a row with `psql`, restart through Coolify and verify the row.
 - [ ] **DB-02** · Back up a deployed PostgreSQL database to local S3-compatible storage. Verify the object, import into a clean database and compare the rows.
 - [ ] **DB-03** · Test a database import failure with a malformed fixture. Confirm that both the activity record and dashboard report the failure and a valid import can follow.
-- [ ] **DB-04** · Deploy MySQL. Write a row with `mysql`, restart through Coolify and verify the row.
-- [ ] **DB-05** · Deploy Redis. Use `redis-cli` to set a key, restart through Coolify and verify its value.
-- [ ] **SVC-01** · Pick Umami in the one-click service UI. Check that its own PostgreSQL service becomes healthy and Umami answers `/api/heartbeat`. Repeat with SQLite as Coolify's database.
-- [ ] **SVC-02** · Check Umami's application and database entries through `/services/{uuid}/applications` and `/services/{uuid}/databases`. Restart the service and confirm its data persists. Delete it with its disposable storage and verify cleanup.
+- [x] **DB-04** · Deploy MySQL. Write a row with `mysql`, restart through Coolify and verify the row.
+- [x] **DB-05** · Deploy Redis. Use `redis-cli` to set a key, restart through Coolify and verify its value.
+- [x] **SVC-01** · Pick Umami in the one-click service UI. Check that its own PostgreSQL service becomes healthy and Umami answers `/api/heartbeat`. Repeat with SQLite as Coolify's database.
+- [x] **SVC-02** · Check Umami's application and database entries through `/services/{uuid}/applications` and `/services/{uuid}/databases`. Restart the service and confirm its data persists. Delete it with its disposable storage and verify cleanup.
 
 Keep the one-click selection small. Add a template only when it exercises behavior the current fixtures miss.
 
