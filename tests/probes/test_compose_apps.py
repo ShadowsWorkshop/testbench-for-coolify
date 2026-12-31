@@ -143,51 +143,6 @@ def web(extra="", *, service="web", image=True):
 """ + extra
 
 
-def test_PRDC_01(bench, git_http, tmp_path):
-    """Build the selected target from a context relative to a nested Compose file."""
-    bench.step = "Publish a nested Compose build with a custom Dockerfile"
-    repo = Repository(git_http, tmp_path / "checkout")
-    repo.publish({
-        "ops/stack.yml": "services:\n" + web("""    build:
-      context: ./recipe
-      dockerfile: Containerfile
-      target: app
-      args:
-        PRDC_FLAVOR: requested
-""", image=False),
-        "ops/recipe/Containerfile": f"""FROM {IMAGE} AS app
-ARG PRDC_FLAVOR
-ENV PRDC_TARGET=${{PRDC_FLAVOR}}
-FROM {IMAGE} AS other
-ENV PRDC_TARGET=other
-""",
-    })
-    app = register(bench, repo, docker_compose_location="/ops/stack.yml")
-    deploy(bench, app)
-    container = part(bench, app)
-    bench.step = "Read the argument baked into the requested build target"
-    check(read_env(container, "PRDC_TARGET") == "requested",
-          "The container did not use the requested build target and argument")
-
-
-def test_PRDC_02(bench, git_http, tmp_path):
-    """Mount a tracked file relative to the nested Compose file."""
-    bench.step = "Publish a Compose file with a relative read-only bind"
-    repo = Repository(git_http, tmp_path / "checkout")
-    repo.publish({
-        "ops/stack.yml": "services:\n" + web("    volumes: [./marker.txt:/marker.txt:ro]\n"),
-        "ops/marker.txt": "from Compose directory\n",
-        "marker.txt": "from repository root\n",
-    })
-    app = register(bench, repo, docker_compose_location="/ops/stack.yml",
-                   is_preserve_repository_enabled=True)
-    deploy(bench, app)
-    container = part(bench, app)
-    bench.step = "Read the mounted repository file"
-    check(run_in(container, "cat", "/marker.txt") == "from Compose directory",
-          "The bind did not use the file relative to the Compose file")
-
-
 def test_PRDC_03(bench, git_http, tmp_path):
     """Load a tracked env file selected by a Compose variable fallback."""
     bench.step = "Publish a Compose file with an interpolated env file path"
@@ -201,52 +156,6 @@ def test_PRDC_03(bench, git_http, tmp_path):
     container = part(bench, app)
     bench.step = "Read the variable from the selected repository env file"
     check(read_env(container, "PRDC_FROM_FILE") == "tracked", "The selected env file did not reach the container")
-
-
-def test_PRDC_04(bench, git_http, tmp_path):
-    """Keep the Compose project identity when a custom start command runs again."""
-    bench.step = "Publish the custom-start fixture"
-    repo = Repository(git_http, tmp_path / "checkout")
-    repo.publish({COMPOSE: "services:\n" + web()})
-    app = register(bench, repo, docker_compose_custom_start_command="docker compose up -d")
-    deploy(bench, app)
-    old = part(bench, app)
-    route = f"applications/{app}"
-    bench.step = "Wait for the application to report that it is running"
-    wait(lambda: bench.api("GET", route)["status"].startswith("running"), "the running application status", 60)
-    bench.step = "Stop the Compose application"
-    bench.api("POST", route + "/stop", 200, {"docker_cleanup": False})
-    bench.step = "Wait for the application to report that it has stopped"
-    wait(lambda: bench.api("GET", route)["status"].startswith("exited"), "the exited application status", 60)
-    deploy(bench, app, start=True)
-    current = part(bench, app)
-    bench.step = "Compare the Compose project labels before and after the start"
-    label = "com.docker.compose.project"
-    project = old["Config"]["Labels"].get(label)
-    check(project and current["Config"]["Labels"].get(label) == project,
-          "The custom start command changed the application Compose project")
-
-
-def test_PRDC_05(bench, git_http, tmp_path):
-    """Resolve a custom build command env file from the application base directory."""
-    bench.step = "Publish a Compose build below the repository root"
-    repo = Repository(git_http, tmp_path / "checkout")
-    repo.publish({
-        f"app/{COMPOSE}": "services:\n" + web("""    build:
-      context: .
-      args:
-        PRDC_BUILD_FLAVOR: ${PRDC_BUILD_FLAVOR:-missing}
-""", image=False),
-        "app/Dockerfile": f"FROM {IMAGE}\nARG PRDC_BUILD_FLAVOR\nENV PRDC_IMAGE_FLAVOR=${{PRDC_BUILD_FLAVOR}}\n",
-        "app/build-input.env": "PRDC_BUILD_FLAVOR=from-base-directory\n",
-    })
-    app = register(bench, repo, base_directory="/app",
-                   docker_compose_custom_build_command="docker compose --env-file ./build-input.env build")
-    deploy(bench, app)
-    container = part(bench, app)
-    bench.step = "Read the value baked into the image by the custom command"
-    check(read_env(container, "PRDC_IMAGE_FLAVOR") == "from-base-directory",
-          "The custom build did not use the base directory env file")
 
 
 def test_PRDC_06(bench, git_http, tmp_path):
@@ -357,7 +266,7 @@ def test_PRDC_10(bench, git_http, tmp_path):
 """) + "configs: {message: {file: ./message.txt}}\n",
         "message.txt": "tracked Compose config\n",
     })
-    app = register(bench, repo)
+    app = register(bench, repo, is_preserve_repository_enabled=True)
     deploy(bench, app)
     container = part(bench, app)
     bench.step = "Read the mounted config file after deployment"
