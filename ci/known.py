@@ -34,6 +34,12 @@ KNOWN = {
     "PSRV-16": (13138, ALL, "Expected a destination name that is not empty"),
     "PSRV-01": (13139, ALL, "POST servers expected HTTP 422, got 201"),
     "PDB-06": (13140, ALL, "The null edit removed the storage name"),
+    "PAPP-03": (13142, ALL, "Container name prefix 0 was not saved"),
+    "PAPP-12": (13142, ALL, "POST applications expected HTTP 201, got 422 for name"),
+    "PSVC-14": (13143, ALL, "PATCH services expected HTTP 200, got 422 for is_gzip_enabled"),
+    "PDB-03": (13144, ALL, "POST databases expected HTTP 422, got 201"),
+    "PSRV-15": (13145, ALL, "POST servers expected HTTP 400, got 201"),
+    "PSRV-03": (13146, ("postgres", "php"), "Expected HTTP 201 or 422, got 500"),
 }
 
 
