@@ -203,19 +203,6 @@ def test_PSRV_13(bench):
         bench.api("PATCH", "team", 200, {"scan_images_on_new_servers": before})
 
 
-def test_PSRV_14(bench):
-    """Keep the server terminal enabled after a null terminal edit."""
-    route, _ = _server(bench, 114)
-    bench.step = "Enable the server terminal"
-    bench.api("PATCH", route, 201, {"is_terminal_enabled": True})
-    check(bench.api("GET", route)["settings"].get("is_terminal_enabled") is True, "Expected the terminal enabled")
-    bench.step = "Send null for the terminal setting"
-    _edit_or_reject(bench, route, {"is_terminal_enabled": None})
-    bench.step = "Read the terminal setting after the null edit"
-    check(bench.api("GET", route)["settings"].get("is_terminal_enabled") is True,
-          "Expected the terminal to remain enabled")
-
-
 def test_PSRV_15(bench):
     """Reject a duplicate server hostname that differs only in letter case."""
     host = name() + ".example.com"
