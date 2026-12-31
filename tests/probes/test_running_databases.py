@@ -1,7 +1,10 @@
 import base64
+import os
 import socket
 import subprocess
 import time
+
+from ci.security import postgres_query, sqlite_query
 
 from ..bench import check, docker, wait
 from ..running import database, inspect, running
@@ -179,6 +182,13 @@ def test_PRDB_09(bench):
     healthy(uuid)
 
 
+def _skipped_start():
+    """Say if Coolify dropped a start because the lock of the previous start was still held."""
+    sql = "SELECT count(*) FROM activity_log WHERE description LIKE '%another start of this database is still running%'"
+    rows = sqlite_query(sql) if os.environ["DATABASE"] == "sqlite" else postgres_query(sql, "coolify")
+    return int(rows[0][0]) > 0
+
+
 def test_PRDB_10(bench):
     """Replace the container after each accepted restart request."""
     route, uuid = _started(bench, "redis", REDIS)
@@ -196,5 +206,8 @@ def test_PRDB_10(bench):
         end = time.monotonic() + 60
         while (row := inspect(uuid)) is None or row["Id"] == previous or not row["State"]["Running"]:
             state = "no container" if row is None else "the old container" if row["Id"] == previous else "a stopped container"
-            check(time.monotonic() < end, f"Coolify accepted the restart, but found {state} after 60s")
+            if time.monotonic() >= end:
+                record = "has" if _skipped_start() else "does not have"
+                check(False, f"Coolify accepted the restart, but found {state} after 60s. "
+                             f"Its record {record} a skipped start")
             time.sleep(0.5)
