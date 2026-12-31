@@ -38,7 +38,7 @@ Use a tiny HTTP application from a pinned fixture image. The response must inclu
 
 ### Prove the workflow
 
-- [ ] The first scheduled run starts 34 test jobs. An unchanged completed digest starts 12 hunt jobs with a new seed. A changed digest starts all 34 again.
+- [ ] The first scheduled run starts 37 test jobs. An unchanged completed digest starts 15 hunt jobs with a new seed. A changed digest starts all 37 again.
 - [ ] Manually select `DEP-01` and SQLite on an unchanged digest. Only the SQLite deployment job runs. An unknown ID fails during planning.
 - [ ] In a disposable workflow test, simulate an assertion failure in one shard. The other three finish, the summary names the failed step and the overall run fails.
 - [ ] Simulate a missing result file. The summary identifies the missing shard and the next scheduled check can retry that digest.
@@ -61,6 +61,10 @@ Run the [case catalog](ci/hunt.py) through the [hunt runner](tests/test_hunt.py)
 - [ ] **H-41 through H-44** · Preserve numeric names and image tags, check new and old environment links after renaming, and clear database descriptions without changing the database name.
 - [ ] **H-45 and H-46** · Delete a project or environment, reuse the name, then submit an edit from the old record. Verify the replacement stays unchanged.
 - [ ] **H-47 and H-48** · Submit a valid memory change alongside an invalid decimal CPU limit. Confirm neither change persists and a corrected CPU limit saves.
+- [ ] **H-49 and H-50** · Start with whitespace-only project and environment renames so the empty-string cases cannot block them.
+- [ ] **H-51 through H-54** · Check variable comments and build and runtime flags in production and preview. Test clearing a comment, a literal zero and the 256-character limit.
+- [ ] **H-55 through H-58** · Repeat and reverse batches, reject the first or last edit and verify the corrected retry. Record how often the first item persisted when the second failed.
+- [ ] **H-59 and H-60** · Save a comment and a build flag concurrently. Check that spaces around a duplicate key cannot create a second variable.
 
 ### Generated workflows
 

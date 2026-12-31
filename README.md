@@ -34,7 +34,7 @@ Keep the private identity outside the repository and Actions. A fork needs its o
 
 ## GitHub Actions workflow
 
-**Automatic runs** check the `go` tag at 00:17 and 12:17 UTC with a fresh seed. A new digest or a missing check record starts all 34 test jobs. A matching completed digest starts the 12 hunt jobs. A failed assertion counts as a completed check. Missing or blocked cases leave the run incomplete. Check records expire after 30 days.
+**Automatic runs** check the `go` tag at 00:17 and 12:17 UTC with a fresh seed. A new digest or a missing check record starts all 37 test jobs. A matching completed digest starts the 15 hunt jobs. A failed assertion counts as a completed check. Missing or blocked cases leave the run incomplete. Check records expire after 30 days.
 
 **Manual runs** start from **Actions → Functional tests → Run workflow**. The [workflow](.github/workflows/test.yml) always runs the selected checks, even for an unchanged image. Run titles show the suite or case ID, any selected cluster, the database selection and the run number.
 
@@ -51,9 +51,11 @@ For example, to reproduce a failed deployment on SQLite, select its recorded ima
 
 ## Hunt
 
-Select suite `hunt` and leave cluster set to `all` for 250 checks in 34 test jobs, with up to 20 running at once. Select cluster `hunt` alone to run the 144 generated checks in 12 jobs.
+Select suite `hunt` and leave cluster set to `all` for 286 checks in 37 test jobs, with up to 20 running at once. Select cluster `hunt` alone to run the 180 generated checks in 15 jobs.
 
-The [48 cases](ci/hunt.py) edit projects, environments, Docker image apps and PostgreSQL settings. Go on PostgreSQL, Go on SQLite and PHP on PostgreSQL receive the same inputs. Each case plans six trials with four actions on a fresh resource, for 3,456 actions across all profiles. A case stops at its first failure. The report counts attempted actions separately from diagnostic replays and flags differences in saved values, field types and validation results.
+The [60 cases](ci/hunt.py) edit projects, environments, Docker image apps, application variables and PostgreSQL settings. Go on PostgreSQL, Go on SQLite and PHP on PostgreSQL receive the same inputs. Each case plans six trials with four actions on a fresh resource, for 4,320 actions across all profiles. A case stops at its first failure. The report counts attempted actions separately from diagnostic replays and flags differences in saved values, field types and validation results.
+
+H-57 reports how often a valid first edit persisted when a second edit failed validation. It checks the rejected item, compares results across profiles and verifies the corrected retry. Variable diagnostics include generated comments and flags only.
 
 To compare one case, set Test ID to `H-14`, cluster to `all` and database to `both`. Use the seed, testbench revision and Go digest from the report. For a single profile, use the inputs in `H-14-replay.json`.
 
