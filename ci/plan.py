@@ -23,7 +23,7 @@ CASES = {
 }
 SMOKE = {"CORE-01", "CORE-02", "DEP-01"}
 PHP_VERSION = "4.7.13"
-PHP_CASES = ["CORE-03", "CORE-05", "GO-07", "FZ-01", "FZ-02", "FZ-03"]
+PHP_CASES = ["CORE-03", "CORE-05", "GO-07", "FZ-01", "FZ-02", "FZ-03", "UI-08", "DEP-01"]
 BROWSER = {"CORE-01", "CORE-02", "CORE-04", "UI-01", "UI-08",
            "DEP-01", "DEP-02", "DEP-03", "SVC-01", "GO-01", "GO-03", "INF-03", "FZ-07"}
 DIGEST = r"sha256:[a-f0-9]{64}"
@@ -64,7 +64,8 @@ def select(inputs):
         shared = [key for key in PHP_CASES if not case or key == case]
         if shared:
             # Leave short core and recovery jobs for the next available slots.
-            jobs.insert(0, dict(database="postgres", cluster="php", cases=shared, browser=False))
+            jobs.insert(0, dict(database="postgres", cluster="php", cases=shared,
+                                browser=not BROWSER.isdisjoint(shared)))
     if not jobs:
         raise ValueError("No matching case. Check the test ID and cluster.")
     return {"include": jobs}

@@ -47,6 +47,8 @@ def token(abilities):
     if os.environ["CLUSTER"] == "php":
         # PHP seeds the owner during startup. Never substitute a user if seeding fails.
         grants = {"root": '["read","write","delete"]', "read": '["read"]'}[abilities]
+        if abilities == "root" and "DEP-01" in os.environ["CASES"].split():
+            grants = '["read","write","delete","deploy"]'
         script = (
             r'$user = App\Models\User::findOrFail(0); '
             r'App\Models\InstanceSettings::findOrFail(0)->update(["is_api_enabled" => true]); '
@@ -66,6 +68,7 @@ def token(abilities):
 class Bench:
     def __init__(self):
         self.step = "Check production startup"
+        self.php = os.environ["CLUSTER"] == "php"
         self.http = httpx.Client(base_url=BASE + "/api/v1/", timeout=20, trust_env=False)
         self.server = None
 
@@ -76,8 +79,7 @@ class Bench:
                 check(f"Step {index} of 3 failed" not in logs, f"Go startup step {index} failed")
             return all(f"Step {n} of 3 is complete" in logs for n in (1, 2, 3))
 
-        php = os.environ["CLUSTER"] == "php"
-        if php:
+        if self.php:
             self.step = "Wait for the PHP production seeder"
             probe = (r'$user = App\Models\User::find(0); '
                      r'if ($user && $user->teams()->where("team_id", 0)->exists()) echo "seeded", PHP_EOL;')
@@ -89,17 +91,19 @@ class Bench:
         self.http.headers["Authorization"] = "Bearer " + token("root")
         version = self.api("GET", "version")
         check(version, "Empty version response")
-        if php:
+        if self.php:
             check(version == "4.7.13", "Unexpected PHP release")
         self.team = self.api("GET", "teams/current")["name"]
         check(self.team == "Root Team", "Unexpected seed team")
-        if os.environ["CLUSTER"] not in ("core", "php"):
+        if not self.php and os.environ["CLUSTER"] != "core":
             self.prepare_server()
 
     def prepare_server(self):
-        self.step = "Wait for a worker and validate localhost"
-        wait(lambda: any(n["state"] == "running" for n in self.api("GET", "workers")["nodes"] or []),
-             "a running worker")
+        if not self.php:
+            self.step = "Wait for a Go worker"
+            wait(lambda: any(n["state"] == "running" for n in self.api("GET", "workers")["nodes"] or []),
+                 "a running worker")
+        self.step = "Validate localhost and check the Docker destination"
         server = next(s for s in self.api("GET", "servers") if s["name"] == "localhost")
         self.server = server["uuid"]
         route = "servers/" + self.server

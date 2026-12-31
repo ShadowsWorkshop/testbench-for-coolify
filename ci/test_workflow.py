@@ -32,7 +32,7 @@ class WorkflowTests(unittest.TestCase):
     def test_matrix(self):
         jobs = select({})["include"]
         self.assertEqual(len(jobs), 22)
-        self.assertEqual(sum(len(j["cases"]) for j in jobs), 84)
+        self.assertEqual(sum(len(j["cases"]) for j in jobs), 86)
         for cluster in ("compose", "services", "runtime", "applications", "lifecycle", "fuzz"):
             group = select({"cluster": cluster})["include"]
             self.assertEqual([j["database"] for j in group], ["postgres", "sqlite"])
@@ -69,11 +69,12 @@ class WorkflowTests(unittest.TestCase):
 
     def test_php_comparison(self):
         php = select({"cluster": "php"})["include"]
-        self.assertEqual(php, [dict(database="postgres", cluster="php", cases=PHP_CASES, browser=False)])
-        self.assertEqual(len(PHP_CASES), 6)
-        self.assertTrue(BROWSER.isdisjoint(PHP_CASES))
-        self.assertEqual(select({"cluster": "php", "test_id": "CORE-03"})["include"][0]["cases"],
-                         ["CORE-03"])
+        self.assertEqual(php, [dict(database="postgres", cluster="php", cases=PHP_CASES, browser=True)])
+        self.assertEqual(len(PHP_CASES), 8)
+        self.assertEqual(BROWSER.intersection(PHP_CASES), {"DEP-01", "UI-08"})
+        for case in PHP_CASES:
+            single, = select(dict(cluster="php", test_id=case))["include"]
+            self.assertEqual(single, dict(php[0], cases=[case], browser=case in BROWSER))
         for inputs in (dict(database="sqlite"), dict(test_id="UI-01")):
             with self.assertRaises(ValueError):
                 select(dict(inputs, cluster="php"))
@@ -221,7 +222,7 @@ class WorkflowTests(unittest.TestCase):
                 path.write_text(json.dumps(rows))
             complete, passed, table, summary = evaluate(matrix, root, DIGEST)
             self.assertTrue(complete and passed)
-            self.assertEqual(summary, ["84 passed, 0 failed, 0 blocked"])
+            self.assertEqual(summary, ["86 passed, 0 failed, 0 blocked"])
             self.assertIn(f"PHP {PHP_VERSION} / PostgreSQL", table)
             self.assertIn(f"| core | CORE-03 | {DESCRIPTIONS['CORE-03']} | " + "passed (1.0s) | " * 2
                           + "passed (1.0s) |", table)
@@ -239,7 +240,7 @@ class WorkflowTests(unittest.TestCase):
             complete, passed, table, summary = evaluate(matrix, root, DIGEST)
             self.assertTrue(complete)
             self.assertFalse(passed)
-            self.assertEqual(summary, ["83 passed, 1 failed, 0 blocked",
+            self.assertEqual(summary, ["85 passed, 1 failed, 0 blocked",
                                        "FAILED GO-06 sqlite/recovery: known failure"])
             self.assertIn("known failure", table)
             for invalid in [rows[:-1], rows + rows[:1], [dict(r, status="blocked") for r in rows]]:

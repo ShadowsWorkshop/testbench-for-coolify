@@ -5,21 +5,24 @@ from .deployment import (DOCKERFILE, ERROR, containers, create, deploy, encoded,
                          response_at, set_marker, verify, wait_until_active)
 
 
-def logs(page, url, row):
+def logs(page, url, row, *, php=False):
     page.goto(url + "/deployment/" + row["deployment_uuid"])
-    region = page.get_by_role("region", name="Deployment logs")
+    region = page.locator("#logs") if php else page.get_by_role("region", name="Deployment logs")
     expect(region.locator("[data-log-line]").first).to_be_attached()
     # The deployment history filter also contains a hidden "Failed" option.
-    toolbar = page.locator("#screen .logs-viewer-toolbar")
+    toolbar = page.locator(".logs-viewer-toolbar" if php else "#screen .logs-viewer-toolbar")
     expect(toolbar.get_by_text(row["status"].capitalize(), exact=True)).to_be_visible()
     return region
 
 
 def test_DEP_01(bench, page):
+    if bench.php:
+        # The other PHP checks do not depend on the deployment server.
+        bench.prepare_server()
     project, app, url, marker = create(bench)
     row = deploy(bench, app)
     bench.step = "Check dashboard deployment and logs"
-    logs(page, url, row)
+    logs(page, url, row, php=bench.php)
     remove(bench, project, app, verify(bench, app, marker))
 
 

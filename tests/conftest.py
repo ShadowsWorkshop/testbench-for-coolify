@@ -69,9 +69,15 @@ def page(bench, browser, request):
                                                r.request.resource_type, r.status]))
     try:
         tab.goto("/login")
-        tab.get_by_label("Email", exact=True).fill(EMAIL)
-        tab.get_by_label("Password", exact=True).fill(os.environ["BENCH_PASSWORD"])
-        tab.get_by_role("button", name="Login", exact=True).click()
+        if bench.php:
+            form = tab.locator('form[action="/login"]')
+            form.locator('input[name="email"]').fill(EMAIL)
+            form.locator('input[name="password"]').fill(os.environ["BENCH_PASSWORD"])
+            form.locator('button[type="submit"]').click()
+        else:
+            tab.get_by_label("Email", exact=True).fill(EMAIL)
+            tab.get_by_label("Password", exact=True).fill(os.environ["BENCH_PASSWORD"])
+            tab.get_by_role("button", name="Login", exact=True).click()
         tab.wait_for_url(re.compile(r"/(?:onboarding)?$"))
         if tab.url.endswith("/onboarding"):
             tab.get_by_role("button", name="Skip setup").click()
