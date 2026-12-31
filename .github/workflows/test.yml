@@ -60,7 +60,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.skip == 'false'
     name: Go / ${{ matrix.database }} / ${{ matrix.cluster }} / 1 of 1
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
