@@ -124,6 +124,8 @@ KNOWN = {
     "PRSY-04": (13169, ALL, "POST services expected HTTP 201, got 422 for docker_compose_raw"),
     "PRSY-05": (13169, ALL, "POST services expected HTTP 201, got 422 for docker_compose_raw"),
     "PRSY-10": (13169, ALL, "POST services expected HTTP 201, got 422 for docker_compose_raw"),
+    # 13178 is the open pull request with the fix.
+    "PRDS-05": (13178, ("php",), "Expected the new timeout in the public proxy within 60s. Still unavailable"),
     # 13113 is the open pull request with the fix.
     "PCON-13": (13113, ALL, "POST gitlab-apps expected HTTP 201, got 422 for html_url"),
 }
