@@ -92,6 +92,7 @@ KNOWN = {
     "PREN-03": (13134, ALL, "PATCH databases expected HTTP 200, got 422 for mongo_conf"),
     "PREN-04": (13134, ALL, "PATCH databases expected HTTP 200, got 422 for keydb_conf"),
     "PREN-05": (13134, ALL, "PATCH databases expected HTTP 200, got 422 for redis_conf"),
+    "PREN-08": (13186, ALL, "The internal URL does not point to the custom MongoDB port"),
     "PRPT-04": (13171, ("php",), "Expected a Redis reply on the new public port within 60s. Still unavailable"),
     "PRPT-10": (13181, ALL, "Expected the initial content in the mounted file within 45s. Still unavailable"),
     "PRPT-11": (13181, ALL, "The selected part lacks its volume mount"),
