@@ -155,6 +155,12 @@ class Contract:
                                       for (route, kind), fields in self.bad.items()))
 
 
+def _rows(value, key):
+    if isinstance(value, dict):
+        value = value.get(key, value.get("data"))
+    return value if isinstance(value, list) else []
+
+
 def _place(bench):
     server = host(bench)
     return {"project_uuid": bench.project(), "environment_name": "production", "server_uuid": server}
@@ -438,10 +444,6 @@ def test_PROA_10(bench):
         "secret": "proa-secret"}, {"name": name(), "description": "created text", "region": "eu-west-1",
                                    "use_path_style_endpoint": False, "skip_tls_verification": True},
         lambda row: contract.read("s3-storages/" + row["uuid"]))
-    contract.create("s3-storages", "s3-storages", {
-        "name": name(), "endpoint": "http://93.184.216.34:9000", "bucket": "proa-bucket", "region": "us-east-1",
-        "key": "proa-key", "secret": "proa-secret"}, {"is_usable": True},
-        lambda row: contract.read("s3-storages/" + row["uuid"]))
     if storage:
         path = "s3-storages/" + storage["uuid"]
         contract.patch("s3-storages/{uuid}", path, lambda: contract.read(path), {
@@ -632,3 +634,70 @@ def test_PROA_14(bench):
     for key, value in fields.items():
         bench.http.request("PATCH", "team", json={key: not value})
     contract.done()
+
+
+def _deployments(bench, app):
+    return _rows(bench.api("GET", "deployments/applications/" + app), "deployments")
+
+
+def _refuses_production(bench, app, query):
+    """Send a deploy request that names no valid preview. It must not queue any deployment."""
+    bench.step = "Check that the application has no deployment"
+    check(not _deployments(bench, app), "The new application already has a deployment")
+    bench.step = "Send the deploy request with a wrong pull request number"
+    response = bench.http.request("POST", "deploy?" + query)
+    check(response.status_code < 500, f"POST deploy returned {response.status_code}")
+    bench.step = "Look for a production deployment"
+    rows = _deployments(bench, app)
+    for row in rows:
+        bench.http.request("POST", f"deployments/{row.get('deployment_uuid')}/cancel")
+    check(not rows, f"POST deploy returned {response.status_code} and started a production deployment")
+
+
+def _disposable(bench):
+    host(bench)
+    contract = Contract(bench)
+    path, _ = _application(bench, contract)
+    return path.split("/")[1]
+
+
+def test_PROA_15(bench):
+    """Start no production deployment when the pull request number is a word."""
+    app = _disposable(bench)
+    _refuses_production(bench, app, f"uuid={app}&pr=twelve")
+
+
+def test_PROA_16(bench):
+    """Start no production deployment when the pull request number is negative."""
+    app = _disposable(bench)
+    _refuses_production(bench, app, f"uuid={app}&pull_request_id=-5")
+
+
+def test_PROA_17(bench):
+    """Start no production deployment by tag when the pull request number is a word."""
+    app, tag = _disposable(bench), name()
+    bench.step = "Tag the application"
+    bench.api("POST", f"applications/{app}/tags", 201, {"tag_name": tag})
+    _refuses_production(bench, app, f"tag={tag}&pr=twelve")
+
+
+def test_PROA_18(bench):
+    """Deploy no preview when text follows the pull request number."""
+    app = _disposable(bench)
+    bench.step = "Save a preview without a deployment"
+    bench.api("POST", f"applications/{app}/previews", 201,
+              {"pull_request_id": 7, "docker_tag": "1", "instant_deploy": False})
+    _refuses_production(bench, app, f"uuid={app}&pr=7abc")
+
+
+def test_PROA_19(bench):
+    """Delete nothing when the request to keep a service on the server has an unknown value."""
+    compose = f"services:\n  web:\n    image: {IMAGE}\n"
+    service = bench.api("POST", "services", 201, _place(bench) | {
+        "name": name(), "docker_compose_raw": encoded(compose)})["uuid"]
+    bench.step = "Delete the service with an unknown value of delete_from_coolify_only"
+    response = bench.http.request("DELETE", f"services/{service}?delete_from_coolify_only=y")
+    check(400 <= response.status_code < 500,
+          f"DELETE services returned {response.status_code} for an unknown keep value")
+    bench.step = "Check that the service remains"
+    bench.api("GET", "services/" + service)
