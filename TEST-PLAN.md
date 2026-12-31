@@ -57,6 +57,10 @@ Run the [case catalog](ci/hunt.py) through the [hunt runner](tests/test_hunt.py)
 - [ ] **H-10 through H-18** · Check normalized environment names, duplicate handling, delete and recreate, and concurrent edits.
 - [ ] **H-19 through H-27** · Change image tags, ports, health checks, restart counts and resource limits.
 - [ ] **H-28 through H-36** · Edit PostgreSQL settings before first start. Check partial changes, rejected values and concurrent edits.
+- [ ] **H-37 through H-40** · Submit empty and whitespace-only names for all four resource types. Check that the previous name survives.
+- [ ] **H-41 through H-44** · Preserve numeric names and image tags, check new and old environment links after renaming, and clear database descriptions without changing the database name.
+- [ ] **H-45 and H-46** · Delete a project or environment, reuse the name, then submit an edit from the old record. Verify the replacement stays unchanged.
+- [ ] **H-47 and H-48** · Submit a valid memory change alongside an invalid decimal CPU limit. Confirm neither change persists and a corrected CPU limit saves.
 
 ### Generated workflows
 

@@ -33,7 +33,7 @@ The default standard and full suites include PHP on PostgreSQL. An exact `H-` ID
 | `smoke` | Startup, sign-in and one working deployment | 3–5 minutes |
 | `standard` | Smoke plus routine regression cases | 10–15 minutes |
 | `full` | Standard with four rounds of generated inputs for variable-length cases | 20–30 minutes |
-| `hunt` | Standard plus 36 generated edit scenarios on three profiles | Under 5 minutes |
+| `hunt` | Standard plus 48 generated edit scenarios on three profiles | Under 5 minutes |
 
 These are planning targets. Measure before setting time limits.
 

@@ -51,9 +51,9 @@ For example, to reproduce a failed deployment on SQLite, select its recorded ima
 
 ## Hunt
 
-Select suite `hunt` and leave cluster set to `all` for 214 checks in 34 test jobs, with up to 20 running at once. Select cluster `hunt` alone to run the 108 generated checks in 12 jobs.
+Select suite `hunt` and leave cluster set to `all` for 250 checks in 34 test jobs, with up to 20 running at once. Select cluster `hunt` alone to run the 144 generated checks in 12 jobs.
 
-The [36 cases](ci/hunt.py) edit projects, environments, Docker image apps and PostgreSQL settings. Go on PostgreSQL, Go on SQLite and PHP on PostgreSQL receive the same inputs. Each case plans six trials with four actions on a fresh resource, for 2,592 actions across all profiles. A case stops at its first failure. The report counts attempted actions separately from diagnostic replays and flags differences in saved values, field types and validation results.
+The [48 cases](ci/hunt.py) edit projects, environments, Docker image apps and PostgreSQL settings. Go on PostgreSQL, Go on SQLite and PHP on PostgreSQL receive the same inputs. Each case plans six trials with four actions on a fresh resource, for 3,456 actions across all profiles. A case stops at its first failure. The report counts attempted actions separately from diagnostic replays and flags differences in saved values, field types and validation results.
 
 To compare one case, set Test ID to `H-14`, cluster to `all` and database to `both`. Use the seed, testbench revision and Go digest from the report. For a single profile, use the inputs in `H-14-replay.json`.
 
