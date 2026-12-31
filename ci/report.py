@@ -95,7 +95,8 @@ def evaluate(matrix, shards, digest):
 
 def main():
     digest = os.environ["DIGEST"]
-    complete, passed, table = evaluate(json.loads(os.environ["MATRIX"]), Path("shards"), digest)
+    matrix = json.loads(os.environ["MATRIX"])
+    complete, passed, table = evaluate(matrix, Path("shards"), digest)
     outcome = "Passed" if passed else "Failed" if complete else "Incomplete"
     run = os.environ["GITHUB_RUN_ID"]
     url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run}"

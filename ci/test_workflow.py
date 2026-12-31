@@ -5,11 +5,12 @@ import json
 import os
 import tempfile
 import unittest
+from contextlib import chdir
 from pathlib import Path
 from unittest.mock import patch
 
 from plan import main, previous_digest, resolve, select
-from report import DESCRIPTIONS, evaluate
+from report import DESCRIPTIONS, evaluate, main as report_main
 
 DIGEST = "sha256:" + "a" * 64
 
@@ -101,6 +102,35 @@ class WorkflowTests(unittest.TestCase):
                 Path(tmp + "/output").write_text("")
                 main()
                 self.assertIn("skip=" + str(skip).lower(), Path(tmp + "/output").read_text())
+
+    def test_report_summary_and_replay(self):
+        for case, rounds, suite in (("FZ-01", "4", "full"), ("FZ-01", "1", "standard"),
+                                    ("CORE-01", "1", None)):
+            matrix = select(dict(test_id=case, database="sqlite"))
+            job, = matrix["include"]
+            env = {
+                "MATRIX": json.dumps(matrix), "DIGEST": DIGEST,
+                "GITHUB_RUN_ID": "42", "GITHUB_SHA": "abc", "GITHUB_REPOSITORY": "fixture/test",
+                "GITHUB_SERVER_URL": "https://example.invalid", "GITHUB_STEP_SUMMARY": "summary",
+                "GITHUB_OUTPUT": "output", "FUZZ_SEED": "00042", "FUZZ_ROUNDS": rounds,
+            }
+            with (self.subTest(case=case, suite=suite), tempfile.TemporaryDirectory() as tmp,
+                  chdir(tmp), patch.dict(os.environ, env)):
+                folder = Path("shards") / f"results-sqlite-{job['cluster']}"
+                folder.mkdir(parents=True)
+                (folder / "job.json").write_text(json.dumps(dict(job, digest=DIGEST, elapsed=1)))
+                (folder / "cases.json").write_text(json.dumps([dict(id=case, status="passed", seconds=1)]))
+                if suite:
+                    (folder / f"{case}.jsonl").write_text('{"step":1}\n')
+                self.assertEqual(report_main(), 0)
+                summary = Path("summary").read_text()
+                self.assertIn(DESCRIPTIONS[case], summary)
+                if suite:
+                    self.assertIn(f"suite `{suite}`, fuzz seed `00042`", summary)
+                else:
+                    self.assertNotIn("fuzz seed", summary)
+                self.assertIn("complete=true", Path("output").read_text())
+                self.assertEqual(json.loads(Path("checked.json").read_text())["outcome"], "Passed")
 
     def test_failed_case_and_incomplete_shard(self):
         matrix = select({})
