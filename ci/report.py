@@ -3,11 +3,50 @@ import json
 import os
 from pathlib import Path
 
+DESCRIPTIONS = {
+    "CORE-01": "Sign in, reload the team and sign out",
+    "CORE-02": "Create, rename and delete a project across dashboard and API",
+    "CORE-03": "Find, rename and remove staging by name and UUID",
+    "CORE-04": "Reject incomplete project forms and API requests",
+    "CORE-05": "Refuse anonymous access and writes with read-only permissions",
+    "UI-01": "Search, sort and page through projects in grid and table views",
+    "UI-08": "Reset and save project edits on desktop and mobile",
+    "DEP-01": "Check deployment logs and the HTTP response from the app",
+    "DEP-02": "Keep an edited variable through redeploy and restart",
+    "DEP-03": "Show the build error and deploy the repaired Dockerfile",
+    "APP-02": "Reach a Compose service through its gateway",
+    "APP-05": "Keep the rollback on restart and use the configured tag on fresh start",
+    "APP-06": "Cancel a queued release without replacing the live container",
+    "APP-08": "Keep project variables separate across redeployments",
+    "DB-01": "Keep PostgreSQL data across restart",
+    "DB-04": "Keep MySQL data across restart",
+    "DB-05": "Keep Redis data across restart",
+    "SVC-01": "Launch Umami from the dashboard catalog",
+    "SVC-02": "Retain Umami data on restart",
+    "GO-01": "Pause a worker and run its queued task once on resume",
+    "GO-02": "Resize a worker pool and retry a failed task",
+    "GO-03": "Preserve Unicode project data and search after restart",
+    "GO-04": "Save concurrent project edits during deployment",
+    "GO-05": "Restore the SQLite snapshot and deploy again",
+    "GO-06": "Reject a corrupt SQLite snapshot and retain live data",
+    "GO-07": "Prefer an environment UUID over an identical name",
+    "INF-03": "Preserve a file across container replacement",
+    "FZ-01": "Round-trip Unicode, whitespace and partial project edits",
+    "FZ-02": "Reject invalid lengths without saving any fields",
+    "FZ-03": "Keep both simultaneous edits to the same project",
+    "FZ-04": "Match environment state after each add, rename and delete",
+    "FZ-05": "Reject duplicate names and reuse deleted names across projects",
+    "FZ-06": "Preserve literal values from API to running container",
+    "FZ-07": "Rename and search for multilingual projects on mobile and desktop",
+    "FZ-08": "Keep the live release after a bad tag and deploy the correction",
+}
+
 
 def evaluate(matrix, shards, digest):
     complete = True
     passed = True
     rows = {}
+    traces = {}
     notes = []
     expected = set()
     for job in matrix["include"]:
@@ -27,6 +66,12 @@ def evaluate(matrix, shards, digest):
                 if record["status"] not in ("passed", "failed", "blocked"):
                     raise ValueError("Bad result")
                 float(record["seconds"])
+                if cluster == "fuzz" and record["status"] == "passed":
+                    case = record["id"]
+                    trace = (folder / f"{case}.jsonl").read_bytes()
+                    if not trace or traces.setdefault(case, trace) != trace:
+                        notes.append(f"- **{case}** has empty or different inputs across profiles")
+                        complete = passed = False
         except (OSError, KeyError, ValueError, TypeError):
             notes.append(f"- **{db} / {cluster}** has missing or invalid results")
             records = [dict(id=case, status="blocked", seconds=0) for case in cases]
@@ -41,9 +86,10 @@ def evaluate(matrix, shards, digest):
     if any(p.name not in expected for p in shards.glob("results-*")):
         notes.append("- Unexpected shard artifact")
         complete = passed = False
-    lines = ["| Cluster | Case | PostgreSQL | SQLite |", "| --- | --- | --- | --- |"]
+    lines = ["| Cluster | Case | What we check | PostgreSQL | SQLite |", "| --- | --- | --- | --- | --- |"]
     for (group, case), states in rows.items():
-        lines.append(f"| {group} | {case} | {states.get('postgres', '—')} | {states.get('sqlite', '—')} |")
+        lines.append(f"| {group} | {case} | {DESCRIPTIONS[case]} | "
+                     f"{states.get('postgres', '—')} | {states.get('sqlite', '—')} |")
     return complete, passed, "\n".join(lines + [""] + notes)
 
 
@@ -54,9 +100,15 @@ def main():
     run = os.environ["GITHUB_RUN_ID"]
     url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run}"
     revision = os.environ["GITHUB_SHA"]
+    replay = ""
+    if any(job["cluster"] == "fuzz" for job in matrix["include"]):
+        suite = "full" if os.environ["FUZZ_ROUNDS"] == "4" else "standard"
+        replay = (f"Replay with the image digest above, suite `{suite}`, fuzz seed "
+                  f"`{os.environ['FUZZ_SEED']}` and the case ID. "
+                  "Generated inputs are in the fuzz artifacts, one JSON line per step.\n\n")
     Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(
         f"## Coolify Go · {outcome}\n\nImage `{digest}`  \nTestbench `{revision}`\n\n"
-        f"{table}\n\n[Jobs and diagnostics]({url})\n"
+        f"{replay}{table}\n\n[Jobs and diagnostics]({url})\n"
     )
     if complete:
         Path("checked.json").write_text(json.dumps(dict(digest=digest, revision=revision,

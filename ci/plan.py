@@ -8,7 +8,6 @@ from urllib.request import Request, urlopen
 
 IMAGE = "ghcr.io/coollabsio/coolify"
 CASES = {
-    "core": ["CORE-01", "CORE-02", "CORE-03", "CORE-04", "CORE-05", "UI-01", "UI-08", "GO-07"],
     "deployment": ["DEP-01", "DEP-02", "DEP-03"],
     "compose": ["APP-02"],
     "databases": ["DB-01", "DB-04", "DB-05"],
@@ -16,15 +15,20 @@ CASES = {
     "runtime": ["GO-04", "GO-01", "GO-02", "GO-03"],  # Restart Coolify last.
     "applications": ["APP-06", "APP-08"],
     "lifecycle": ["APP-05", "INF-03"],
+    "fuzz": ["FZ-01", "FZ-02", "FZ-03", "FZ-04", "FZ-05", "FZ-06", "FZ-07", "FZ-08"],
+    # Leave shorter jobs for the second wave when all 16 slots are occupied.
+    "core": ["CORE-01", "CORE-02", "CORE-03", "CORE-04", "CORE-05", "UI-01", "UI-08", "GO-07"],
     "recovery": ["GO-06", "GO-05"],  # Check rejection before the actual restore.
 }
 SMOKE = {"CORE-01", "CORE-02", "DEP-01"}
 BROWSER = {"CORE-01", "CORE-02", "CORE-04", "UI-01", "UI-08",
-           "DEP-01", "DEP-02", "DEP-03", "SVC-01", "GO-01", "GO-03", "INF-03"}
+           "DEP-01", "DEP-02", "DEP-03", "SVC-01", "GO-01", "GO-03", "INF-03", "FZ-07"}
 DIGEST = r"sha256:[a-f0-9]{64}"
 
 
 def select(inputs):
+    if not re.fullmatch(r"[0-9]{0,20}", inputs.get("fuzz_seed", "")):
+        raise ValueError("Use up to 20 decimal digits for the fuzz seed")
     database = inputs.get("database", "both")
     suite = inputs.get("suite", "standard")
     cluster = inputs.get("cluster", "all")

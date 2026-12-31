@@ -18,10 +18,17 @@ on:
         default: standard
       cluster:
         type: choice
-        options: [all, core, deployment, compose, databases, services, runtime, applications, lifecycle, recovery]
+        options: [all, core, deployment, compose, databases, services, runtime, applications, lifecycle, fuzz, recovery]
         default: all
       test_id:
         description: Optional case ID (overrides suite)
+      fuzz_seed:
+        description: Optional decimal seed to replay generated inputs (defaults to run ID)
+        type: string
+
+env:
+  FUZZ_SEED: ${{ inputs.fuzz_seed || github.run_id }}
+  FUZZ_ROUNDS: ${{ inputs.suite == 'full' && '4' || '1' }}
 
 concurrency:
   group: coolify-testbench

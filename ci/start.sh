@@ -50,6 +50,10 @@ ROOT_USER_PASSWORD=$password
 AUTOUPDATE=false
 REGISTRY_URL=ghcr.io
 EOF
+if [[ "$CLUSTER" == fuzz ]]; then
+  # Generated edits each require multiple read-backs. Keep the budget finite even in full runs.
+  echo 'API_RATE_LIMIT=2000' | sudo tee -a "$base/source/.env" >/dev/null
+fi
 sudo chown -R 9999:root "$base"
 sudo chmod 600 "$key" "$base/source/.env"
 compose() {
@@ -67,7 +71,7 @@ if [[ "$DATABASE" == sqlite ]]; then
   if docker ps -a --format '{{.Names}}' | grep -Ex 'coolify-db|coolify-redis'; then exit 1; fi
 fi
 if [[ "$CLUSTER" == deployment || "$CLUSTER" == applications || "$CLUSTER" == lifecycle ||
-      " $CASES " =~ " GO-0"[1245]" " ]]; then
+      " $CASES " =~ " GO-0"[1245]" " || " $CASES " =~ " FZ-0"[68]" " ]]; then
   docker run -d --name fixture-registry -p 127.0.0.1:5000:5000 registry:2.8.3
   docker build -t localhost:5000/testbench:1 fixtures
   docker push localhost:5000/testbench:1

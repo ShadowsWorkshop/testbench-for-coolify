@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from plan import main, previous_digest, resolve, select
-from report import evaluate
+from report import DESCRIPTIONS, evaluate
 
 DIGEST = "sha256:" + "a" * 64
 
@@ -29,9 +29,9 @@ class WorkflowTests(unittest.TestCase):
 
     def test_matrix(self):
         jobs = select({})["include"]
-        self.assertEqual(len(jobs), 17)
-        self.assertEqual(sum(len(j["cases"]) for j in jobs), 52)
-        for cluster in ("compose", "databases", "services", "runtime", "applications", "lifecycle"):
+        self.assertEqual(len(jobs), 19)
+        self.assertEqual(sum(len(j["cases"]) for j in jobs), 68)
+        for cluster in ("compose", "databases", "services", "runtime", "applications", "lifecycle", "fuzz"):
             group = select({"cluster": cluster})["include"]
             self.assertEqual([j["database"] for j in group], ["postgres", "sqlite"])
             self.assertEqual(group[0]["cases"], group[1]["cases"])
@@ -51,6 +51,17 @@ class WorkflowTests(unittest.TestCase):
             select(dict(test_id="unknown"))
         with self.assertRaises(ValueError):
             resolve("other/repository:go")
+
+    def test_fuzz_replay(self):
+        for seed in ("-1", "1.2", "x", "1" * 21):
+            with self.assertRaises(ValueError):
+                select(dict(fuzz_seed=seed))
+        for case in ("FZ-03", "FZ-07"):
+            jobs = select(dict(test_id=case, fuzz_seed="00042", suite="full"))["include"]
+            self.assertEqual([job["database"] for job in jobs], ["postgres", "sqlite"])
+            for job in jobs:
+                self.assertEqual(job["cases"], [case])
+                self.assertEqual(job["browser"], case == "FZ-07")
 
     def test_sqlite_recovery_only(self):
         recovery = select({"cluster": "recovery"})["include"]
@@ -74,6 +85,7 @@ class WorkflowTests(unittest.TestCase):
                     cases[case] = any(arg.arg == "page" for arg in fn.args.args)
         planned = [case for job in select({"database": "sqlite"})["include"] for case in job["cases"]]
         self.assertCountEqual(planned, list(cases))
+        self.assertCountEqual(planned, list(DESCRIPTIONS))
         for case, browser in cases.items():
             job = select({"test_id": case})["include"][0]
             self.assertEqual(job["browser"], browser, case)
@@ -100,11 +112,18 @@ class WorkflowTests(unittest.TestCase):
                 meta = dict(job, digest=DIGEST, elapsed=1)
                 (folder / "job.json").write_text(json.dumps(meta))
                 rows = [dict(id=case, status="passed", seconds=1) for case in job["cases"]]
+                if job["cluster"] == "fuzz":
+                    for case in job["cases"]:
+                        (folder / f"{case}.jsonl").write_text('{"step":1}\n')
                 path = folder / "cases.json"
                 path.write_text(json.dumps(rows))
             complete, passed, table = evaluate(matrix, root, DIGEST)
             self.assertTrue(complete and passed)
-            self.assertIn("| recovery | GO-05 | — | passed (1.0s) |", table)
+            trace = root / "results-sqlite-fuzz" / "FZ-01.jsonl"
+            trace.write_text('{"step":2}\n')
+            self.assertEqual(evaluate(matrix, root, DIGEST)[:2], (False, False))
+            trace.write_text('{"step":1}\n')
+            self.assertIn(f"| recovery | GO-05 | {DESCRIPTIONS['GO-05']} | — | passed (1.0s) |", table)
             rows[0].update(status="failed", detail="known failure")
             path.write_text(json.dumps(rows))
             complete, passed, table = evaluate(matrix, root, DIGEST)
