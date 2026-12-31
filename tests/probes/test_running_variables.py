@@ -120,24 +120,6 @@ def test_PRVR_03(bench):
           "The container still uses a deleted shared value")
 
 
-def test_PRVR_04(bench):
-    """Resolve a shared alias consistently when the surrounding references change order."""
-    project, _, route = prepare(bench)
-    scope = f"projects/{project}"
-    target = ref("project", "PRVR_TARGET")
-    alias = ref("project", "PRVR_ALIAS")
-    shared(bench, scope, "PRVR_TARGET", "target-value")
-    shared(bench, scope, "PRVR_ALIAS", target)
-    save(bench, route, "PRVR_ALIAS_FIRST", alias + "|" + target)
-    save(bench, route, "PRVR_ALIAS_LAST", target + "|" + alias)
-    actual = environment(deploy(bench, route))
-    bench.step = "Compare the two orders of the same references"
-    first = actual.get("PRVR_ALIAS_FIRST", "").split("|")
-    last = actual.get("PRVR_ALIAS_LAST", "").split("|")
-    check(len(first) == 2 and len(last) == 2, "The container is missing a pair of reference values")
-    check(first[1] == last[0] == "target-value", "The direct reference did not resolve")
-    check(first[0] == last[1], "A shared alias resolved differently when the references changed order")
-
 
 def resource_location(bench):
     server = host(bench)

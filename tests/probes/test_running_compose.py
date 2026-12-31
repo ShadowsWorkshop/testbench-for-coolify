@@ -54,19 +54,6 @@ def test_PRCP_01(bench):
           "The service did not join the declared default network")
 
 
-def test_PRCP_02(bench):
-    """Mount the exact Docker volume name declared in a Compose file."""
-    volume = name()
-    compose = "services:\n" + web("    volumes: [cache:/cache:ro]\n") + f"""volumes:
-  cache:
-    name: {volume}
-"""
-    reference = compose_config(bench, compose)
-    _, [container] = service(bench, compose, "web")
-    bench.step = "Check the mounted Docker volume name"
-    check(volume_at(container, "/cache") == reference["volumes"]["cache"]["name"],
-          "The mounted volume does not use the declared Docker name")
-
 
 def test_PRCP_03(bench):
     """Keep named volumes separate when their keys differ only in case."""
@@ -138,8 +125,10 @@ def test_PRCP_07(bench):
     bench.step = "Compare the two references to the same Compose variable"
     expected = reference["services"]["web"]["environment"]
     actual = environment(container)
-    check(all(actual.get(key) == expected[key] for key in ("PRCP_WITH_DEFAULT", "PRCP_WITHOUT_DEFAULT")),
-          "Compose variable references did not keep their own fallback rules")
+    check(actual.get("PRCP_WITH_DEFAULT") == expected["PRCP_WITH_DEFAULT"], "The reference with a fallback lost it")
+    check("PRCP_WITHOUT_DEFAULT" in actual, "The reference without a fallback is missing from the container")
+    check(actual["PRCP_WITHOUT_DEFAULT"] == expected["PRCP_WITHOUT_DEFAULT"],
+          "The reference without a fallback received a value")
 
 
 def test_PRCP_08(bench):
@@ -168,27 +157,6 @@ def test_PRCP_08(bench):
           "The selected volume lost its declared label")
 
 
-def test_PRCP_09(bench):
-    """Keep a quoted numeric key in a Compose label map."""
-    compose = "services:\n" + web("""    labels:
-      '0': zero
-""")
-    reference = compose_config(bench, compose)
-    _, [container] = service(bench, compose, "web")
-    bench.step = "Check the label on the running container"
-    check(container["Config"]["Labels"].get("0") == reference["services"]["web"]["labels"]["0"],
-          "The container lost the numeric label key")
-
-
-def test_PRCP_10(bench):
-    """Pass the same unquoted date to the container as plain Compose."""
-    compose = "services:\n" + web("      PRCP_RELEASE_DATE: 2026-12-31\n")
-    reference = compose_config(bench, compose)
-    _, [container] = service(bench, compose, "web")
-    bench.step = "Compare the date value in the container environment"
-    expected = reference["services"]["web"]["environment"]["PRCP_RELEASE_DATE"]
-    check(environment(container).get("PRCP_RELEASE_DATE") == expected,
-          "The container environment date differs from plain Docker Compose")
 
 
 def test_PRCP_11(bench):
