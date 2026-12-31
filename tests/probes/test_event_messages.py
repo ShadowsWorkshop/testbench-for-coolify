@@ -7,7 +7,7 @@ import httpx
 from ..bench import CheckFailed, check, docker, name, wait
 from ..deployment import DOCKERFILE, containers, create, encoded, queue
 from ..running import IMAGE, database, host, inspect, running
-from .test_notifications import BASE, NETWORK, POSTGRES, SERVER, channel, fixture, receiver, stored, webhook
+from .test_notifications import BASE, NETWORK, POSTGRES, SERVER, channel, receiver, stored, webhook
 
 
 def payloads(bodies):
@@ -80,7 +80,7 @@ def wait_for_deployment(bench, uuid, expected="finished"):
 def app(bench, **fields):
     host(bench)
     _, uuid, page, _ = create(bench, **fields)
-    title = special_name()
+    title = "prem-app-" + name()
     bench.step = "Set the application name"
     bench.api("PATCH", "applications/" + uuid, 200, {"name": title})
     return uuid, page, title
@@ -97,7 +97,7 @@ def start_task(bench, route, command, title):
 
 
 def backup(bench, **fields):
-    title = special_name()
+    title = "prem-db-" + name()
     route, _ = database(bench, "postgresql", POSTGRES, name=title)
     bench.step = "Wait for the running database status"
     wait(lambda: bench.api("GET", route)["status"].startswith("running"), "a running database", 90)
@@ -279,10 +279,28 @@ def test_PREM_06(bench):
         channel(bench, "discord", discord_enabled=False)
 
 
+def check_task_field(actual, expected, label):
+    check(isinstance(actual, str) and bool(actual.strip()), label + " is missing")
+    prefix = actual.removesuffix("…").removesuffix("...").rstrip()
+    check(actual == expected or not expected.startswith(prefix), label + " is cut")
+    check(actual == expected, label + " is wrong")
+
+
+def check_task_link(value, page, uuid, label):
+    check(bool(value), label + " is missing")
+    link = split_link(value)
+    check(link.scheme in ("http", "https") and bool(link.netloc), label + " is wrong")
+    expected = (page + "/tasks/" + uuid).lstrip("/").split("/")
+    actual = link.path.lstrip("/").split("/")
+    for index, field in ((1, "project"), (3, "environment"), (5, "resource"), (7, "task ID")):
+        check_task_field(actual[index] if index < len(actual) else None, expected[index], label + " " + field)
+    check(actual == expected, label + " path is wrong")
+
+
 def test_PREM_07(bench):
     """Link a failed task on Discord and send only the enabled success event to the webhook."""
-    route = fixture(bench)
-    app_uuid = route.split("/")[1]
+    app_uuid, page, _, _ = active_application(bench)
+    route = "applications/" + app_uuid
     hook = webhook(bench, "scheduled_task_success")
     chat = discord(bench, "scheduled_task_failure")
     try:
@@ -290,29 +308,41 @@ def test_PREM_07(bench):
         uuid = start_task(bench, route, "echo prem-task-error; exit 7", title)
         message = embed(bench, chat)
         bench.step = "Check the failed task identity and link on Discord"
-        check("failed" in message.get("title", "").lower() and title in message.get("description", ""),
-              "The Discord task failure identity differs")
-        path = f"/application/{app_uuid}/tasks/{uuid}"
-        check(any(path in field["value"] for field in message.get("fields", [])),
-              "The Discord task failure link differs")
+        heading = message.get("title") or ""
+        check(bool(heading), "The Discord task failure title is missing")
+        check("failed" in heading.lower(), "The Discord task failure title is wrong")
+        description = message.get("description") or ""
+        _, prefix, detail = description.partition("Scheduled task (")
+        check(bool(prefix), "The Discord task name is missing")
+        task_name, separator, _ = detail.partition(") failed.")
+        check_task_field(task_name, title, "The Discord task name")
+        check(bool(separator), "The Discord task failure description is cut")
+        link_field = next((field.get("value") for field in message.get("fields", [])
+                           if field.get("name") == "Scheduled task"), None)
+        check(bool(link_field), "The Discord task link is missing")
+        _, opening, link = link_field.partition("](")
+        check(bool(opening), "The Discord task link format is wrong")
+        check(link.endswith(")"), "The Discord task link is cut")
+        check_task_link(link[:-1], page, uuid, "The Discord task link")
         long_title = special_name() + "é" * 185
         other = start_task(bench, route, "true", long_title)
         row = event(bench, hook, "task_success")
         bench.step = "Check the exact long name and success link"
-        check(row.get("task_uuid") == other and row.get("task_name") == long_title
-              and row.get("application_uuid") == app_uuid and row.get("success") is True,
-              "The successful task identity differs")
-        link = split_link(row.get("url"))
-        check(link.scheme in ("http", "https") and link.netloc
-              and link.path.endswith(f"/application/{app_uuid}/tasks/{other}"),
-              "The successful task link differs")
+        check(row.get("success") is True, "The successful task status is wrong")
+        check_task_field(row.get("task_uuid"), other, "The successful task ID")
+        check_task_field(row.get("task_name"), long_title, "The successful task name")
+        check_task_field(row.get("application_uuid"), app_uuid, "The successful task resource ID")
+        check_task_link(row.get("url"), page, other, "The successful task link")
     finally:
         channel(bench, "discord", discord_enabled=False)
 
 
-def active_application(bench):
+def active_application(bench, restart_limit=None):
     uuid, page, title = app(bench)
     route = "applications/" + uuid
+    if restart_limit is not None:
+        bench.step = "Set the application restart limit"
+        bench.api("PATCH", route, 200, {"max_restart_count": restart_limit})
     wait_for_deployment(bench, queue(bench, uuid))
     bench.step = "Wait for the running application status"
     wait(lambda: bench.api("GET", route)["status"].startswith("running"), "a running application", 75)
@@ -335,8 +365,49 @@ def test_PREM_08(bench):
     check_url(row.get("url"), page)
 
 
+def restart_event(bench, hook, container):
+    bench.step = "Wait for Docker to arm the restart policy"
+
+    def armed():
+        row = inspect(container)
+        if not row or not row["State"]["Running"]:
+            return False
+        started = datetime.fromisoformat(row["State"]["StartedAt"].replace("Z", "+00:00"))
+        return (datetime.now(timezone.utc) - started).total_seconds() >= 10
+
+    wait(armed, "the Docker restart policy", 45)
+    bench.step = "Make the fixture exit under its Docker restart policy"
+    docker("exec", container, "kill", "-TERM", "1")
+    return event(bench, hook, "restart_limit_reached", 150)
+
+
+def check_restart_event(row, uuid, title, page):
+    check(row.get("resource_uuid") == uuid and row.get("resource_name") == title,
+          "The restart limit resource identity differs")
+    count = row.get("restart_count")
+    check(row.get("max_restart_count") == 1 and isinstance(count, int) and count >= 1,
+          "The restart count or configured limit differs")
+    check_url(row.get("url"), page)
+
+
 def test_PREM_09(bench):
     """Report the restart limit of a Compose part with its parent project and service link."""
+    app_uuid, app_page, app_title, app_container = active_application(bench, restart_limit=1)
+    bench.step = "Read the control application's project name"
+    app_project = bench.api("GET", "projects/" + app_page.split("/")[2])["name"]
+    hook = webhook(bench, restart_limit_reached_webhook_notifications=True)
+    try:
+        row = restart_event(bench, hook, app_container)
+        bench.step = "Verify the ordinary application control"
+        check_restart_event(row, app_uuid, app_title, app_page)
+        check(bool(row.get("project")), "The application restart limit project name is missing")
+        check(row["project"] == app_project, "The application restart limit project name is wrong")
+        check_compose_restart_event(bench)
+    finally:
+        channel(bench, "webhook", restart_limit_reached_webhook_notifications=False)
+
+
+def check_compose_restart_event(bench):
     server = host(bench)
     project = bench.project()
     project_name = bench.api("GET", "projects/" + project)["name"]
@@ -359,31 +430,15 @@ def test_PREM_09(bench):
     check(part, "The Compose application part is missing")
     bench.api("PATCH", route + "/applications/" + part["uuid"], 200, {"max_restart_count": 1})
     hook = webhook(bench, restart_limit_reached_webhook_notifications=True)
-    try:
-        bench.step = "Start the service with the configured limit"
-        bench.api("POST", route + "/start", 200, {})
-        container = running(bench, "web-" + uuid)["Id"]
-        bench.step = "Wait for Docker to arm the restart policy"
-
-        def armed():
-            state = inspect(container)["State"]
-            started = datetime.fromisoformat(state["StartedAt"].replace("Z", "+00:00"))
-            return state["Running"] and (datetime.now(timezone.utc) - started).total_seconds() >= 10
-
-        wait(armed, "the Docker restart policy", 45)
-        bench.step = "Make the fixture exit under its Docker restart policy"
-        docker("exec", container, "kill", "-TERM", "1")
-        row = event(bench, hook, "restart_limit_reached", 150)
-        bench.step = "Check the restart limit, count and application link"
-        count = row.get("restart_count")
-        check(row.get("resource_uuid") == part["uuid"] and row.get("resource_name") == part["name"],
-              "The restart limit resource identity differs")
-        check(row.get("max_restart_count") == 1 and isinstance(count, int) and count >= 1,
-              "The restart count or configured limit differs")
-        check_url(row.get("url"), f"/project/{project}/environment/{environment}/service/{uuid}")
-        check(row.get("project") == project_name, "The restart limit project name differs")
-    finally:
-        channel(bench, "webhook", restart_limit_reached_webhook_notifications=False)
+    bench.step = "Start the service with the configured limit"
+    bench.api("POST", route + "/start", 200, {})
+    container = running(bench, "web-" + uuid)["Id"]
+    row = restart_event(bench, hook, container)
+    bench.step = "Verify the Compose part restart limit notification"
+    page = f"/project/{project}/environment/{environment}/service/{uuid}"
+    check_restart_event(row, part["uuid"], part["name"], page)
+    check(bool(row.get("project")), "The Compose part restart limit project name is missing")
+    check(row["project"] == project_name, "The Compose part restart limit project name is wrong")
 
 
 def test_PREM_10(bench):
@@ -399,7 +454,7 @@ def test_PREM_10(bench):
     saved = {key: settings.get(key, original.get(key)) for key in (threshold, frequency)}
     check(all(value is not None for value in saved.values()), "The server disk alert settings are absent")
     bench.step = "Lower the disk threshold for the next real check"
-    bench.api("PATCH", route, 200, {threshold: 1, frequency: "* * * * *"})
+    bench.api("PATCH", route, 201, {threshold: 1, frequency: "* * * * *"})
     try:
         row = event(bench, hook, "high_disk_usage", 150)
         bench.step = "Check the measured disk usage and server link"
@@ -411,5 +466,5 @@ def test_PREM_10(bench):
         check_url(row.get("url"), "/server/" + bench.server)
     finally:
         bench.step = "Restore the server disk alert settings"
-        bench.api("PATCH", route, 200, saved)
+        bench.api("PATCH", route, 201, saved)
         channel(bench, "webhook", server_disk_usage_webhook_notifications=False)
