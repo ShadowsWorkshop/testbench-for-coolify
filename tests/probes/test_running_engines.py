@@ -4,10 +4,9 @@ import json
 import os
 import re
 import subprocess
-import time
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from ..bench import check, docker, name, wait
+from ..bench import CheckFailed, check, docker, name, wait
 from ..running import host, inspect, running
 
 IMAGES = {
@@ -38,24 +37,17 @@ def _create(bench, engine, **fields):
 
 
 def _start(bench, route, container, previous=None):
-    action = "restart" if previous else "start"
+    """Start the database. Pass the old Id to replace a running container first."""
     if previous:
-        bench.step = "Wait for the running status and the restart grace period"
-        wait(lambda: time.monotonic() >= previous[1] + 10 and
-             bench.api("GET", route)["status"].startswith("running"), "a settled running database", 120)
-    bench.step = f"Request database {action}"
-    bench.api("POST", route + "/" + action, 200, {})
-    if previous:
-        bench.step = "Wait for Docker to restart or replace the container"
-
-        def restarted():
-            row = inspect(container)
-            return row and row["State"]["Running"] and row["State"]["StartedAt"] != previous[0] and row
-
-        row = wait(restarted, "a newly started database container", 120)
-    else:
-        row = running(bench, container)
-    return row["State"]["StartedAt"], time.monotonic()
+        # A stop and a start, because Coolify can skip an accepted restart (PRDB-10).
+        bench.step = "Stop the database before the next start"
+        wait(lambda: bench.api("GET", route)["status"].startswith("running"), "a settled running database", 120)
+        bench.api("POST", route + "/stop", 200, {})
+        wait(lambda: inspect(container) is None and bench.api("GET", route)["status"].startswith("exited"),
+             "a stopped database", 120)
+    bench.step = "Request database start"
+    bench.api("POST", route + "/start", 200, {})
+    return running(bench, container, previous)["Id"]
 
 
 def _command(*args):
@@ -157,6 +149,13 @@ def _url(bench, route, public, scheme):
     return value, parsed
 
 
+def _local(value, parsed):
+    """Use the loopback address, because the public address of a CI runner accepts no connections."""
+    host_part = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    value = value.replace(f"@{host_part}:", "@127.0.0.1:", 1)
+    return value, urlsplit(value)
+
+
 def _client(engine, container, value, parsed, public):
     image = IMAGES[engine]
     if engine in ("mysql", "mariadb"):
@@ -191,6 +190,8 @@ def _public_urls(bench, engine, port, scheme, **fields):
     for public in (False, True):
         bench.step = "Read and use the external connection URL" if public else "Read and use the internal connection URL"
         value, parsed = _url(bench, route, public, scheme)
+        if public:
+            value, parsed = _local(value, parsed)
         check(unquote(parsed.password or "") == PASSWORD, "The URL did not preserve the database password")
         check(not public or parsed.port == port, "The external URL points to the wrong public port")
         wait(lambda: _client(engine, container, value, parsed, public) == expected,
@@ -228,7 +229,7 @@ def test_PREN_08(bench):
     wait(lambda: _client("mongodb", container, value, parsed, False) == "1",
          "an authenticated MongoDB reply through the internal URL", 60)
     bench.step = "Connect through the external MongoDB proxy"
-    value, parsed = _url(bench, route, True, "mongodb")
+    value, parsed = _local(*_url(bench, route, True, "mongodb"))
     check(parsed.port == 18552, "The external URL points to the wrong public port")
     wait(lambda: _client("mongodb", container, value, parsed, True) == "1",
          "an authenticated MongoDB reply through the external URL", 60)
@@ -236,7 +237,17 @@ def test_PREN_08(bench):
 
 def test_PREN_09(bench):
     """Use Dragonfly's API URLs to authenticate to its Redis protocol listener."""
-    _public_urls(bench, "dragonfly", 18553, "redis", dragonfly_password=PASSWORD)
+    try:
+        _public_urls(bench, "dragonfly", 18553, "redis", dragonfly_password=PASSWORD)
+    except CheckFailed:
+        if bench.step != "Wait for the running container":
+            raise
+        images = docker("image", "ls", "-q", IMAGES["dragonfly"])
+        check(images, "The Dragonfly image was not pulled")
+        rows = docker("ps", "-aq", "--filter", "ancestor=" + IMAGES["dragonfly"]).split()
+        check(rows, "The image exists, but Coolify created no Dragonfly container")
+        state = inspect(rows[0])["State"]
+        raise CheckFailed(f"The Dragonfly container is {state['Status']} with exit code {state['ExitCode']}") from None
 
 
 def test_PREN_10(bench):
@@ -352,8 +363,15 @@ def test_PREN_14(bench):
     _, parsed = _url(bench, route, False, "mysql")
     mode = parse_qs(parsed.query).get("ssl-mode")
     check(mode == ["REQUIRED"], "The MySQL URL did not require TLS")
-    wait(lambda: (_mysql_tls(container, parsed, mode[0]) or "").startswith("Ssl_cipher\t"),
-         "a MySQL session with a TLS cipher", 60)
+    try:
+        wait(lambda: (_mysql_tls(container, parsed, mode[0]) or "").startswith("Ssl_cipher\t"),
+             "a MySQL session with a TLS cipher", 60)
+    except CheckFailed:
+        row = inspect(container)
+        check(row and row["State"]["Running"] and not row["RestartCount"], "The MySQL container does not keep running")
+        check(_mysql(container, "mysql", "SELECT 1") == "1", "The MySQL administrator cannot log in with TLS available")
+        check(_mysql_tls(container, parsed, "PREFERRED") is not None, "The application user cannot log in")
+        raise CheckFailed("MySQL accepts the login, but not with required TLS") from None
     bench.step = "Disable MySQL TLS enforcement"
     _ui_settings("mysqls", container, enable_ssl="FALSE")
     _start(bench, route, container, started)
