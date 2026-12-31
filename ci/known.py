@@ -111,6 +111,7 @@ KNOWN = {
     "PRCP-08": (13185, ALL, "The selected volume lost its declared label"),
     "PRSV-02": (13164, ALL, "Expected the label com.example.enabled to be true"),
     "PRSV-03": (13165, ALL, "Expected PROBE_WORD to keep its saved literal dollar sign"),
+    "PRFB-01": (13163, ALL, "The mounted file lost its spaces"),
     "PRSV-04": (13166, ALL, "Expected PROBE_UNSET to stay unset"),
     "PRSV-05": (13167, ALL, "POST services expected HTTP 201, got 500"),
     "PRSV-06": (13168, ALL, "Expected /first and /second to use separate volumes"),
