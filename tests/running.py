@@ -100,24 +100,18 @@ def serves(bench, port, text):
 
 
 def withdrawn(hostname, path="/"):
-    """Wait until the proxy answers like it does for a host that never existed."""
-    def status(host_header):
+    """Wait until no resource answers this address. Coolify's default page answers 503 for a known host, else 404."""
+    def status():
         try:
             return httpx.get("http://127.0.0.1" + path, timeout=3, trust_env=False,
-                             headers={"Host": host_header}).status_code
+                             headers={"Host": hostname}).status_code
         except httpx.TransportError:
             return None
 
-    def unrouted():
-        # The answer changes from 404 to 503 when the default page of Coolify is ready.
-        code = status(hostname)
-        return code in (404, 503) and code == status(name() + ".127.0.0.1.sslip.io")
-
     try:
-        wait(unrouted, "the proxy to drop the old route", 45)
+        wait(lambda: status() in (404, 503), "the proxy to drop the old route", 45)
     except CheckFailed:
-        old, unknown = status(hostname), status(name() + ".127.0.0.1.sslip.io")
-        raise CheckFailed(f"The path without a route answers HTTP {old}, an unknown host HTTP {unknown}") from None
+        raise CheckFailed(f"The address without a route answers HTTP {status()}") from None
 
 
 def proxy(bench):
