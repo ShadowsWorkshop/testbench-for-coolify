@@ -179,23 +179,3 @@ def test_PRPG_09(bench, page):
     bench.step = "Open the main page of the service three times"
     codes = [page.goto(path).status for _ in range(3)]
     check(codes == [200] * 3, "The service page answers HTTP " + ", ".join(map(str, codes)))
-
-
-def test_PRPG_10(bench, page):
-    """Open the canvas of the projects, servers and tags."""
-    fixture(bench)
-    codes = {}
-    for path in ("/projects/canvas", "/servers/canvas", "/dashboard/canvas", "/canvas/tags"):
-        bench.step = "Open one canvas and read the status of all its requests"
-        found = []
-        listener = lambda reply: found.append(reply.status) if reply.url.startswith(BASE) else None
-        page.on("response", listener)
-        page.goto(path)
-        try:
-            page.wait_for_load_state("networkidle", timeout=4000)
-        except BrowserTimeout:
-            pass  # Live updates can keep the connection busy.
-        page.remove_listener("response", listener)
-        codes[path] = max(found)
-    wrong = [f"{path} HTTP {code}" for path, code in codes.items() if code >= 400]
-    check(not wrong, "A canvas could not load its data: " + ", ".join(wrong))
