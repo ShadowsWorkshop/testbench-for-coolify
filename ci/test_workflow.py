@@ -31,9 +31,9 @@ class WorkflowTests(unittest.TestCase):
 
     def test_matrix(self):
         jobs = select({})["include"]
-        self.assertEqual(len(jobs), 20)
+        self.assertEqual(len(jobs), 22)
         self.assertEqual(sum(len(j["cases"]) for j in jobs), 84)
-        for cluster in ("compose", "databases", "services", "runtime", "applications", "lifecycle", "fuzz"):
+        for cluster in ("compose", "services", "runtime", "applications", "lifecycle", "fuzz"):
             group = select({"cluster": cluster})["include"]
             self.assertEqual([j["database"] for j in group], ["postgres", "sqlite"])
             self.assertEqual(group[0]["cases"], group[1]["cases"])
@@ -53,6 +53,19 @@ class WorkflowTests(unittest.TestCase):
             select(dict(test_id="unknown"))
         with self.assertRaises(ValueError):
             resolve("other/repository:go")
+
+    def test_database_shards(self):
+        jobs = select(dict(cluster="databases"))["include"]
+        self.assertEqual(len(jobs), 4)
+        for db in ("postgres", "sqlite"):
+            groups = {j["shard"]: j["cases"] for j in jobs if j["database"] == db}
+            self.assertEqual(groups, {"mysql": ["DB-04", "DB-07"],
+                                      "postgres-redis": ["DB-01", "DB-05", "DB-06"]})
+            for shard, cases in groups.items():
+                for case in cases:
+                    single, = select(dict(database=db, test_id=case))["include"]
+                    self.assertEqual(single, dict(database=db, cluster="databases", shard=shard,
+                                                  cases=[case], browser=False))
 
     def test_php_comparison(self):
         php = select({"cluster": "php"})["include"]
@@ -193,7 +206,8 @@ class WorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for job in matrix["include"]:
-                folder = root / f"results-{job['database']}-{job['cluster']}"
+                suffix = "-" + job["shard"] if "shard" in job else ""
+                folder = root / f"results-{job['database']}-{job['cluster']}{suffix}"
                 folder.mkdir()
                 if job["cluster"] == "php":
                     job["php_digest"] = PHP_DIGEST

@@ -66,7 +66,7 @@ jobs:
   test:
     needs: plan
     if: needs.plan.outputs.skip == 'false'
-    name: ${{ matrix.cluster == 'php' && 'PHP' || 'Go' }} / ${{ matrix.database }} / ${{ matrix.cluster }} / 1 of 1
+    name: ${{ matrix.cluster == 'php' && 'PHP' || 'Go' }} / ${{ matrix.database }} / ${{ matrix.cluster }} / ${{ matrix.shard || '1 of 1' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -94,7 +94,7 @@ jobs:
       - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
-          name: results-${{ matrix.database }}-${{ matrix.cluster }}
+          name: results-${{ matrix.database }}-${{ matrix.cluster }}${{ matrix.shard && format('-{0}', matrix.shard) || '' }}
           path: results/
           if-no-files-found: error
           retention-days: 7

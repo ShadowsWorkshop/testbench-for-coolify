@@ -65,7 +65,8 @@ def evaluate(matrix, shards, digest):
     for job in matrix["include"]:
         db, cluster = job["database"], job["cluster"]
         profile = "php" if cluster == "php" else db
-        folder = shards / f"results-{db}-{cluster}"
+        label = f"{cluster}-{job['shard']}" if "shard" in job else cluster
+        folder = shards / f"results-{db}-{label}"
         expected.add(folder.name)
         cases = job["cases"]
         try:
@@ -73,7 +74,7 @@ def evaluate(matrix, shards, digest):
             image = job["php_digest"] if cluster == "php" else digest
             if (meta["database"], meta["cluster"], meta["digest"]) != (db, cluster, image):
                 raise ValueError("Shard identity mismatch")
-            notes.append(f"- {db} / {cluster} took {int(meta['elapsed'])}s")
+            notes.append(f"- {db} / {label} took {int(meta['elapsed'])}s")
             records = json.loads((folder / "cases.json").read_text())
             if sorted(r["id"] for r in records) != sorted(cases):
                 raise ValueError("Missing, duplicate or unexpected IDs")
@@ -88,7 +89,7 @@ def evaluate(matrix, shards, digest):
                         issues.append(f"{case} has empty or different inputs across profiles")
                         complete = passed = False
         except (OSError, KeyError, ValueError, TypeError):
-            notes.append(f"- **{db} / {cluster}** has missing or invalid results")
+            notes.append(f"- **{db} / {label}** has missing or invalid results")
             records = [dict(id=case, status="blocked", seconds=0, detail="Missing or invalid results")
                        for case in cases]
         for record in records:
@@ -104,7 +105,7 @@ def evaluate(matrix, shards, digest):
                 # Keep the error at the end of a long step description.
                 short = detail if len(detail) <= 160 else "..." + detail[-157:]
                 target = failures if status == "failed" else blocked
-                target.append(f"{status.upper()} {case} {db}/{cluster}: {short}")
+                target.append(f"{status.upper()} {case} {db}/{label}: {short}")
     if any(p.name not in expected for p in shards.glob("results-*")):
         issues.append("Unexpected shard artifact")
         complete = passed = False

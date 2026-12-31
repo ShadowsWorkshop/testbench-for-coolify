@@ -7,10 +7,11 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 IMAGE = "ghcr.io/coollabsio/coolify"
+DB_SHARDS = {"mysql": ["DB-04", "DB-07"], "postgres-redis": ["DB-01", "DB-05", "DB-06"]}
 CASES = {
+    "databases": [case for shard in DB_SHARDS.values() for case in shard],
     "deployment": ["DEP-01", "DEP-02", "DEP-03", "DEP-04"],
     "compose": ["APP-02"],
-    "databases": ["DB-01", "DB-04", "DB-05", "DB-06", "DB-07"],
     "services": ["SVC-01", "SVC-02"],
     "runtime": ["GO-04", "GO-01", "GO-02", "GO-03"],  # Restart Coolify last.
     "applications": ["APP-06", "APP-08"],
@@ -48,14 +49,22 @@ def select(inputs):
             if group == "recovery" and db != "sqlite":
                 continue
             if selected and database in ("both", db):
-                jobs.append(dict(database=db, cluster=group, cases=selected,
-                                 browser=not BROWSER.isdisjoint(selected)))
+                if group == "databases":
+                    for shard, members in DB_SHARDS.items():
+                        cases = [key for key in members if key in selected]
+                        if cases:
+                            jobs.append(dict(database=db, cluster=group, shard=shard,
+                                             cases=cases, browser=False))
+                else:
+                    jobs.append(dict(database=db, cluster=group, cases=selected,
+                                     browser=not BROWSER.isdisjoint(selected)))
     # Keep an explicit Go case selection isolated. Use the php cluster for a PHP replay.
     compare = cluster == "all" and not case and suite != "smoke"
     if database != "sqlite" and (cluster == "php" or compare):
         shared = [key for key in PHP_CASES if not case or key == case]
         if shared:
-            jobs.append(dict(database="postgres", cluster="php", cases=shared, browser=False))
+            # Leave short core and recovery jobs for the next available slots.
+            jobs.insert(0, dict(database="postgres", cluster="php", cases=shared, browser=False))
     if not jobs:
         raise ValueError("No matching case. Check the test ID and cluster.")
     return {"include": jobs}

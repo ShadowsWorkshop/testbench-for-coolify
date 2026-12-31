@@ -29,6 +29,9 @@ with sync_playwright() as playwright:
 }
 
 prepare_fixture() {
+  if [[ " $CASES " =~ " DB-0"[47]" " ]]; then
+    docker pull mysql:8.4.7 >/dev/null
+  fi
   if [[ "$CLUSTER" == deployment || "$CLUSTER" == applications || "$CLUSTER" == lifecycle ||
         " $CASES " =~ " GO-0"[1245]" " || " $CASES " =~ " FZ-"(0[689]|10)" " ]]; then
     docker run -d --name fixture-registry -p 127.0.0.1:5000:5000 registry:2.8.3
