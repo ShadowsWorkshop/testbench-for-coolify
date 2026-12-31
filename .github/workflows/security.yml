@@ -1,4 +1,5 @@
-name: Coolify security regressions
+name: Security checks
+run-name: "Security checks · ${{ github.event_name == 'schedule' && 'Scheduled' || 'Manual' }} · #${{ github.run_number }}"
 on:
   schedule:
     - cron: '47 0,12 * * *'

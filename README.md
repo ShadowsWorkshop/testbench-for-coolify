@@ -18,7 +18,7 @@ The database in this table stores Coolify's own data. Either Go installation can
 
 ## Private security regressions
 
-Run **Actions → Coolify security regressions → Run workflow**. This [separate workflow](.github/workflows/security.yml) also runs at 00:47 and 12:47 UTC. Each of the three profiles uses a fresh production installation and the same [policy checks](ci/security.py).
+Run **Actions → Security checks → Run workflow**. This [separate workflow](.github/workflows/security.yml) also runs at 00:47 and 12:47 UTC. Each of the three profiles uses a fresh production installation and the same [policy checks](ci/security.py).
 
 The checks cover the seeded registration setting, API enablement, saved read permission, one audit event for a project rename, and session cookie attributes including a 17-minute expiry. They check settings, permissions and the audit record again after restart and backup recovery. They also check the runner package pins and look for the synthetic read token in Coolify container logs. The expiry check reads the cookie metadata. It does not wait for a session to expire.
 
@@ -36,7 +36,7 @@ Keep the private identity outside the repository and Actions. A fork needs its o
 
 **Automatic runs** check the `go` tag at 00:17 and 12:17 UTC with a fresh seed. A new digest or a missing check record starts all 34 test jobs. A matching completed digest starts the 12 hunt jobs. A failed assertion counts as a completed check. Missing or blocked cases leave the run incomplete. Check records expire after 30 days.
 
-**Manual runs** start from **Actions → Test Coolify → Run workflow** once the [workflow](.github/workflows/test.yml) is on the default branch. They always run the selected checks, even for an unchanged image.
+**Manual runs** start from **Actions → Functional tests → Run workflow**. The [workflow](.github/workflows/test.yml) always runs the selected checks, even for an unchanged image. Run titles show the suite or case ID, any selected cluster, the database selection and the run number.
 
 | Input | Default | Use |
 | --- | --- | --- |

@@ -1,4 +1,17 @@
-name: Test Coolify
+name: Functional tests
+run-name: >-
+  ${{ format('{0}{1} · {2} · #{3}',
+      github.event_name == 'schedule' && 'Scheduled hunt' ||
+      inputs.test_id || inputs.cluster == 'hunt' && 'Hunt only' ||
+      inputs.suite == 'hunt' && 'Bug hunt' || inputs.suite == 'smoke' && 'Smoke tests' ||
+      inputs.suite == 'full' && 'Full suite' || 'Standard suite',
+      inputs.cluster == 'php' && ' · PHP' ||
+      inputs.cluster == 'hunt' && inputs.test_id && ' · Go' ||
+      inputs.cluster && inputs.cluster != 'all' && inputs.cluster != 'hunt' && format(' · {0}', inputs.cluster) || '',
+      inputs.cluster == 'php' && 'PostgreSQL' ||
+      (inputs.cluster == 'recovery' || inputs.test_id == 'GO-05' || inputs.test_id == 'GO-06') && 'SQLite' ||
+      inputs.database == 'postgres' && 'PostgreSQL' || inputs.database == 'sqlite' && 'SQLite' || 'PostgreSQL + SQLite',
+      github.run_number) }}
 on:
   schedule:
     - cron: '17 0,12 * * *'
