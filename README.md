@@ -55,6 +55,14 @@ Select suite `hunt` and leave cluster set to `all` for 338 checks in 40 test job
 
 The [76 cases](ci/hunt.py) cover projects, environments, Docker images, inline Dockerfiles, application variables and PostgreSQL settings. Go on PostgreSQL, Go on SQLite and PHP on PostgreSQL receive the same inputs. Each case plans six trials with four actions per trial, for 5,472 actions across all profiles. A case stops at its first failure. The report counts attempted actions separately from diagnostic replays and flags differences in saved values, field types and validation results.
 
+### Known issues
+
+[ci/known.py](ci/known.py) lists the bugs already reported to Coolify, with the case, the affected profiles and the exact error. A matching failure shows as `known` with a link to the report, and the run stays green. Any other error in the same case still fails the run.
+
+When a listed case passes, the summary shows `FIXED`. Verify the fix, close the tracking issue and remove the entry. A later regression then fails the run again.
+
+### Docker cases
+
 H-61 through H-72 create stopped applications. They check image references, tag lengths, port lists, Dockerfile encoding, build targets and port inference. H-73 through H-76 edit existing image applications. For live tests on both Go databases, select `lifecycle`. APP-10 switches Dockerfile stages and APP-11 switches image tags from `0` to `1`. Both check the HTTP response after each deployment.
 
 H-57 reports how often a valid first edit persisted when a second edit failed validation. It checks the rejected item, compares results across profiles and verifies the corrected retry. Variable diagnostics include generated comments and flags only.

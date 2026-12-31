@@ -65,6 +65,10 @@ Run the [case catalog](ci/hunt.py) through the [hunt runner](tests/test_hunt.py)
 - H-69 ignored a lowercase `expose` instruction and saved port 80 on all three profiles. The mixed-case forms did not run.
 - H-70 expected the port of the last build stage. Coolify documents the first `EXPOSE` port, so the case now expects that.
 
+[Hunt #29](https://github.com/ShadowsWorkshop/testbench-for-coolify/actions/runs/52933719221) reran the generated cases. H-70 passed on all three profiles. H-61 saved `00`, `0001` and a version tag, then lost `0`. H-69 saved the uppercase port, then ignored `expose`.
+
+Reported bugs are listed in [ci/known.py](ci/known.py) and no longer fail a run. Unchecked cases below stay open until the fix is verified.
+
 - [x] **H-01 through H-09** · Round-trip project names and descriptions, reject invalid lengths and preserve concurrent edits.
 - [x] **H-10 through H-12** · Check normalized environment names and exact duplicates.
 - [ ] **H-13 and H-14** · Reject case-only and slash-normalized duplicates with HTTP 409.
@@ -84,7 +88,7 @@ Run the [case catalog](ci/hunt.py) through the [hunt runner](tests/test_hunt.py)
 - [x] **H-62 through H-66** · Create Docker image applications with pasted references, a registry port, multiple exposed ports, and tags or ports at and beyond the limits.
 - [x] **H-67 and H-68** · Check default, explicit and inferred Dockerfile ports.
 - [ ] **H-69** · Compare uppercase, lowercase and mixed-case `EXPOSE` instructions.
-- [ ] **H-70** · Use the first `EXPOSE` port when the build and runtime stages differ.
+- [x] **H-70** · Use the first `EXPOSE` port when the build and runtime stages differ.
 - [x] **H-71 and H-72** · Check Dockerfile encoding and stage name validation. Read back the selected target.
 - [x] **H-73 through H-76** · Edit repositories, tags and port lists. Check that rejected edits leave the old settings intact and concurrent edits both persist.
 
