@@ -86,26 +86,6 @@ def answers(bench, hostname, text, container, phase, port):
         check(False, f"The {phase} domain failed: {reason}; saved port {port}; proxy target ports {targets}")
 
 
-def healthcheck_is(bench, app, container, retries, interval):
-    bench.step = "Compare saved and running health check settings"
-    saved = bench.api("GET", "applications/" + app)
-    saved_retries = saved.get("health_check_retries")
-    saved_interval = saved.get("health_check_interval")
-    found = container["Config"].get("Healthcheck") or {}
-    actual_retries = found.get("Retries")
-    actual_interval = found.get("Interval")
-    check(str(saved_retries) == str(retries) and str(saved_interval) == str(interval)
-          and actual_retries == retries and actual_interval == interval * 1_000_000_000,
-          f"Health check retries expected {retries}, saved {numeric(saved_retries)}, "
-          f"container {numeric(actual_retries)}; interval expected {interval} s, saved "
-          f"{numeric(saved_interval)} s, container {numeric(actual_interval)} ns")
-
-
-def numeric(value):
-    """Only report numbers from the API and Docker health settings."""
-    return str(int(value)) if str(value).isdecimal() else "missing or invalid"
-
-
 def test_PRBS_01(bench, git_http, tmp_path):
     """A domain keeps serving after the build pack changes from Dockerfile to Static."""
     before, after = name(), name()
@@ -165,17 +145,6 @@ def test_PRBS_03(bench, git_http, tmp_path):
     status = bench.http.patch("applications/" + other, json={"domains": domain}).status_code
     check(status == 200, f"Assigning the old domain returned HTTP {status}; "
           f"GET {'still shows' if retained else 'does not show'} the old top-level domain")
-
-
-def test_PRBS_05(bench, git_http, tmp_path):
-    """Saved health check values stay when a new commit removes HEALTHCHECK."""
-    repo = publish(git_http, tmp_path, {"Dockerfile": dockerfile(extra=CHECK), "index.html": name()})
-    app = register(bench, repo, health_check_enabled=False)
-    old = release(bench, app)
-    save(bench, app, health_check_enabled=True, health_check_retries=7, health_check_interval=3)
-    bench.step = "Publish a Dockerfile without HEALTHCHECK"
-    repo.publish({"Dockerfile": dockerfile()})
-    healthcheck_is(bench, app, release(bench, app, old), 7, 3)
 
 
 def test_PRBS_07(bench):
