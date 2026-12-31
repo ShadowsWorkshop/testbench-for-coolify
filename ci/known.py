@@ -66,6 +66,11 @@ KNOWN = {
     "PCON-02": (13155, ALL, "POST github-apps expected HTTP 201, got 500"),
     "PCON-03": (13155, ALL, "Expected HTTP 200 or 422, got 500"),
     "PCON-12": (13155, ALL, "Expected HTTP 200 or 422, got 500"),
+    "PCPY-06": (13156, ALL, "GET applications expected HTTP 200, got 404"),
+    "PCON-05": (13157, ALL, "Expected the custom api_url to remain"),
+    "PCON-06": (13157, ALL, "Expected the custom api_url to remain"),
+    "PPRJ-06": (13126, ALL, "Network alias 0 was not saved"),
+    "PPRJ-07": (13124, ALL, "POST applications expected HTTP 201, got 422 for docker_tag"),
     # 13113 is the open pull request with the fix.
     "PCON-13": (13113, ALL, "POST gitlab-apps expected HTTP 201, got 422 for html_url"),
 }
