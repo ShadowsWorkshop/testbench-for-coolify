@@ -78,7 +78,8 @@ def receiver(bench):
     if inspect(RECEIVER):
         return
     bench.step = "Start the notification receiver"
-    docker("network", "create", "--subnet", "11.77.0.0/24", NETWORK)
+    # Internal: a second gateway can change the default route of the Coolify containers.
+    docker("network", "create", "--internal", "--subnet", "11.77.0.0/24", NETWORK)
     docker("run", "-d", "--name", RECEIVER, "--network", "coolify", IMAGE, "python", "-c", SERVER)
     docker("network", "connect", "--ip", ADDRESS, NETWORK, RECEIVER)
     for part in docker("ps", "--filter", "name=^/coolify", "--format", "{{.Names}}").splitlines():
