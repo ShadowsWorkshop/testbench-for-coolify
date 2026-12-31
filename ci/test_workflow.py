@@ -187,7 +187,7 @@ class WorkflowTests(unittest.TestCase):
             def steps(case):
                 return sequence("42", case, trial)
 
-            self.assertEqual(steps("H-61")[0]["fields"]["docker_registry_image_tag"], "0")
+            self.assertEqual(steps("H-61")[-1]["fields"]["docker_registry_image_tag"], "0")
             for step in steps("H-62"):
                 saved = step["expected"]
                 self.assertEqual(step["fields"]["docker_registry_image_name"],
@@ -208,7 +208,7 @@ class WorkflowTests(unittest.TestCase):
                     if i == 68:
                         self.assertEqual(step["expected"]["ports_exposes"], step["fields"]["ports_exposes"])
                     elif i == 70:
-                        self.assertTrue(source.endswith("EXPOSE " + step["expected"]["ports_exposes"] + "\n"))
+                        self.assertTrue(source.startswith("FROM scratch\nEXPOSE " + step["expected"]["ports_exposes"] + "\n"))
 
     def test_shorten_without_losing_the_trigger(self):
         steps = sequence("9", "H-08", 0)

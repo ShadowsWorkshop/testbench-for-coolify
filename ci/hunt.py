@@ -73,7 +73,7 @@ HUNTS = {
     "H-67": ("docker", "Infer the Dockerfile port or use 80 without EXPOSE"),
     "H-68": ("docker", "Prefer explicit Dockerfile ports over EXPOSE"),
     "H-69": ("docker", "Read lowercase and mixed-case EXPOSE instructions"),
-    "H-70": ("docker", "Infer the runtime port instead of an unrelated build stage port"),
+    "H-70": ("docker", "Use the first exposed port across build stages"),
     "H-71": ("docker", "Reject unencoded Dockerfiles and accept the encoded text"),
     "H-72": ("docker", "Keep the requested build stage and reject invalid target names"),
     "H-73": ("application", "Change a nested image repository separately from its tag"),
@@ -111,7 +111,7 @@ def docker_creations(case, rng):
     expose = "EXPOSE " + port
     match case:
         case "H-61":
-            return [image(value) for value in ("0", "00", "0001", tag)]
+            return [image(value) for value in ("00", "0001", tag, "0")]
         case "H-62":
             return [image(value, pasted=True) for value in (tag, "RC.2", "2026-12-31", "1_2")]
         case "H-63":
@@ -130,9 +130,11 @@ def docker_creations(case, rng):
         case "H-68":
             return [file(expose, ports, override=True) for ports in ("80", "443,80", "8080", "80,443")]
         case "H-69":
-            return [file(keyword + " " + port) for keyword in ("expose", "Expose", "eXpOsE", "EXPOSE")]
+            return [file(keyword + " " + port) for keyword in ("EXPOSE", "expose", "Expose", "eXpOsE")]
         case "H-70":
-            return [file(f"EXPOSE {build}\nFROM scratch AS runtime\n{expose}") for build in (3000, 8080, 80, 443)]
+            # Coolify documents the first EXPOSE port, even when a later stage has its own.
+            return [file(f"EXPOSE {build}\nFROM scratch AS runtime\n{expose}", build)
+                    for build in ("3000", "8080", "80", "443")]
         case "H-71":
             return [file(body, invalid=error) for body in (expose, "# test\n" + expose)
                     for error in ("dockerfile", None)]
