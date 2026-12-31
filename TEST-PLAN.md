@@ -139,8 +139,9 @@ Keep the one-click selection small. Add a template only when it exercises behavi
 ## Phase 3
 
 - [x] Verify PHP `4.7.13` on PostgreSQL with CORE-03, CORE-05, GO-07 and FZ-01 through FZ-03. Compare the generated inputs with both Go profiles.
-- [x] Verify UI-08 and DEP-01 on PHP. Reset and save a project name in Livewire at both viewport widths. Check the deployment status and logs, the HTTP marker and cleanup.
-- [ ] **REF-01** · Run shared project, environment and deployment cases against PHP `4.7.13` and Go on PostgreSQL. Compare user-visible outcomes. Normalize generated IDs, timestamps and hostnames. Record intentional differences, including Go-only worker controls.
+- [x] Verify UI-08 and DEP-01 on PHP `4.7.13`. Reset and save a project name in Livewire at both viewport widths. Check the deployment status and logs, the HTTP marker and cleanup.
+- [ ] Replay H-12 through H-14 on PHP `4.8.0-rc.2.20261230.1` with seed `52922362534`. Compare exact, case-only and slash-normalized duplicate names against the [4.7.13 hunt](https://github.com/ShadowsWorkshop/testbench-for-coolify/actions/runs/52922362534).
+- [ ] **REF-01** · Run shared project, environment and deployment cases against PHP `4.8.0-rc.2.20261230.1` and Go on PostgreSQL. Compare user-visible outcomes. Normalize generated IDs, timestamps and hostnames. Record intentional differences, including Go-only worker controls.
 - [ ] **REF-02** · When the upgrade path is supported, populate PHP with projects, variables, a team and a running fixture. Upgrade a disposable copy to Go on PostgreSQL. Confirm sign-in, record counts, variable expansion and a new deployment.
 - [ ] **REF-03** · For each confirmed regression, retain the smallest reproducing case, its affected image digest and expected behavior. Verify it on the fixed image and keep it in the appropriate suite.
 

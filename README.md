@@ -2,7 +2,7 @@
 
 Testbench checks Coolify images from a user's point of view. It signs in through Chromium, uses the public API, deploys real workloads and checks what those workloads serve.
 
-**Status** · [All 106 standard checks passed](https://github.com/ShadowsWorkshop/testbench-for-coolify/actions/runs/52920181062) across Go and PHP. All checks run on disposable GitHub-hosted runners. No local Python, Docker or Coolify setup is required.
+**Status** · [The previous baseline passed 106 standard checks](https://github.com/ShadowsWorkshop/testbench-for-coolify/actions/runs/52920181062) with PHP 4.7.13. The current comparison uses the PHP release candidate pinned in [ci/images.py](ci/images.py). All checks run on disposable GitHub-hosted runners. No local Python, Docker or Coolify setup is required.
 
 ## What we want to catch
 
@@ -12,7 +12,7 @@ The first target is the Go rewrite with the Svelte dashboard. We run the same sc
 | --- | --- | --- |
 | `ghcr.io/coollabsio/coolify:go` | PostgreSQL and Redis | Test the Go rewrite |
 | `ghcr.io/coollabsio/coolify:go` | SQLite without Redis | Repeat the same checks on the file-based installation |
-| `ghcr.io/coollabsio/coolify:4.7.13` | PostgreSQL and Redis | Compare API, Livewire and deployment behavior with Go |
+| `ghcr.io/coollabsio/coolify:4.8.0-rc.2.20261230.1` | PostgreSQL and Redis | Compare API, Livewire and deployment behavior with Go |
 
 The database in this table stores Coolify's own data. Either Go installation can deploy a separate database for an application.
 
@@ -77,15 +77,17 @@ Smoke uses four Go jobs. Standard and full use 22 test jobs with up to 20 runnin
 | Lifecycle | 1 job | 1 job | Rollback serves the earlier image, restart keeps it, and a named volume retains data across container replacement. |
 | Fuzz | 1 job | 1 job | Check edits, conflicting saves, deleted resources, tag normalization, database settings, dashboard search, bad releases and live container configuration. |
 | Recovery | — | 1 job | Coolify rejects a damaged SQLite backup, restores a valid snapshot and completes a fresh deployment. |
-| PHP 4.7.13 | 1 job | — | Check environment lookup, permissions, project edits, validation, concurrent saves, desktop and mobile forms, deployment logs and the live HTTP response. |
+| PHP 4.8.0-rc.2.20261230.1 | 1 job | — | Check environment lookup, permissions, project edits, validation, concurrent saves, desktop and mobile forms, deployment logs and the live HTTP response. |
 
 Select `databases` to run two shards per Go profile. The `mysql` shard runs DB-04 and DB-07. The `postgres-redis` shard runs DB-01, DB-05 and DB-06. Database artifact names end in `-mysql` or `-postgres-redis`.
 
 Select `recovery` with `both` or `sqlite` to run only the SQLite job.
 
-Select `php` with `both` or `postgres` to run only PHP 4.7.13. Optionally enter `CORE-03`, `CORE-05`, `GO-07`, `FZ-01`, `FZ-02`, `FZ-03`, `UI-08` or `DEP-01`. With `all`, a single standard case ID selects Go only. The image input applies to Go.
+Select `php` with `both` or `postgres` to run only PHP 4.8.0-rc.2.20261230.1. Optionally enter `CORE-03`, `CORE-05`, `GO-07`, `FZ-01`, `FZ-02`, `FZ-03`, `UI-08` or `DEP-01`. With `all`, a single standard case ID selects Go only. The image input applies to Go.
 
 The Actions summary compares the selected Go and PHP profiles by test ID. Open the matching `results-<database>-<cluster>` artifact for timings, selected startup events and failure evidence. A browser failure can include a response timeline and a masked screenshot of the dashboard or project list. The workflow omits raw browser traces, credentials and complete container logs.
+
+If `UI-07` fails, open `UI-07-view.json` for counts of history rows, active selections, log viewers and lines. `UI-07-browser.json` records the timing of page errors, crashes and failed requests without messages or URLs.
 
 ## Replay a generated case
 

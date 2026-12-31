@@ -15,7 +15,7 @@ Use one workflow concurrency group for scheduled and manual runs. Keep the activ
 ### Scheduled runs
 
 1. Check `ghcr.io/coollabsio/coolify:go` twice daily, at 00:17 and 12:17 UTC (`17 0,12 * * *`).
-2. Resolve the Go tag and PHP `4.7.13` once each. Pin every job to the matching digest and record both digests in the report.
+2. Resolve the Go tag and PHP `4.8.0-rc.2.20261230.1` once each. Pin every job to the matching digest and record both digests in the report.
 3. Read the most recent completed scheduled check record from this workflow's default-branch artifacts. Compare its digest with the resolved digest. On a match, run the 12 hunt shards with the new run ID as the seed.
 4. If the digest changed or the record is missing or expired, run all 34 jobs in the `hunt` suite. Fail visibly if the registry cannot resolve the image.
 5. Write a new record only when all planned cases have results. A completed run with assertion failures counts as tested and remains red. A cancelled run, setup failure, timeout with missing results or incomplete report must leave the image eligible for another check.
@@ -53,7 +53,7 @@ A **cluster** groups related scenarios. A **shard** runs a subset of one cluster
 | Lifecycle | 1 of 1 | 1 of 1 |
 | Fuzz | 1 of 1 | 1 of 1 |
 | Recovery | — | 1 of 1 |
-| PHP 4.7.13 | 1 of 1 | — |
+| PHP 4.8.0-rc.2.20261230.1 | 1 of 1 | — |
 
 Smoke selects only Core and Deployment. Each shard runs its cases in sequence. Each case creates its own data and must work alone. A single-case run must include its setup and cleanup.
 
