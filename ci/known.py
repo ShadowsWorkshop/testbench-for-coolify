@@ -88,6 +88,7 @@ KNOWN = {
     "PRDB-07": (13175, ALL, "Redis does not use the password of the custom configuration"),
     "PRDB-10": (13176, ALL, "Coolify accepted the restart, but found the old container after 60s. Its record has a skipped start"),
     "PRUP-11": (13179, ALL, "Cleanup removed the second application's retained image"),
+    "PRCP-06": (13169, ALL, "POST services expected HTTP 201, got 422 for docker_compose_raw"),
     "PRSV-02": (13164, ALL, "Expected the label com.example.enabled to be true"),
     "PRSV-03": (13165, ALL, "Expected PROBE_WORD to keep its saved literal dollar sign"),
     "PRSV-04": (13166, ALL, "Expected PROBE_UNSET to stay unset"),
