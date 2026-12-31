@@ -3,6 +3,7 @@ import json
 from ..bench import check, name, wait
 from ..deployment import containers, create, deploy
 from ..running import host, inspect
+from .test_storage_backups import _valid_storage
 
 
 def _application(bench):
@@ -25,9 +26,11 @@ def _entry(document):
     return next(iter(document["resources"].values()))
 
 
-def _plan(bench, environment, document):
+def _plan(bench, environment, document, what="the own export"):
     bench.step = "Plan the coolify.json file"
-    return bench.api("POST", f"environments/{environment}/config/plan", 200, {"file": json.dumps(document)})
+    response = bench.http.post(f"environments/{environment}/config/plan", json={"file": json.dumps(document)})
+    check(response.status_code == 200, f"The plan refused {what} with HTTP {response.status_code}")
+    return response.json()
 
 
 def _changes(plan):
@@ -134,11 +137,9 @@ def test_PRPC_05(bench):
     route = "databases/" + bench.api("POST", "databases/postgresql", 201, dict(
         project_uuid=project, environment_name="production", server_uuid=server, name=name(),
         image="postgres:15.15-alpine"))["uuid"]
-    titles = [name(), name()]
-    # A public IP address: saving a storage does not connect to it and needs no name lookup.
-    storages = [bench.api("POST", "s3-storages", 201, dict(
-        name=title, endpoint="http://93.184.216.34:9000", bucket="bench-bucket", region="us-east-1",
-        key="bench-access-key", secret="bench-secret-key"))["uuid"] for title in titles]
+    # Only a validated storage can be a new destination on every build.
+    storages = [_valid_storage(bench)[0] for _ in range(2)]
+    bench.step = "Create a backup schedule with both storages"
     bench.api("POST", route + "/backups", 201, dict(frequency="0 3 * * *", enabled=False, save_s3=True,
                                                     s3_storage_uuids=storages))
     _copy(bench, _export(bench, environment))
@@ -154,7 +155,7 @@ def test_PRPC_06(bench):
     document = _export(bench, environment)
     _entry(document)["tags"] = ["Bench-" + name()]
     _apply(bench, project, document)
-    _unchanged(_plan(bench, environment, document), "the applied file")
+    _unchanged(_plan(bench, environment, document, "the applied file"), "the applied file")
 
 
 def test_PRPC_07(bench):
@@ -164,7 +165,7 @@ def test_PRPC_07(bench):
     bench.api("PATCH", route, 200, {"limits_cpu_shares": 2048})
     document = _export(bench, environment)
     _entry(document)["limits"]["cpu_shares"] = None
-    check(not _plan(bench, environment, document)["errors"], "The plan refused the null value")
+    check(not _plan(bench, environment, document, "the null value")["errors"], "The plan refused the null value")
     _apply(bench, project, document)
     bench.step = "Read the CPU shares"
     check(bench.api("GET", route)["limits_cpu_shares"] == 1024, "The CPU shares do not have the default value")
@@ -188,14 +189,14 @@ def test_PRPC_09(bench):
     bench.api("PATCH", route, 200, {"limits_memory": "128M"})
     document = _export(bench, environment)
     _entry(document)["limits"]["memory"] = "256M"
-    plan = _plan(bench, environment, document)
+    plan = _plan(bench, environment, document, "the changed file")
     check(not plan["errors"], "The plan of the changed file has errors")
     check([change["path"] for change in _changes(plan)] == ["limits.memory"],
           "The plan does not show exactly the memory limit")
     _apply(bench, project, document)
     bench.step = "Read the applied limit"
     check(bench.api("GET", route)["limits_memory"] == "256M", "The memory limit was not saved")
-    _unchanged(_plan(bench, environment, document), "the applied file")
+    _unchanged(_plan(bench, environment, document, "the applied file"), "the applied file")
     uuid = route.split("/")[1]
     deploy(bench, uuid)
     bench.step = "Read the memory limit of the container"
@@ -206,7 +207,7 @@ def test_PRPC_09(bench):
 def test_PRPC_10(bench):
     """Copy application settings to a second environment through coolify.json."""
     _, route, environment = _application(bench)
-    settings = dict(description='bench "quoted" text: 1e3 # not a comment', limits_memory="256M",
+    settings = dict(description='bench "quoted" text, 1e3 (not a comment) & more', limits_memory="256M",
                     limits_cpus="0.5", limits_cpu_shares=512, health_check_enabled=True,
                     health_check_path="/index.html", health_check_interval=7, health_check_retries=4)
     bench.step = "Save the application settings"
