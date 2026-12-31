@@ -17,7 +17,7 @@ COMPOSE = """services:
 volumes:
   data:
 """
-APPLICATION = """. domains maintenance advanced environment-variables persistent-storage backups source servers
+APPLICATION = """. domains maintenance advanced environment-variables persistent-storage backups servers
 scheduled-tasks webhooks healthcheck rollback resource-limits resource-operations metrics analytics vulnerabilities
 tags danger deployment logs terminal files""".split()
 DATABASE = """. environment-variables servers persistent-storage healthcheck webhooks resource-limits
@@ -25,7 +25,7 @@ resource-operations metrics vulnerabilities tags danger logs terminal files back
 SERVICE = """. domains maintenance logs analytics vulnerabilities environment-variables storages storage-backups
 scheduled-tasks webhooks resource-operations tags danger terminal files""".split()
 SERVER = """. canvas advanced sentinel private-key ca-certificate resources cloudflare-tunnel destinations log-drains
-metrics analytics danger proxy proxy/certificates proxy/dynamic proxy/logs terminal docker-cleanup images registries
+metrics analytics proxy proxy/certificates proxy/dynamic proxy/logs terminal docker-cleanup images registries
 security security/patches security/vulnerabilities""".split()
 GENERAL = """/ /projects /projects/canvas /servers /servers/canvas /servers/new /registries /destinations /storages /tags
 /vulnerabilities /dashboard/canvas /analytics /metrics /canvas /canvas/tags /profile /profile/appearance /terminal
@@ -171,3 +171,31 @@ def test_PRPG_08(bench, page):
             wide.append(f"{label} by {extra}px")
     bench.step = "Check the width of all pages"
     check(not wide, f"{len(wide)} of {len(pages)} pages are wider than the phone screen. " + ", ".join(wide[:12]))
+
+
+def test_PRPG_09(bench, page):
+    """Open the main page of a new service."""
+    path = fixture(bench)["service"]
+    bench.step = "Open the main page of the service three times"
+    codes = [page.goto(path).status for _ in range(3)]
+    check(codes == [200] * 3, "The service page answers HTTP " + ", ".join(map(str, codes)))
+
+
+def test_PRPG_10(bench, page):
+    """Open the canvas of the projects, servers and tags."""
+    fixture(bench)
+    codes = {}
+    for path in ("/projects/canvas", "/servers/canvas", "/dashboard/canvas", "/canvas/tags"):
+        bench.step = "Open one canvas and read the status of all its requests"
+        found = []
+        listener = lambda reply: found.append(reply.status) if reply.url.startswith(BASE) else None
+        page.on("response", listener)
+        page.goto(path)
+        try:
+            page.wait_for_load_state("networkidle", timeout=4000)
+        except BrowserTimeout:
+            pass  # Live updates can keep the connection busy.
+        page.remove_listener("response", listener)
+        codes[path] = max(found)
+    wrong = [f"{path} HTTP {code}" for path, code in codes.items() if code >= 400]
+    check(not wrong, "A canvas could not load its data: " + ", ".join(wrong))

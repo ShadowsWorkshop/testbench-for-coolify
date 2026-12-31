@@ -114,6 +114,24 @@ def withdrawn(hostname, path="/"):
         raise CheckFailed(f"The address without a route answers HTTP {status()}") from None
 
 
+def _proxy_reason():
+    """Name the known cause in the newest proxy activity. Never return the text of the activity."""
+    sql = "SELECT description FROM activity_log WHERE description LIKE '%coolify-proxy%' OR description LIKE '%Pulling docker image%' ORDER BY id DESC LIMIT 1"
+    rows = sqlite_query(sql) if os.environ["DATABASE"] == "sqlite" else postgres_query(sql, "coolify")
+    if not rows:
+        return "no activity was saved"
+    text = str(rows[0][0]).lower()
+    for label, parts in (("registry limit", ("toomanyrequests", "rate limit")),
+                         ("port in use", ("port is already allocated", "address already in use")),
+                         ("registry timeout", ("timeout", "deadline exceeded", "connection reset", "eof")),
+                         ("image not found", ("manifest unknown", "not found")),
+                         ("name conflict", ("is already in use",)),
+                         ("network", ("network",))):
+        if any(part in text for part in parts):
+            return label
+    return "the activity stopped after the pull" if "pulling" in text else "unknown"
+
+
 def proxy(bench):
     """Start the Coolify proxy through the API. If it does not start, say how far it came."""
     route = "servers/" + host(bench) + "/proxy"
@@ -136,7 +154,8 @@ def proxy(bench):
             state = "it has an image but no container" if docker("image", "ls", "-q", "traefik") else "its image is missing"
         saved = str(bench.api("GET", route).get("status"))
         saved = saved if saved in ("running", "restarting", "starting", "exited", "error", "None") else "another value"
-        raise CheckFailed(f"The proxy did not start after a {action}: {state}. Saved status: {saved}") from None
+        raise CheckFailed(f"The proxy did not start after a {action}: {state}. Saved status: {saved}. "
+                          f"Reason: {_proxy_reason()}") from None
 
 
 def skipped_start(uuid):
