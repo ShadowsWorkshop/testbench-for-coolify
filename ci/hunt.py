@@ -39,6 +39,18 @@ HUNTS = {
     "H-34": ("database", "Reject a negative start period without renaming the user"),
     "H-35": ("database", "Preserve the timeout on repeated interval changes"),
     "H-36": ("database", "Change database and user concurrently"),
+    "H-37": ("project", "Keep the project name when a rename is blank"),
+    "H-38": ("environment", "Keep the environment name when a rename is blank"),
+    "H-39": ("application", "Keep the application name when a rename is blank"),
+    "H-40": ("database", "Keep the database resource name when a rename is blank"),
+    "H-41": ("project", "Preserve numeric names and a zero description across partial edits"),
+    "H-42": ("environment", "Resolve the new name and retire the old link after each rename"),
+    "H-43": ("application", "Keep numeric image tags across port changes"),
+    "H-44": ("database", "Clear and restore descriptions without losing the configured database"),
+    "H-45": ("project", "Reject stale edits after recreating a same-named project"),
+    "H-46": ("environment", "Reject stale edits after recreating a same-named environment"),
+    "H-47": ("application", "Keep memory limits when a fractional CPU edit is invalid"),
+    "H-48": ("database", "Keep memory limits when a fractional CPU edit is invalid"),
 }
 
 TRIALS = 6
@@ -136,6 +148,27 @@ def sequence(seed, case, trial):
             return repeat(edit(health_check_interval=number()), edit(health_check_timeout=number()))
         case "H-36":
             return [parallel(dict(postgres_db=db+str(i)), dict(postgres_user=user+str(i))) for i in range(4)]
+        case "H-37" | "H-38" | "H-39" | "H-40":
+            return [edit(name="team-" + x), edit(422, name=""), edit(name="team-" + y), edit(422, name="   ")]
+        case "H-41":
+            return [edit(name=f"00{number()}"), edit(description="0"), edit(name="000"), edit(description=x)]
+        case "H-42":
+            return [dict(edit(name=prefix + x), action="rename_lookup")
+                    for prefix in ("Release #", "QA+", "team/", "test & ")]
+        case "H-43":
+            return [edit(docker_registry_image_tag="0"), edit(ports_exposes=str(8000 + number())),
+                    edit(docker_registry_image_tag="0001"), edit(ports_exposes="8080")]
+        case "H-44":
+            return [edit(postgres_db=db, description=x), edit(description=""),
+                    edit(description="0"), edit(description=None)]
+        case "H-45" | "H-46":
+            label = "stage-" + x.lower()
+            return [edit(name=label), dict(action="delete"), dict(action="recreate", name=label),
+                    dict(action="stale_patch", fields=dict(name="late-" + y), status=404)]
+        case "H-47" | "H-48":
+            memory = f"{number() * 32}m"
+            return [edit(limits_cpus="0.5", limits_memory=memory), edit(limits_cpus="1.25"),
+                    edit(422, limits_cpus="1,5", limits_memory="16m"), edit(limits_cpus="0.75")]
     raise ValueError("Unknown hunt case")
 
 
@@ -144,6 +177,9 @@ def shortest(steps, reproduces):
     for size in range(len(steps)):
         for prefix in combinations(steps[:-1], size):
             candidate = [*prefix, steps[-1]]
+            # A stale edit only tests name reuse after the original rename, deletion and recreation.
+            if steps[-1]["action"] == "stale_patch" and len(candidate) != len(steps):
+                continue
             # A recreated environment needs a preceding deletion.
             if any(s["action"] == "recreate" for s in candidate) and not any(
                     s["action"] == "delete" for s in candidate):

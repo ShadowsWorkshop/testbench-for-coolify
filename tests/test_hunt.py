@@ -4,6 +4,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
+from urllib.parse import quote
 
 import pytest
 
@@ -55,7 +56,7 @@ def run_trial(bench, domain, steps, results):
     before = bench.api("GET", read)
     keys = {key for step in steps for key in fields_in(step)}
     expected = {key: before[key] for key in keys if key in before}
-    frozen = None
+    deleted_write = deleted_read = None
     for step in steps:
         action = step["action"]
         event = {"action": action}
@@ -63,21 +64,27 @@ def run_trial(bench, domain, steps, results):
         if action == "delete":
             bench.api("DELETE", write)
             bench.api("GET", read, 404)
-            frozen = read
+            deleted_write, deleted_read = write, read
             event["status"] = 404
             continue
         if action == "recreate":
             parent = write.rsplit("/", 1)[0]
-            root = parent.rsplit("/", 1)[0]
             uuid = bench.api("POST", parent, 201, dict(name=step["name"]))["uuid"]
-            write, read = parent + "/" + uuid, root + "/" + uuid
-            check(read != frozen, "Recreated environment reused deleted UUID")
-            bench.api("GET", frozen, 404)
-            expected = dict(name=step["name"].lower())
+            write = parent + "/" + uuid
+            read = deleted_read.rsplit("/", 1)[0] + "/" + uuid
+            check(read != deleted_read, "Recreated resource reused deleted UUID")
+            bench.api("GET", deleted_read, 404)
+            expected = dict(name=step["name"].lower() if domain == "environment" else step["name"])
             event["status"] = 201
+        elif action == "stale_patch":
+            bench.api("PATCH", deleted_write, 404, step["fields"])
+            bench.api("GET", deleted_read, 404)
+            event["status"] = 404
         else:
             fields = step["fields"]
             status = step.get("status") or (201 if domain == "project" else 200)
+            if action == "rename_lookup":
+                old_name = expected["name"]
             if action == "parallel":
                 ready = Barrier(2)
 
@@ -92,6 +99,13 @@ def run_trial(bench, domain, steps, results):
                 try:
                     answer = bench.api("PATCH", write, status, fields)
                 except CheckFailed as error:
+                    if status == 422 and "name" in fields and not fields["name"].strip():
+                        saved = bench.api("GET", read)
+                        event["name_unchanged"] = saved.get("name") == expected["name"]
+                        if "name" in saved and not (saved["name"] or "").strip():
+                            raise CheckFailed(f"{error}. GET confirmed a blank name was saved") from error
+                        if not event["name_unchanged"]:
+                            raise CheckFailed(f"{error}. GET confirmed the old name changed") from error
                     if domain == "environment" and status == 409:
                         # Distinguish an unexpected status from a persisted duplicate.
                         envs = bench.api("GET", write.rsplit("/", 1)[0])
@@ -116,6 +130,11 @@ def run_trial(bench, domain, steps, results):
         row = bench.api("GET", read)
         check(row.get("uuid") == read.rsplit("/", 1)[1], "Read returned a different resource")
         verify(row, expected)
+        if action == "rename_lookup":
+            root = read.rsplit("/", 1)[0] + "/"
+            found = bench.api("GET", root + quote(expected["name"], safe=""))
+            check(found.get("uuid") == row["uuid"], "New environment link resolved to another UUID")
+            bench.api("GET", root + quote(old_name, safe=""), 404)
         if domain == "environment":
             names = [e["name"] for e in bench.api("GET", write.rsplit("/", 1)[0])]
             check(len(names) == len(set(names)), "Expected unique environment names, found duplicates")
@@ -144,11 +163,16 @@ def write_issue(case, seed, trial, steps, error, reduced):
     profile = f"PHP {PHP_VERSION}" if os.environ["CLUSTER"] == "php" else "Go"
     label = "Shortest reproduced subsequence" if reduced else "Original failing prefix (replay unconfirmed)"
     example = json.dumps(reduced or steps, ensure_ascii=False, indent=2)
+    extra = ""
+    if case in ("H-45", "H-46"):
+        extra = " For `stale_patch`, PATCH the deleted UUID and verify the replacement is unchanged."
+    elif case == "H-42":
+        extra = " For `rename_lookup`, GET by the new name and check that the old name returns 404."
     (OUT / f"{case}-issue.md").write_text(
         f"## {case} · {title}\n\n{profile} / {os.environ['DATABASE']} / `{os.environ['DIGEST']}`\n\n"
         f"Testbench `{os.environ['GITHUB_SHA']}`, seed `{seed}`, trial {trial + 1}.\n\n"
         f"1. Start a fresh seeded instance and create a project. {setup}\n"
-        f"2. Apply these actions in order. Read the resource after each edit.\n"
+        f"2. Apply these actions in order. Read the resource after each edit.{extra}\n"
         f"3. Alternatively dispatch the workflow with `{case}-replay.json` from this artifact.\n\n"
         f"### {label}\n\n~~~json\n{example}\n~~~\n\n"
         "### Expected\n\nSuccessful edits persist exactly, omitted fields stay unchanged and rejected edits "

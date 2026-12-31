@@ -160,9 +160,11 @@ class WorkflowTests(unittest.TestCase):
 
     def test_hunt_matrix_and_generation(self):
         jobs = select(dict(suite="hunt"))["include"]
-        self.assertEqual(sum(len(j["cases"]) for j in jobs), 214)
+        self.assertEqual(sum(len(j["cases"]) for j in jobs), 250)
         self.assertEqual(len({(j["database"], j["cluster"], j.get("shard")) for j in jobs}), 34)
         hunts = select(dict(cluster="hunt"))["include"]
+        self.assertEqual(len(hunts), 12)
+        self.assertTrue(all(len(job["cases"]) == 12 for job in hunts))
         for case in HUNTS:
             selected = select(dict(test_id=case))["include"]
             self.assertEqual([(j["database"], j["cluster"]) for j in selected],
@@ -184,6 +186,23 @@ class WorkflowTests(unittest.TestCase):
         self.assertIsNone(shortest(steps, lambda seq: False))
         lifecycle = sequence("9", "H-17", 0)[:3]
         self.assertEqual(shortest(lifecycle, lambda seq: True), lifecycle[1:])
+        for case in ("H-45", "H-46"):
+            stale = sequence("9", case, 0)
+            self.assertEqual(stale[0]["fields"]["name"], stale[2]["name"])
+            self.assertEqual(shortest(stale, lambda seq: True), stale)
+
+    def test_rejected_edits_have_distinct_values(self):
+        for i in range(TRIALS):
+            for case in ("H-37", "H-38", "H-39", "H-40"):
+                edits = sequence("9", case, i)
+                for valid, blank in (edits[:2], edits[2:]):
+                    self.assertTrue(valid["fields"]["name"].strip())
+                    self.assertFalse(blank["fields"]["name"].strip())
+                    self.assertEqual(blank["status"], 422)
+            for case in ("H-47", "H-48"):
+                first, _, invalid, _ = sequence("9", case, i)
+                self.assertNotEqual(first["fields"]["limits_memory"], invalid["fields"]["limits_memory"])
+                self.assertEqual(invalid["status"], 422)
 
     def test_hunt_observations(self):
         matrix = select(dict(test_id="H-01"))
