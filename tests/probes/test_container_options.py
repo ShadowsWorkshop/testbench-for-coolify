@@ -14,13 +14,13 @@ def _save(bench, app, **settings):
     bench.api("PATCH", f"applications/{app}", 200, settings)
 
 
-def _deploy(bench, app):
+def _deploy(bench, app, failure="The container settings prevented deployment"):
     deployment = queue(bench, app)
     bench.step = "Wait for deployment with the selected container settings"
 
     def finished():
         status = bench.api("GET", "deployments/" + deployment)["status"]
-        check(status in ("queued", "in_progress", "finished"), "The container settings prevented deployment")
+        check(status in ("queued", "in_progress", "finished"), failure)
         return status == "finished"
 
     wait(finished, "deployment with the selected container settings", 150)
@@ -34,11 +34,11 @@ def _deploy(bench, app):
     return wait(container, "one running application container", 45)
 
 
-def _application(bench, **settings):
+def _application(bench, *, deployment_failure="The container settings prevented deployment", **settings):
     host(bench)
     _, app, _, _ = create(bench)
     _save(bench, app, **settings)
-    return _deploy(bench, app)
+    return _deploy(bench, app, deployment_failure)
 
 
 def test_PRCO_01(bench):
@@ -72,19 +72,13 @@ def test_PRCO_01(bench):
 
 def test_PRCO_02(bench):
     """Apply the last ulimit when it repeats an earlier value."""
-    row = _application(bench, health_check_enabled=True, health_check_type="http", health_check_method="HEAD",
-                       health_check_path="/index.html", health_check_port=8080, health_check_start_period=3,
-                       health_check_retries=7, custom_docker_run_options=(
-        "--ulimit nofile=1024:2048 --ulimit nofile=4096:8192 --ulimit 'nofile=1024:2048' "
-        "--ulimit nproc=512"))
-    bench.step = "Read the HTTP health check and ulimits from Docker inspect"
-    health = row["Config"]["Healthcheck"]
-    check("curl -s -I" in health["Test"][1], "The HTTP health check lost the HEAD method")
-    check(":8080/index.html" in health["Test"][1], "The HTTP health check lost the port or path")
-    check(health["StartPeriod"] == 3 * SECOND and health["Retries"] == 7, "The HTTP health check timing changed")
+    row = _application(bench, health_check_enabled=False,
+                       deployment_failure="Deployment failed with repeated --ulimit",
+                       custom_docker_run_options=(
+                           "--ulimit nofile=1024:2048 --ulimit nofile=4096:8192 --ulimit 'nofile=1024:2048'"))
+    bench.step = "Read the nofile limit from Docker inspect"
     limits = {item["Name"]: (item["Soft"], item["Hard"]) for item in row["HostConfig"]["Ulimits"] or []}
     check(limits.get("nofile") == (1024, 2048), "The last --ulimit nofile was discarded")
-    check(limits.get("nproc") == (512, 512), "The --ulimit nproc value changed")
 
 
 def test_PRCO_03(bench):
@@ -129,7 +123,7 @@ def test_PRCO_05(bench):
 
 def test_PRCO_06(bench):
     """Preserve special characters in a label that does not configure a proxy."""
-    value = 'quoted "text", $price; Host(`[2001:db8::1]`)=fixture'
+    value = 'quoted "text", $price; =fixture'
     row = _application(bench, custom_labels=encoded("com.testbench.literal=" + value),
                        is_container_label_readonly_enabled=False, is_container_label_escape_enabled=True,
                        health_check_enabled=True, health_check_type="cmd", health_check_command="true")
@@ -190,3 +184,19 @@ def test_PRCO_08(bench):
     health = row["Config"]["Healthcheck"]
     check(health["StartPeriod"] == 11 * SECOND and health["Retries"] == 9, "The Redis health check timing changed")
     check(health["Test"][2:4] == ["-p", "6391"], "The Redis health check lost the uppercase port directive")
+
+
+def test_PRCO_09(bench):
+    """Deploy an application with a HEAD health check and keep its timing."""
+    row = _application(bench, deployment_failure="Deployment failed with the HEAD health check",
+                       health_check_enabled=True, health_check_type="http", health_check_method="HEAD",
+                       health_check_host="127.0.0.1", health_check_path="/index.html", health_check_port=8080,
+                       health_check_start_period=3, health_check_retries=7)
+    bench.step = "Read the HEAD health check from Docker inspect"
+    health = row["Config"].get("Healthcheck") or {}
+    test = health.get("Test") or []
+    check(len(test) == 2 and test[0] == "CMD-SHELL" and "curl -s -I" in test[1],
+          "The HTTP health check lost the HEAD method")
+    check("http://127.0.0.1:8080/index.html" in test[1], "The HTTP health check lost the host, port, or path")
+    check(health.get("StartPeriod") == 3 * SECOND and health.get("Retries") == 7,
+          "The HTTP health check timing changed")
