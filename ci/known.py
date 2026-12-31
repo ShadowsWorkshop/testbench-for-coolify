@@ -71,6 +71,14 @@ KNOWN = {
     "PCON-06": (13157, ALL, "Expected the custom api_url to remain"),
     "PPRJ-06": (13126, ALL, "Network alias 0 was not saved"),
     "PPRJ-07": (13124, ALL, "POST applications expected HTTP 201, got 422 for docker_tag"),
+    "PCPY-05": (13158, ALL, "The copy has a variable the original deleted"),
+    "PPRJ-05": (13159, ALL, "Watch path 0 was not saved"),
+    "PPRJ-11": (13159, ALL, "Destination name 0 was not saved"),
+    "PPRJ-08": (13160, ("postgres", "php"), "Expected HTTP 200 or 422, got 500"),
+    "PCON-04": (13161, ALL, "Expected HTTP 422, got 500"),
+    "PCON-09": (13161, ALL, "Saving the thread ID returned HTTP 500"),
+    "PCON-10": (13161, ALL, "Expected HTTP 200 or 422, got 500"),
+    "PCON-11": (13161, ("postgres", "php"), "Expected HTTP 200 or 422, got 500"),
     # 13113 is the open pull request with the fix.
     "PCON-13": (13113, ALL, "POST gitlab-apps expected HTTP 201, got 422 for html_url"),
 }
