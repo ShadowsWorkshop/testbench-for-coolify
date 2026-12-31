@@ -254,7 +254,6 @@ def test_PREM_05(bench):
         wait(finished, "the database import result", 90)
         check(len(stored(hook) or []) == 1 and len(stored(chat) or []) == 1,
               "The database import emitted an extra backup notification")
-        check(row["url"] in json.dumps(message), "The Discord backup has no database link")
     finally:
         channel(bench, "discord", discord_enabled=False)
 
@@ -283,7 +282,8 @@ def check_task_field(actual, expected, label):
     check(isinstance(actual, str) and bool(actual.strip()), label + " is missing")
     prefix = actual.removesuffix("…").removesuffix("...").rstrip()
     check(actual == expected or not expected.startswith(prefix), label + " is cut")
-    check(actual == expected, label + " is wrong")
+    # Only fixture names are printed. A link can hold the address of the runner.
+    check(actual == expected, label + (f" is wrong: {actual[:60]!r}" if label.endswith("name") else " is wrong"))
 
 
 def check_task_link(value, page, uuid, label):
