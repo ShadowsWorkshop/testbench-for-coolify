@@ -163,6 +163,8 @@ def test_PRSV_10(bench):
     part = "web-" + route.split("/")[1]
     bench.step = "Read the Compose default"
     check(environment(container).get("PROBE_RESULT") == "fallback", "Expected the Compose default")
+    bench.step = "Wait for the running service status"
+    wait(lambda: bench.api("GET", route)["status"].startswith("running"), "running status", 150)
     act(bench, route, "stop")
     bench.step = "Wait for the container removal"
     wait(lambda: inspect(part) is None, "a removed container", 90)

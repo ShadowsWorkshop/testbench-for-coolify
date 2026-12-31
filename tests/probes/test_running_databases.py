@@ -22,12 +22,13 @@ def _encoded(text):
 
 
 def _started(bench, engine, image, **fields):
-    """Create and start a database, then wait until it is healthy and Coolify recorded the start."""
+    """Create and start a database, then wait until it is healthy and Coolify shows it as running."""
     route, _ = database(bench, engine, image, **fields)
     uuid = route.split("/")[1]
     bench.step = f"Wait for healthy {engine}"
     healthy(uuid)
-    wait(lambda: bench.api("GET", route)["started_at"], f"Coolify to record {engine} startup")
+    # PHP never sets started_at, so read the status that both versions keep.
+    wait(lambda: bench.api("GET", route)["status"].startswith("running"), f"running status of {engine}", 150)
     return route, uuid
 
 
