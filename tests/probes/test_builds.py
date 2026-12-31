@@ -38,7 +38,6 @@ from ..running import host, inspect, running
 
 
 BASE = "python:3.12.11-alpine3.22"
-NGINX = "nginx:1.28.0-alpine"
 
 
 def save(bench, route, **fields):
@@ -348,7 +347,7 @@ def test_PRBD_10(bench):
              "dist/asset.txt": "published-asset", "outside.txt": "outside"}
     with repository(bench, files) as url:
         route = from_repo(bench, url, "dockerfile", 80, is_static=True, is_spa=True,
-                          publish_directory="/dist/", static_image=NGINX)
+                          publish_directory="/dist/", static_image="nginx:alpine")
         container = deploy(bench, route)
         response(bench, container, 80, "/", "published-index")
         response(bench, container, 80, "/asset.txt", "published-asset")
@@ -359,7 +358,7 @@ def test_PRBD_10(bench):
 def test_PRBD_11(bench):
     """Apply a custom Nginx route and remove it after the configuration is cleared."""
     with repository(bench, {"index.html": "static-root"}) as url:
-        route = from_repo(bench, url, "static", 80, static_image=NGINX)
+        route = from_repo(bench, url, "static", 80, static_image="nginx:alpine")
         config = """server {
     listen 80;
     root /usr/share/nginx/html;
