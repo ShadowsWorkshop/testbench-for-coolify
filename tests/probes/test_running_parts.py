@@ -65,8 +65,9 @@ def _restart_part(bench, route, container, old):
     return wait(restarted, "the selected container to restart", 75)
 
 
-def _restart(bench, route, *rows):
-    _status(bench, route, "running")
+def _restart(bench, route, *rows, settled=True):
+    if settled:
+        _status(bench, route, "running")
     bench.step = "Restart the whole service with its saved Compose configuration"
     bench.api("POST", route + "/restart", 200, {})
     return [running(bench, row["Name"].lstrip("/"), previous=row["Id"]) for row in rows]
@@ -337,8 +338,10 @@ def test_PRPT_09(bench):
     updated = ("services:\n" + _web("keep", name())
                + _web("renamed", name(), "      RENAMED_ONLY: replacement\n" + volume)
                + _web("added", name()) + "volumes:\n  saved:\n")
+    _status(bench, route, "running")
     bench.api("PATCH", route, 200, {"docker_compose_raw": encoded(updated)})
-    _restart(bench, route, keep)
+    # The new parts have no container yet, so the service cannot be fully running here.
+    _restart(bench, route, keep, settled=False)
     uuid = route.split("/")[1]
     renamed = running(bench, "renamed-" + uuid)
     running(bench, "added-" + uuid)
