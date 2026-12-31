@@ -9,9 +9,10 @@ from ..running import host
 from .test_page_forms import edit, field, fixture, save, saved, shown, text, visit
 
 REFUSAL = re.compile(r"must be|must not|may only|is required|field is invalid|format is invalid|Invalid", re.I)
+CLEANUP_THRESHOLD = 'input[name="dockerCleanupThreshold"]:visible'
 
 
-def _refused(bench, page, path, route, label, value, keys, part=None):
+def _refused(bench, page, path, route, label, value, keys, part=None, *, selector=None):
     """Save an invalid value, expect an error at the form and no change in the API."""
     def read():
         row = bench.api("GET", route)
@@ -22,7 +23,7 @@ def _refused(bench, page, path, route, label, value, keys, part=None):
     before = read()
     visit(bench, page, path)
     bench.step = f"Enter an invalid value in the field {label}"
-    box = field(page, label)
+    box = shown(page.locator(selector), f"the field {label}") if selector else field(page, label)
     box.fill(value)
     save(bench, page)
     bench.step = "Wait for an error at the form"
@@ -55,31 +56,69 @@ def test_PRPO_03(bench, page):
     _refused(bench, page, path + "/advanced", route, "Concurrent builds", "0", ["concurrent_builds"], "settings")
 
 
+def _cleanup_form(bench):
+    path, route = fixture(bench)["server"]
+    route += "/docker-cleanup"
+    bench.step = "Enable the Docker cleanup disk threshold field"
+    bench.api("PATCH", route, 200, {"force_docker_cleanup": False})
+    return path + "/docker-cleanup", route
+
+
 def test_PRPO_04(bench, page):
     """Save the Docker cleanup threshold and keep the other cleanup settings."""
-    path, route = fixture(bench)["server"]
-    edit(bench, page, path + "/docker-cleanup", route, {"Disk threshold": "71"}, {"docker_cleanup_threshold": "71"},
-         ["docker_cleanup_frequency", "force_docker_cleanup", "delete_unused_volumes", "delete_unused_networks"],
-         "settings")
+    path, route = _cleanup_form(bench)
+    bench.step = "Read the cleanup settings before the edit"
+    before = bench.api("GET", route)
+    visit(bench, page, path)
+    bench.step = "Enter the disk threshold"
+    threshold = page.locator(CLEANUP_THRESHOLD)
+    shown(threshold, "the disk threshold field").fill("71")
+    save(bench, page)
+    saved(bench, route, {"docker_cleanup_threshold": "71"}, before,
+          ["docker_cleanup_frequency", "force_docker_cleanup", "delete_unused_volumes", "delete_unused_networks"])
+    visit(bench, page, path)
+    bench.step = "Read the disk threshold after a reload"
+    check(shown(threshold, "the saved disk threshold field").input_value() == "71",
+          "The cleanup form did not reload the saved threshold")
 
 
 def test_PRPO_05(bench, page):
     """Refuse a Docker cleanup threshold above 99 percent."""
-    path, route = fixture(bench)["server"]
-    _refused(bench, page, path + "/docker-cleanup", route, "Disk threshold", "150",
-             ["docker_cleanup_threshold"], "settings")
+    path, route = _cleanup_form(bench)
+    _refused(bench, page, path, route, "Disk threshold", "150",
+             ["docker_cleanup_threshold"], selector=CLEANUP_THRESHOLD)
 
 
 def test_PRPO_06(bench, page):
     """Save the description of a private key and keep the key."""
     host(bench)
+    key_name = name()
+    bench.step = "Create a private key for the editor"
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "key"
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", str(path)], check=True)
-        uuid = bench.api("POST", "security/keys", 201, {"name": name(), "private_key": path.read_text()})["uuid"]
+        uuid = bench.api("POST", "security/keys", 201, {"name": key_name, "private_key": path.read_text()})["uuid"]
+    route = f"security/keys/{uuid}"
+    before = bench.api("GET", route)
+
+    def open_editor():
+        visit(bench, page, "/security/private-key")
+        bench.step = "Open the private key editor"
+        shown(page.get_by_role("button", name=f"Edit {key_name}", exact=True), "the private key edit button").click()
+        return shown(page.locator('form input[name="description"]:visible'),
+                     "the description field in the private key editor")
+
     value = name()
-    edit(bench, page, f"/security/private-key/{uuid}", f"security/keys/{uuid}", {"Description": value},
-         {"description": value}, ["name", "fingerprint", "is_git_related"])
+    description = open_editor()
+    bench.step = "Edit the private key description"
+    description.fill(value)
+    bench.step = "Save the private key description"
+    form = description.locator("xpath=ancestor::form")
+    shown(form.get_by_role("button", name="Save changes", exact=True), "the private key save button").click()
+    saved(bench, route, {"description": value}, before, ["name", "fingerprint", "is_git_related"])
+    description = open_editor()
+    bench.step = "Read the description after reopening the editor"
+    check(description.input_value() == value, "The private key editor did not reload the saved description")
 
 
 def test_PRPO_07(bench, page):
