@@ -96,7 +96,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(outputs["digest"], DIGEST)
             php_jobs = [job for job in jobs if job["cluster"] == "php"]
             self.assertEqual(php_jobs[0], dict(php[0], php_digest=PHP_DIGEST))
-            self.assertEqual(len(php_jobs), 5)
+            self.assertEqual(len(php_jobs), 6)
             self.assertTrue(all(job["php_digest"] == PHP_DIGEST for job in php_jobs))
             self.assertFalse(any("php_digest" in job for job in jobs if job["cluster"] != "php"))
             environments, = [job for job in php_jobs if job.get("shard") == "environment"]
@@ -147,8 +147,8 @@ class WorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
             "GITHUB_OUTPUT": tmp + "/output", "GITHUB_STEP_SUMMARY": tmp + "/summary", "INPUTS": "{}",
         }), patch("plan.resolve", return_value=DIGEST), patch("plan.previous_digest") as previous:
-            for event, old, count in [("schedule", DIGEST, 12), ("schedule", None, 34),
-                                      ("schedule", "older", 34), ("workflow_dispatch", DIGEST, 22)]:
+            for event, old, count in [("schedule", DIGEST, 15), ("schedule", None, 37),
+                                      ("schedule", "older", 37), ("workflow_dispatch", DIGEST, 22)]:
                 previous.return_value = old
                 os.environ["GITHUB_EVENT_NAME"] = event
                 Path(tmp + "/output").write_text("")
@@ -156,15 +156,16 @@ class WorkflowTests(unittest.TestCase):
                 outputs = dict(line.split("=", 1) for line in Path(tmp + "/output").read_text().splitlines())
                 jobs = json.loads(outputs["matrix"])["include"]
                 self.assertEqual(len(jobs), count)
-                self.assertEqual(sum("php_digest" in j for j in jobs), {12: 4, 22: 1, 34: 5}[count])
+                self.assertEqual(sum("php_digest" in j for j in jobs), {15: 5, 22: 1, 37: 6}[count])
 
     def test_hunt_matrix_and_generation(self):
         jobs = select(dict(suite="hunt"))["include"]
-        self.assertEqual(sum(len(j["cases"]) for j in jobs), 250)
-        self.assertEqual(len({(j["database"], j["cluster"], j.get("shard")) for j in jobs}), 34)
+        self.assertEqual(sum(len(j["cases"]) for j in jobs), 286)
+        self.assertEqual(len({(j["database"], j["cluster"], j.get("shard")) for j in jobs}), 37)
         hunts = select(dict(cluster="hunt"))["include"]
-        self.assertEqual(len(hunts), 12)
-        self.assertTrue(all(len(job["cases"]) == 12 for job in hunts))
+        self.assertEqual(len(hunts), 15)
+        sizes = dict(project=13, environment=13, application=12, database=12, variables=10)
+        self.assertTrue(all(len(job["cases"]) == sizes[job["shard"]] for job in hunts))
         for case in HUNTS:
             selected = select(dict(test_id=case))["include"]
             self.assertEqual([(j["database"], j["cluster"]) for j in selected],
@@ -203,6 +204,42 @@ class WorkflowTests(unittest.TestCase):
                 first, _, invalid, _ = sequence("9", case, i)
                 self.assertNotEqual(first["fields"]["limits_memory"], invalid["fields"]["limits_memory"])
                 self.assertEqual(invalid["status"], 422)
+
+    def test_independent_whitespace_and_bulk_retry(self):
+        for case in ("H-49", "H-50"):
+            first, spaces, recovery, tab = sequence("9", case, 0)
+            for step in (spaces, tab):
+                self.assertTrue(step["fields"]["name"].isspace())
+                self.assertEqual(step["status"], 422)
+            self.assertNotEqual(first["fields"], recovery["fields"])
+        for case, index in (("H-56", 0), ("H-57", 1)):
+            bad, fixed, reversed_batch, retry = sequence("9", case, 0)
+            self.assertEqual(bad["status"], 422)
+            self.assertEqual(len(bad["data"][index]["comment"]), 257)
+            self.assertEqual(bad["data"][1-index], fixed["data"][1-index])
+            self.assertEqual(bad.get("check_first", False), index == 1)
+            self.assertEqual(fixed["data"], reversed_batch["data"][::-1])
+            self.assertEqual(fixed, retry)
+
+    def test_bulk_observation_summary(self):
+        matrix = select(dict(test_id="H-57", database="sqlite"))
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, FUZZ_SEED="7"):
+            root = Path(tmp)
+            job, = matrix["include"]
+            (root / "job.json").write_text(json.dumps(dict(job, digest=DIGEST, elapsed=1)))
+            (root / "cases.json").write_text(json.dumps([dict(id="H-57", status="passed", seconds=1)]))
+            scripts = [sequence("7", "H-57", i) for i in range(TRIALS)]
+            (root / "H-57.json").write_text(json.dumps(scripts))
+            seen = [[dict(action=s["action"], status=s["status"]) for s in steps] for steps in scripts]
+            observed = root / "H-57-observed.json"
+            observed.write_text(json.dumps(seen))
+            self.assertEqual(evaluate(matrix, root, DIGEST)[:2], (False, False))
+            for i, events in enumerate(seen):
+                events[0]["first_saved"] = i != 0
+            observed.write_text(json.dumps(seen))
+            complete, passed, _, summary = evaluate(matrix, root, DIGEST)
+            self.assertTrue(complete and passed)
+            self.assertIn(f"sqlite {TRIALS - 1}/{TRIALS}", summary[2])
 
     def test_hunt_observations(self):
         matrix = select(dict(test_id="H-01"))

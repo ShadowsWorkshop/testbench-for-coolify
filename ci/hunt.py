@@ -51,6 +51,18 @@ HUNTS = {
     "H-46": ("environment", "Reject stale edits after recreating a same-named environment"),
     "H-47": ("application", "Keep memory limits when a fractional CPU edit is invalid"),
     "H-48": ("database", "Keep memory limits when a fractional CPU edit is invalid"),
+    "H-49": ("project", "Reject whitespace-only project names independently of empty strings"),
+    "H-50": ("environment", "Reject whitespace-only environment names independently of empty strings"),
+    "H-51": ("variables", "Edit production and preview comments independently"),
+    "H-52": ("variables", "Keep build and runtime flags through partial updates"),
+    "H-53": ("variables", "Clear a comment and save a zero string"),
+    "H-54": ("variables", "Reject an oversized comment without changing build flags"),
+    "H-55": ("variables", "Repeat a mixed production and preview batch in reverse order"),
+    "H-56": ("variables", "Stop an invalid batch before the next variable changes"),
+    "H-57": ("variables", "Read back a rejected batch and retry with a corrected last item"),
+    "H-58": ("variables", "Update one key in both scopes in the same batch"),
+    "H-59": ("variables", "Preserve simultaneous comment and flag edits"),
+    "H-60": ("variables", "Recognize a duplicate variable key pasted with spaces"),
 }
 
 TRIALS = 6
@@ -169,6 +181,37 @@ def sequence(seed, case, trial):
             memory = f"{number() * 32}m"
             return [edit(limits_cpus="0.5", limits_memory=memory), edit(limits_cpus="1.25"),
                     edit(422, limits_cpus="1,5", limits_memory="16m"), edit(limits_cpus="0.75")]
+        case "H-49" | "H-50":
+            return [edit(name="team-" + x), edit(422, name="   "), edit(name="team-" + y), edit(422, name="\t ")]
+        case "H-51":
+            return [edit(key="BENCH_A", is_preview=preview, comment=text()) for preview in (False, True, True, False)]
+        case "H-52":
+            return [edit(key="BENCH_A", is_buildtime=False), edit(key="BENCH_A", comment=x),
+                    edit(key="BENCH_A", is_buildtime=True), edit(key="BENCH_A", is_runtime=False)]
+        case "H-53":
+            return [edit(key="BENCH_A", comment=value) for value in (x, None, "0", y)]
+        case "H-54":
+            return reject(edit(key="BENCH_A", comment=text(256)),
+                          edit(422, key="BENCH_A", comment=text(257), is_buildtime=False))
+        case "H-55" | "H-56" | "H-57" | "H-58":
+            first = dict(key="BENCH_A", comment=x, is_buildtime=False)
+            last = dict(key="BENCH_A" if case == "H-58" else "BENCH_B", is_preview=True, comment=y)
+            good = dict(action="bulk", data=[first, last], status=201)
+            reverse = dict(good, data=[last, first])
+            if case == "H-56":
+                return [dict(action="bulk", data=[dict(first, comment=text(257)), last], status=422),
+                        good, reverse, good]
+            if case == "H-57":
+                return [dict(action="bulk", data=[first, dict(last, comment=text(257))], status=422,
+                             check_first=True),
+                        good, reverse, good]
+            return [good, reverse, good, reverse]
+        case "H-59":
+            return [parallel(dict(key="BENCH_A", comment=text()), dict(key="BENCH_A", is_buildtime=flag))
+                    for flag in (False, True, False, True)]
+        case "H-60":
+            return reject(edit(key="BENCH_A", comment=x),
+                          dict(action="post", fields=dict(key="  BENCH_A ", comment=y, value="fixture"), status=409))
     raise ValueError("Unknown hunt case")
 
 

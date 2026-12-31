@@ -49,10 +49,83 @@ def verify(row, expected):
         check(actual == value, f"Expected saved {key} to match edit history, got a different value")
 
 
+def patch_pair(bench, route, status, fields):
+    ready = Barrier(2)
+
+    def send(edit):
+        ready.wait(timeout=10)
+        bench.api("PATCH", route, status, edit)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(send, fields))
+
+
+def variable_rows(bench, route):
+    rows = {}
+    for row in bench.api("GET", route):
+        if row["key"] not in ("BENCH_A", "BENCH_B"):
+            continue
+        key = (row["key"], row["is_preview"])
+        check(key not in rows, "Duplicate variable in one scope")
+        rows[key] = row
+    check(len(rows) == 4, "Expected two variables with one preview copy each")
+    return rows
+
+
+def variable_trial(bench, route, steps, results):
+    initial = dict(comment="initial", is_runtime=True, is_buildtime=True)
+    for key in ("BENCH_A", "BENCH_B"):
+        bench.api("POST", route, 201, dict(key=key, value="fixture", **initial))
+    rows = variable_rows(bench, route)
+    expected = {key: dict(initial, uuid=row["uuid"]) for key, row in rows.items()}
+    for key, row in rows.items():
+        verify(row, expected[key])
+
+    for step in steps:
+        action = step["action"]
+        status = step.get("status") or 201
+        event = dict(action=action)
+        results.append(event)
+        if action == "bulk":
+            changes = step["data"]
+            bench.api("PATCH", route + "/bulk", status, dict(data=changes))
+        elif action == "parallel":
+            changes = step["fields"]
+            patch_pair(bench, route, status, changes)
+        else:
+            changes = [step["fields"]]
+            bench.api(action.upper(), route, status, step["fields"])
+
+        rows = variable_rows(bench, route)
+        check(rows.keys() == expected.keys(), "Variable keys or preview scopes changed")
+        if step.get("check_first"):
+            # Bulk writes may commit valid items before a later validation error.
+            # Compare the behavior across profiles and reject any partially applied item.
+            first = changes[0]
+            key = (first["key"], first.get("is_preview", False))
+            applied = rows[key]["comment"] == first["comment"]
+            event["first_saved"] = applied
+            changes = [first] if applied else []
+        elif status >= 400:
+            changes = []
+        for change in changes:
+            target = expected[change["key"], change.get("is_preview", False)]
+            for field in initial:
+                if field in change:
+                    target[field] = change[field]
+        for key, row in rows.items():
+            verify(row, expected[key])
+        # Only publish generated metadata after verification. Never include values or IDs.
+        event["status"] = status
+        event["saved"] = [{field: expected[key][field] for field in initial} for key in sorted(expected)]
+
+
 def run_trial(bench, domain, steps, results):
     # Each attempt gets new IDs. Leave teardown to the disposable runner so a cleanup
     # job cannot race a later attempt or hide the original assertion.
     write, read = create_target(bench, domain)
+    if domain == "variables":
+        return variable_trial(bench, write + "/envs", steps, results)
     before = bench.api("GET", read)
     keys = {key for step in steps for key in fields_in(step)}
     expected = {key: before[key] for key in keys if key in before}
@@ -86,14 +159,7 @@ def run_trial(bench, domain, steps, results):
             if action == "rename_lookup":
                 old_name = expected["name"]
             if action == "parallel":
-                ready = Barrier(2)
-
-                def send(edit):
-                    ready.wait(timeout=10)
-                    bench.api("PATCH", write, status, edit)
-
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    list(pool.map(send, fields))
+                patch_pair(bench, write, status, fields)
                 fields = fields[0] | fields[1]
             else:
                 try:
@@ -158,6 +224,8 @@ def write_issue(case, seed, trial, steps, error, reduced):
         "project": "Edit the new project by UUID.",
         "environment": "Add `qa-blue` and `preview`. Edit `preview` by UUID.",
         "application": "Create a Docker image app using `localhost:5000/testbench:1` on port 8080. Leave it stopped.",
+        "variables": "Create a stopped Docker image app. Add BENCH_A and BENCH_B with value `fixture`, "
+                     "comment `initial` and both runtime and build flags enabled.",
         "database": "Create a PostgreSQL database using `postgres:15.15-alpine`. Leave it stopped.",
     }[domain]
     profile = f"PHP {PHP_VERSION}" if os.environ["CLUSTER"] == "php" else "Go"
@@ -168,6 +236,8 @@ def write_issue(case, seed, trial, steps, error, reduced):
         extra = " For `stale_patch`, PATCH the deleted UUID and verify the replacement is unchanged."
     elif case == "H-42":
         extra = " For `rename_lookup`, GET by the new name and check that the old name returns 404."
+    elif domain == "variables":
+        extra = " Use `/applications/{uuid}/envs` and PATCH `/applications/{uuid}/envs/bulk` for batches. Check both scopes."
     (OUT / f"{case}-issue.md").write_text(
         f"## {case} · {title}\n\n{profile} / {os.environ['DATABASE']} / `{os.environ['DIGEST']}`\n\n"
         f"Testbench `{os.environ['GITHUB_SHA']}`, seed `{seed}`, trial {trial + 1}.\n\n"
@@ -176,8 +246,8 @@ def write_issue(case, seed, trial, steps, error, reduced):
         f"3. Alternatively dispatch the workflow with `{case}-replay.json` from this artifact.\n\n"
         f"### {label}\n\n~~~json\n{example}\n~~~\n\n"
         "### Expected\n\nSuccessful edits persist exactly, omitted fields stay unchanged and rejected edits "
-        "leave the previous state intact. A null status uses the default successful PATCH code "
-        "(201 for projects, 200 otherwise).\n\n"
+        "leave the rejected item intact. A null status uses the default successful PATCH code "
+        "(201 for projects and variables, 200 otherwise).\n\n"
         f"### Observed\n\n{error}\n"
     )
 

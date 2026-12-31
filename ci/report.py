@@ -91,6 +91,7 @@ def evaluate(matrix, shards, digest):
     blocked = []
     issues = []
     observations = {}
+    bulk_results = []
     differences = []
     attempted = 0
     planned = 0
@@ -147,6 +148,11 @@ def evaluate(matrix, shards, digest):
                         seen = hunt_evidence(folder, case, scripts, status == "passed")
                         attempted += sum(map(len, seen))
                         if status == "passed":
+                            if case == "H-57":
+                                saved = [trial[0].get("first_saved") for trial in seen]
+                                if not all(type(flag) is bool for flag in saved):
+                                    raise ValueError("Missing bulk edit observations")
+                                bulk_results.append(f"{profile} {sum(saved)}/{len(saved)}")
                             other, reference = observations.setdefault(case, (profile, seen))
                             if reference != seen:
                                 i = next(i for i in range(TRIALS) if seen[i] != reference[i])
@@ -191,6 +197,10 @@ def evaluate(matrix, shards, digest):
         stats = f"Hunt seed {os.environ['FUZZ_SEED']} · {attempted}/{planned} generated actions attempted"
         summary.insert(1, stats)
         notes.insert(0, stats)
+    if bulk_results:
+        detail = "H-57 first edit persisted after batch rejection · " + ", ".join(bulk_results)
+        summary.insert(2, detail)
+        notes.insert(1, detail)
     highlights = [f"- {difference}" for difference in differences]
     return complete, passed, "\n".join(highlights + [""] + lines + [""] + notes), summary
 
