@@ -7,7 +7,7 @@ The [first milestone](TEST-PLAN.md#phase-1) uses one GitHub Actions workflow wit
 | Stage | Jobs | Output |
 | --- | --- | --- |
 | Plan | 1 | Immutable image reference, selected cases and expected shards, or a reason to skip |
-| Test | 4 smoke or 15 standard | One result file per shard and diagnostics for failures |
+| Test | 4 smoke or 17 standard | One result file per shard and diagnostics for failures |
 | Report | 1 | Actions summary, overall outcome and a record of completed scheduled checks |
 
 Use one workflow concurrency group for scheduled and manual runs. Keep the active run alive. Limit the test matrix to 16 concurrent jobs with `fail-fast: false`. This leaves four of the requested 20 slots available to other work when the matrix is full. Other workflows can still affect queue time.
@@ -49,11 +49,14 @@ A **cluster** groups related scenarios. A **shard** runs a subset of one cluster
 | Services | 1 of 1 | 1 of 1 |
 | Runtime | 1 of 1 | 1 of 1 |
 | Applications | 1 of 1 | 1 of 1 |
+| Lifecycle | 1 of 1 | 1 of 1 |
 | Recovery | — | 1 of 1 |
 
 Smoke selects only Core and Deployment. Each shard runs its cases in sequence. Each case creates its own data and must work alone. A single-case run must include its setup and cleanup.
 
-The runtime jobs isolate the Coolify restart from the other clusters. They first check concurrent project changes during an active deployment. They then restart the Coolify container and check stored projects through the API and dashboard. A standalone `GO-03` run skips the fixture registry. A standalone `GO-04` run skips Chromium.
+The runtime jobs isolate worker changes and the Coolify restart from other clusters. They check concurrent project changes, pause and resume the worker, resize a pool and retry a failed task. Tasks run on demand with automatic scheduling disabled. Each job restarts Coolify last and checks stored projects through the API and dashboard.
+
+The lifecycle jobs use two tags of the fixture image. Only the second adds a prefix to the HTTP response. The test keeps the runtime variable constant so it can detect the image change during rollback and restart. The storage case checks the volume name and destination in Docker, a saved file in a replacement container and the destination shown in the dashboard.
 
 The applications jobs use a single server build slot for the cancellation case and restore the original limit afterwards. The variable case queues a pair of deployments in separate projects and checks each HTTP response.
 

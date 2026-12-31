@@ -37,7 +37,7 @@ Use a tiny HTTP application from a pinned fixture image. The response must inclu
 
 ### Prove the workflow
 
-- [ ] The first scheduled run starts fifteen standard jobs on one digest. A second check of the same completed digest skips the matrix. A new digest starts all fifteen jobs.
+- [ ] The first scheduled run starts 17 standard jobs on one digest. A second check of the same completed digest skips the matrix. A new digest starts all 17 jobs.
 - [ ] Manually select `DEP-01` and SQLite on an unchanged digest. Only the SQLite deployment job runs. An unknown ID fails during planning.
 - [ ] In a disposable workflow test, simulate an assertion failure in one shard. The other three finish, the summary names the failed step and the overall run fails.
 - [ ] Simulate a missing result file. The summary identifies the missing shard and the next scheduled check can retry that digest.
@@ -46,7 +46,7 @@ Use a tiny HTTP application from a pinned fixture image. The response must inclu
 
 ## Phase 2
 
-The standard suite adds [Compose](tests/test_compose.py), [databases](tests/test_databases.py), [services](tests/test_services.py) and [applications](tests/test_applications.py). The core cluster also runs [dashboard cases](tests/test_dashboard.py). The [runtime cluster](tests/test_runtime.py) checks concurrent writes and restart persistence in a separate instance. These clusters run once per profile. [Recovery](tests/test_recovery.py) runs on SQLite only.
+The standard suite adds [Compose](tests/test_compose.py), [databases](tests/test_databases.py), [services](tests/test_services.py), [applications](tests/test_applications.py) and [lifecycle](tests/test_lifecycle.py). The core cluster also runs [dashboard cases](tests/test_dashboard.py). The [runtime cluster](tests/test_runtime.py) checks concurrent writes, [worker controls](tests/test_workers.py) and restart persistence. These clusters run once per profile. [Recovery](tests/test_recovery.py) runs on SQLite only.
 
 ### Dashboard and teams
 
@@ -65,10 +65,10 @@ The standard suite adds [Compose](tests/test_compose.py), [databases](tests/test
 - [x] **APP-02** · Deploy a two-container Compose fixture. Request the gateway and check that it returns the unique marker from the origin. DEP-03 covers an inline Dockerfile.
 - [ ] **APP-03** · Build a small repository from a local Git fixture with Railpack and, where supported, Nixpacks. Verify the served commit marker after a second push.
 - [ ] **APP-04** · Upload a static site archive, replace it and check that new files appear and removed files no longer resolve.
-- [ ] **APP-05** · Deploy two revisions, roll back to the earlier image and check its marker. Stop, start and restart it while observing the endpoint and status.
-- [ ] **APP-06** · Queue two deployments with one available slot. Cancel the waiting deployment with `POST /deployments/{uuid}/cancel`. Verify it never replaces the running revision and the next deployment can proceed.
+- [ ] **APP-05** · Deploy two revisions, roll back to the earlier image and check its marker. Restart and check that the earlier image still serves requests. Stop the application, confirm its endpoint disappears and start it with the configured tag.
+- [x] **APP-06** · Queue two deployments with one available slot. Cancel the waiting deployment with `POST /deployments/{uuid}/cancel`. Verify it never replaces the running revision and the next deployment can proceed.
 - [ ] **APP-07** · Deploy two tagged applications together. Check both markers and confirm an untagged application keeps its previous revision.
-- [ ] **APP-08** · Set a shared variable for a project and reference it from one environment. Change the value, redeploy and check expansion. Confirm another project's value is unchanged.
+- [x] **APP-08** · Set a shared variable for a project and reference it from one environment. Change the value, redeploy and check expansion. Confirm another project's value is unchanged.
 - [ ] **APP-09** · Run a scheduled task on demand. Check its execution record, completion state and exactly one observable effect in the test workload.
 
 ### Go workers and persistence
@@ -77,9 +77,9 @@ The standard suite adds [Compose](tests/test_compose.py), [databases](tests/test
 - [ ] **GO-02** · Change worker slots and check the reported capacity. Induce a controlled failed job, inspect its entry and retry it after removing the cause.
 - [x] **GO-03** · Create projects with mixed case, punctuation and Unicode. Verify filtered lists, ordering and stored values after restarting Coolify. Compare the two database profiles by logical record.
 - [x] **GO-04** · Submit independent project changes while a deployment runs. Check all writes and the deployment result after completion. Report database lock errors separately.
-- [ ] **GO-05** · On SQLite, take a consistent backup with `coolify db:dump`. Change a project, restore with `coolify db:restore` and restart. Check the earlier value, then run a fresh deployment. Do not expect queued jobs or cached entries in the backup.
-- [ ] **GO-06** · On SQLite, attempt to restore a damaged fixture backup. Confirm the command refuses it and the original project data remains readable.
-- [ ] **GO-07** · Create two environments in a project. Give the second the first environment's UUID as its name. Look up the first by UUID and verify the API returns the first environment. Check that the second remains accessible by its own UUID.
+- [x] **GO-05** · On SQLite, take a consistent backup with `coolify db:dump`. Change a project, restore with `coolify db:restore` and restart. Check the earlier value, then run a fresh deployment. Do not expect queued jobs or cached entries in the backup.
+- [x] **GO-06** · On SQLite, attempt to restore a damaged fixture backup. Confirm the command refuses it and the original project data remains readable.
+- [ ] **GO-07** · Give an older environment the UUID of a newer one as its name. Verify the UUID takes precedence for lookup, rename and deletion. After deletion the same key must resolve by name.
 
 ### Databases and one-click services
 
