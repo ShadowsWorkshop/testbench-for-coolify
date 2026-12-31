@@ -258,7 +258,7 @@ def test_PRFM_11(bench, page):
     path, route = fixture(bench)["service"]
     value = name()
     edit(bench, page, path, route, {"Description": value}, {"description": value},
-         ["name", "docker_compose_raw"])
+         ["name"])
 
 
 def test_PRFM_12(bench, page):
