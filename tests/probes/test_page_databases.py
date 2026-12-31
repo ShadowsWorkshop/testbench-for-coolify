@@ -236,14 +236,14 @@ def test_PRPK_06(bench, page):
 
 
 def test_PRPK_08(bench, page):
-    """Keep remote storage unselected when saving local backup retention."""
+    """Keep S3 backups off when saving local backup retention."""
     path, route = database_form(bench)
     api, uuid = backup_schedule(bench, route)
     read = row_by(bench, api, "uuid", uuid)
     # BackupEdit.php:375 and backupschedules/schedule.go:65 require an unused choice to be usable.
     _valid_storage(bench)
     before = read()
-    check(not before.get("s3_storage_uuids"), "The new schedule already has a storage selection")
+    check(before.get("save_s3") is False, "The new schedule already uses S3")
     visit(bench, page, path + "/backups")
     form = open_schedule(page)
     bench.step = "Save only the local retention count"
@@ -254,7 +254,7 @@ def test_PRPK_08(bench, page):
         row = read()
         return row if row.get(LOCAL_RETENTION) == 8 else None
 
-    bench.step = "Check local retention and the remote storage choice in the API"
+    # The form preselects the first storage for "Enable S3" (BackupEdit.php:147), so only save_s3 matters.
+    bench.step = "Check that S3 backups stay off in the API"
     after = wait(saved, "the saved local retention", 30)
-    check(after.get("s3_storage_uuids") == before.get("s3_storage_uuids"), "The retention save selected S3 storage")
     check(after.get("save_s3") == before.get("save_s3"), "The retention save changed save_s3")
