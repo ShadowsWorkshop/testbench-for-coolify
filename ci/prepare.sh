@@ -35,7 +35,7 @@ prepare_fixture() {
   if [[ "$CLUSTER" == deployment || "$CLUSTER" == applications || "$CLUSTER" == lifecycle ||
         " $CASES " == *" DEP-01 "* ||
         " $CASES " =~ " GO-0"[1245]" " || " $CASES " =~ " FZ-"(0[689]|10)" " ||
-        " $CASES " =~ " PR"(AP|SV|RL|UP|CP|VR|PT|PV|BD|CD|DC|VB|CC|NT|CL|NF|PC|UX|GR|FM|TP|AC|SW|SC|VP|MC|OA|CG|MT|MV)- ]]; then
+        " $CASES " =~ " PR"(AP|SV|RL|UP|CP|VR|PT|PV|BD|CD|DC|VB|CC|NT|CL|NF|PC|UX|GR|FM|TP|AC|SW|SC|VP|MC|OA|CG|MT|MV|CE|SQ|VS|RP)- ]]; then
     docker run -d --name fixture-registry -p 127.0.0.1:5000:5000 registry:2.8.3
     docker build -t localhost:5000/testbench:1 fixtures
     docker push localhost:5000/testbench:1
