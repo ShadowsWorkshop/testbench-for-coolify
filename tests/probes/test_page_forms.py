@@ -85,7 +85,9 @@ def saved(bench, route, expected, before, kept, part=None):
          "the new value of " + ", ".join(expected) + " in the API", 30)
     after = read()
     changed = [key for key in kept if text(after.get(key)) != text(before.get(key))]
-    check(not changed, "Fields changed without an edit: " + ", ".join(changed))
+    spaces = [key for key in changed if text(after.get(key)).split() == text(before.get(key)).split()]
+    check(not changed, "Fields changed without an edit: " + ", ".join(
+        key + (" (only spaces or line ends)" if key in spaces else "") for key in changed))
 
 
 def edit(bench, page, path, route, inputs, expected, kept, part=None):
