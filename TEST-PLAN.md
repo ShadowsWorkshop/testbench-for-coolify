@@ -166,6 +166,8 @@ Keep the one-click selection small. Add a template only when it exercises behavi
 ### Infrastructure and external services
 
 - [ ] **INF-01** · Add a second disposable SSH target. Validate it, create a destination and deploy to it. Check that the workload runs only on the selected target.
+  - Base the target on `docker/testing-host/Dockerfile` from the Coolify source: a container with an SSH server that Coolify adds as a server.
+  - The development setup mounts the Docker socket of the host, so both servers share one Docker. Give the target its own Docker daemon, or the check for the selected target proves nothing.
 - [ ] **INF-02** · Route two test hostnames through the proxy using runner-local name resolution. Restart the proxy, verify each marker and remove one route without affecting the other.
 - [x] **INF-03** · Attach a persistent volume, write a marker and redeploy. Check the marker and the configured storage path in the UI.
 - [ ] **INT-01** · Point email notifications at a local SMTP sink. Trigger a deployment failure and check the captured recipient, resource and outcome. No email leaves the runner.
@@ -179,6 +181,8 @@ Keep the one-click selection small. Add a template only when it exercises behavi
 - [ ] Replay H-12 through H-14 on PHP `4.8.0-rc.2.20261230.1` with seed `52922362534`. Compare exact, case-only and slash-normalized duplicate names against the [4.7.13 hunt](https://github.com/ShadowsWorkshop/testbench-for-coolify/actions/runs/52922362534).
 - [ ] **REF-01** · Run shared project, environment and deployment cases against PHP `4.8.0-rc.2.20261230.1` and Go on PostgreSQL. Compare user-visible outcomes. Normalize generated IDs, timestamps and hostnames. Record intentional differences, including Go-only worker controls.
 - [ ] **REF-02** · When the upgrade path is supported, populate PHP with projects, variables, a team and a running fixture. Upgrade a disposable copy to Go on PostgreSQL. Confirm sign-in, record counts, variable expansion and a new deployment.
+  - The upgrade already works with little data. Fill the PHP instance with every feature and many rows first: all resource types, teams and roles, shared variables, domains, storages, backups with history, scheduled tasks, tags, Git sources, notification channels, previews and a long deployment history.
+  - Save the API answers of all resources before the upgrade and compare them afterwards. Open each page, then deploy, back up and restore on Go.
 - [ ] **REF-03** · For each confirmed regression, retain the smallest reproducing case, its affected image digest and expected behavior. Verify it on the fixed image and keep it in the appropriate suite.
 
 The reviewed installer accepts SQLite for a fresh installation and refuses a change of database on an existing instance. An in-place PostgreSQL-to-SQLite conversion is outside this plan until Coolify supports it.
