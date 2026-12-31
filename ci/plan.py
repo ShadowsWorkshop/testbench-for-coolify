@@ -39,14 +39,19 @@ def select(inputs):
     database = inputs.get("database", "both")
     suite = inputs.get("suite", "standard")
     cluster = inputs.get("cluster", "all")
-    case = inputs.get("test_id", "").strip().upper()
+    # One case, several cases or whole probe shards such as probe-running_parts.
+    case = set(re.split(r"[\s,]+", inputs.get("test_id", "").strip().upper())) - {""}
     if database not in ("both", "postgres", "sqlite") or suite not in ("smoke", "standard", "full", "hunt"):
         raise ValueError("Invalid database or suite")
+    known = {key for ids in CASES.values() for key in ids} | set(PHP_CASES)
+    known |= {name.upper() for key, (kind, _) in GENERATED.items() for name in (key, kind)}
+    if case - known:
+        raise ValueError("Unknown test ID. Check the test ID and cluster.")
     jobs = []
     for group, ids in CASES.items():
         if cluster not in ("all", group):
             continue
-        selected = [i for i in ids if i == case] if case else [
+        selected = [i for i in ids if i in case] if case else [
             i for i in ids if suite != "smoke" or i in SMOKE
         ]
         for db in ("postgres", "sqlite"):
@@ -65,14 +70,14 @@ def select(inputs):
     # Keep an explicit Go case selection isolated. Use the php cluster for a PHP replay.
     compare = cluster == "all" and not case and suite != "smoke"
     if database != "sqlite" and (cluster == "php" or compare):
-        shared = [key for key in PHP_CASES if not case or key == case]
+        shared = [key for key in PHP_CASES if not case or key in case]
         if shared:
             # Leave short core and recovery jobs for the next available slots.
             jobs.insert(0, dict(database="postgres", cluster="php", cases=shared,
                                 browser=not BROWSER.isdisjoint(shared)))
-    if cluster in ("all", "hunt", "php") and (case in GENERATED or not case and (suite == "hunt" or cluster == "hunt")):
+    if cluster in ("all", "hunt", "php") and (case or suite == "hunt" or cluster == "hunt"):
         for domain in sorted({value[0] for value in GENERATED.values()}):
-            ids = [key for key, (kind, _) in GENERATED.items() if kind == domain and (not case or case == key)]
+            ids = [key for key, (kind, _) in GENERATED.items() if kind == domain and (not case or case & {key, kind.upper()})]
             if not ids:
                 continue
             if cluster != "php":

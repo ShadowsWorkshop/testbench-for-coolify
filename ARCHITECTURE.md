@@ -10,7 +10,7 @@ The [first milestone](TEST-PLAN.md#phase-1) uses one GitHub Actions workflow wit
 | Test | 4 smoke, 22 standard or full, 40 hunt, 18 hunt only | One result file per shard and diagnostics for failures |
 | Report | 1 | Actions summary, overall outcome and a record of completed scheduled checks |
 
-Use one workflow concurrency group for scheduled and manual runs. Keep the active run alive. Allow up to 20 concurrent test jobs with `fail-fast: false`. Other workflows and runner availability can affect queue time.
+Use one workflow concurrency group for scheduled runs. Manual runs start at once, next to other runs. Keep the active run alive. Allow up to 20 concurrent test jobs with `fail-fast: false`. Other workflows and runner availability can affect queue time.
 
 ### Scheduled runs
 

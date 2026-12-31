@@ -34,7 +34,7 @@ on:
         options: [all, core, deployment, compose, databases, services, runtime, applications, lifecycle, fuzz, recovery, php, hunt]
         default: all
       test_id:
-        description: Optional case ID (overrides suite)
+        description: Optional case IDs or probe shards, for example PRSV-01 or probe-running_services (overrides suite)
       fuzz_seed:
         description: Optional decimal seed to replay generated inputs (defaults to run ID)
         type: string
@@ -44,7 +44,8 @@ env:
   FUZZ_ROUNDS: ${{ inputs.suite == 'full' && '4' || '1' }}
 
 concurrency:
-  group: coolify-testbench
+  # Manual runs start at once, next to each other. Scheduled runs compare digests, so they wait for each other.
+  group: coolify-testbench-${{ github.event_name == 'schedule' && 'schedule' || github.run_id }}
   cancel-in-progress: false
 
 permissions:

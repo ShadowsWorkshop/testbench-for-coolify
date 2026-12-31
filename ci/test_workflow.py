@@ -187,6 +187,17 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(script, sequence("007", case, trial))
                 self.assertEqual(json.loads(json.dumps(script)), script)
 
+    def test_several_cases_and_whole_shards(self):
+        jobs = select(dict(test_id="prap-01, PRSV-01 probe-running_databases"))["include"]
+        shards = {job["shard"]: job["cases"] for job in jobs}
+        self.assertEqual(len(jobs), 9)
+        self.assertEqual(shards["probe-running_apps"], ["PRAP-01"])
+        self.assertEqual(shards["probe-running_services"], ["PRSV-01"])
+        self.assertEqual(shards["probe-running_databases"],
+                         [key for key, (shard, _) in PROBES.items() if shard == "probe-running_databases"])
+        with self.assertRaises(ValueError):
+            select(dict(test_id="PRAP-01,PRAP-99"))
+
     def test_docker_creation_inputs(self):
         for trial in range(TRIALS):
             def steps(case):
