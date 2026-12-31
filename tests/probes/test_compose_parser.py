@@ -3,7 +3,7 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ..bench import CheckFailed, check, docker, name
+from ..bench import CheckFailed, check, docker, name, wait
 from ..running import IMAGE, inspect, service
 from .test_running_compose import compose_config
 
@@ -21,6 +21,19 @@ def host_docker(message, *args):
         return docker(*args)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
         raise CheckFailed(message) from None
+
+
+def _running_part(route, expected, part=None):
+    project = "label=com.docker.compose.project=" + route.split("/")[1]
+    filters = ["--filter", project]
+    if part is not None:
+        filters += ["--filter", "label=com.docker.compose.service=" + part]
+
+    def find():
+        ids = host_docker("Docker did not list the Compose containers", "container", "ls", "-q", *filters).splitlines()
+        return inspect(ids[0]) if len(ids) == 1 else None
+
+    return wait(find, expected, 90)
 
 
 def test_PRSY_01(bench):
@@ -110,27 +123,14 @@ def test_PRSY_05(bench):
 
 
 def test_PRSY_06(bench):
-    """Resolve a container_name reference for a service with capitals and a dot."""
-    custom = name()
-    compose = "services:\n" + web(f"    container_name: {custom}\n", "Core.Node") + web(f"""    depends_on: [Core.Node]
-    network_mode: container:{custom}
-    command: [sleep, "3600"]
-""")
+    """Keep capitals and a dot in a Compose service name."""
+    compose = "services:\n" + web(part="Core.Node")
     expected = compose_config(bench, compose)["services"]
-    route, [web_container] = service(bench, compose, "web")
-    bench.step = "Compare the resolved container_name network reference"
-    core_id = host_docker("Docker did not list the Compose service", "container", "ls", "-q",
-                          "--filter", "label=com.docker.compose.project=" + route.split("/")[1],
-                          "--filter", "label=com.docker.compose.service=Core.Node")
-    check(len(core_id.splitlines()) == 1, "The Compose service name changed")
-    core = inspect(core_id)
-    check(core, "Docker did not inspect the Compose service")
-    kind, _, target = expected["web"]["network_mode"].partition(":")
-    check(kind == "container" and target == expected["Core.Node"]["container_name"],
-          "The reference network_mode does not match container_name")
-    actual_kind, _, actual_target = web_container["HostConfig"]["NetworkMode"].partition(":")
-    check(actual_kind == kind and actual_target in (core["Id"], core["Name"].lstrip("/")),
-          "network_mode no longer resolves container_name")
+    route, _ = service(bench, compose)
+    bench.step = "Inspect the Compose service with capitals and a dot"
+    row = _running_part(route, "a running Compose service with capitals and a dot")
+    check(row["Config"]["Labels"].get("com.docker.compose.service") in expected,
+          "The Compose service name lost its capitals or dot")
 
 
 def test_PRSY_07(bench):
@@ -288,3 +288,24 @@ def test_PRSY_10(bench):
     bench.step = "Compare the disabled healthcheck"
     actual = (container["Config"].get("Healthcheck") or {}).get("Test")
     check((actual in (None, [], ["NONE"])) == expected["disable"], "healthcheck disable differs")
+
+
+def test_PRSY_11(bench):
+    """Resolve network_mode container references to a named Compose container."""
+    custom = name()
+    compose = "services:\n" + web(f"    container_name: {custom}\n", "core") + web(f"""    depends_on: [core]
+    network_mode: container:{custom}
+    command: [sleep, "3600"]
+""")
+    expected = compose_config(bench, compose)["services"]
+    kind, _, target = expected["web"]["network_mode"].partition(":")
+    check(kind == "container" and target == expected["core"]["container_name"],
+          "The reference network_mode does not match container_name")
+    route, _ = service(bench, compose)
+    bench.step = "Find the target of the container network reference"
+    core = _running_part(route, "a running target for the container network reference", "core")
+    bench.step = "Inspect the service that shares the target network"
+    row = _running_part(route, "a running service with network_mode container", "web")
+    actual_kind, _, actual_target = row["HostConfig"]["NetworkMode"].partition(":")
+    check(actual_kind == kind and actual_target in (core["Id"], core["Name"].lstrip("/")),
+          "network_mode container no longer resolves container_name")
