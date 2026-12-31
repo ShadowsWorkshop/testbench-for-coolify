@@ -1,5 +1,4 @@
 import json
-import time
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
@@ -229,14 +228,16 @@ def test_PREM_05(bench):
         except CheckFailed as error:
             if stored(hook):
                 raise
-            # Tell a backup that never ended from a lost message, and look once more for a late one.
+            # Tell a failed backup from a lost message. Print only fixed phrases of its reason.
             rows = bench.api("GET", f"{route}/backups/{schedule}/executions")
             rows = (rows["executions"] if isinstance(rows, dict) else rows) or []
-            states = [item["status"] for item in rows]
-            on_discord = bool(stored(chat))
-            time.sleep(90)
-            raise CheckFailed(f"{error}. Backup states: {states}, Discord message: {on_discord}, "
-                              f"webhook message 90s later: {bool(stored(hook))}") from None
+            text = " ".join(str(row.get("message") or "") for row in rows).lower()
+            reasons = [phrase for phrase in (
+                "starting up", "shutting down", "connection refused", "no such file", "is not running", "no such container",
+                "does not exist", "authentication failed", "permission denied", "timed out", "timeout", "database is locked",
+                "empty or was not created", "terminated", "exit code 143", "exit code 137", "exit code 255") if phrase in text]
+            raise CheckFailed(f"{error}. Backup states: {[row['status'] for row in rows]}, reasons: {reasons}, "
+                              f"length {len(text)}") from None
         message = embed(bench, chat)
         bench.step = "Check the manual trigger and database link"
         link = split_link(row.get("url"))
