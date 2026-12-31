@@ -16,6 +16,17 @@ KNOWN = {
     "H-61": (13124, ALL, "GET returned latest instead of tag 0"),
     "APP-11": (13124, GO, "Creation lost the zero tag"),
     "H-69": (13125, ALL, r"Expected ports \d+, GET returned 80"),
+    "PAPP-01": (13126, ALL, "Network alias 2024 was not saved"),
+    "PAPP-04": (13127, ALL, "Saved an invalid Docker tag after two tags were sent"),
+    "PAPP-05": (13127, ALL, "Saved an invalid Docker tag after a digest and a tag were sent"),
+    "PAPP-13": (13128, ALL, "The edit saved a relative mount path"),
+    "PSVC-16": (13129, ALL, "Expected the long port mapping to start with 18082"),
+    "PSVC-01": (13130, ALL, "Rejected URL edit changed the service name"),
+    "PDB-01": (13131, ("php",), "PATCH databases expected HTTP 400, got 200"),
+    "PDB-07": (13132, ALL, "PATCH databases expected HTTP 200, got 422 for limits_cpus, limits_memory"),
+    "PSRV-13": (13133, ALL, "Expected image scanning on for the new server"),
+    "PDB-08": (13134, ALL, "PATCH databases expected HTTP 200, got 422 for postgres_conf"),
+    "PDB-10": (13135, GO, "POST databases expected HTTP 201, got 422 for s3_storage_uuids"),
 }
 
 
