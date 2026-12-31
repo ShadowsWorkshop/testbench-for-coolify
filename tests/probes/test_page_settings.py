@@ -371,7 +371,7 @@ def test_PRST_07(bench, page):
         raise CheckFailed("The file mount editor replaced LF with CRLF")
     if content == value.replace("\n", "\r"):
         raise CheckFailed("The file mount editor replaced LF with CR")
-    if isinstance(content, str) and content.replace("\r\n", "\n").replace("\r", "\n") == value:
+    if content != value and isinstance(content, str) and content.replace("\r\n", "\n").replace("\r", "\n") == value:
         raise CheckFailed(f"The file mount editor saved mixed line endings: {ascii(content)}")
     check(content != before.get("content"), f"The file save left content unchanged after HTTP {status}")
     check(content == value, "The file save changed content")
