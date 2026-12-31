@@ -11,8 +11,10 @@ from ci import security
 
 class PrivateChecks(unittest.TestCase):
     def test_session_policy(self):
-        value = "bench_session=fixture; Path=/; HttpOnly; SameSite=Lax; Max-Age=1020"
-        security.cookie_policy([value], 0)
+        value = "bench_session_http=fixture; Path=/; HttpOnly; SameSite=Lax; Max-Age=1020"
+        security.cookie_policy(["XSRF-TOKEN-HTTP=fixture; Path=/", value], 0)
+        with self.assertRaises(security.PolicyMismatch):
+            security.cookie_policy([value.replace("bench_session_http=", "bench_session=")], 0)
         for missing in ("HttpOnly", "SameSite=Lax", "Max-Age=1020"):
             with self.assertRaises(security.PolicyMismatch):
                 security.cookie_policy([value.replace(missing, "")], 0)

@@ -38,8 +38,9 @@ def cookie_policy(headers, now):
     cookies = SimpleCookie()
     for value in headers:
         cookies.load(value)
-    require("bench_session" in cookies, "Configured session cookie missing on login page")
-    cookie = cookies["bench_session"]
+    # The runner uses plain HTTP. Both backends reserve the base name for HTTPS.
+    require("bench_session_http" in cookies, "HTTP session cookie missing on login page")
+    cookie = cookies["bench_session_http"]
     require(cookie["httponly"], "Expected HttpOnly")
     require(cookie["samesite"].lower() == "lax", "Expected SameSite=Lax")
     require(cookie["path"] == "/", "Expected root cookie path")
