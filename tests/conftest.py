@@ -57,7 +57,10 @@ def browser(instance):
 @pytest.fixture
 def page(bench, browser, request):
     bench.step = "Open browser context"
-    context = browser.new_context(base_url=BASE)
+    # The probes share one login, because Coolify limits the logins per minute.
+    probe = "/probes/" in request.node.nodeid
+    state = getattr(bench, "probe_login", None) if probe else None
+    context = browser.new_context(base_url=BASE, storage_state=state)
     request.node.page = tab = context.new_page()
     tab.set_default_timeout(15000)
     # Coolify reads these dismissals on mount. A late popup can cover Log out after reload.
@@ -82,6 +85,12 @@ def page(bench, browser, request):
     tab.on("requestfailed", lambda r: mark("failed-" + r.resource_type))
     tab.on("crash", lambda _: mark("page-crash"))
     try:
+        if state:
+            bench.step = "Open the dashboard with the shared login"
+            tab.goto("/projects")
+            tab.locator("main.app-main").wait_for()
+            yield tab
+            return
         bench.step = "Load login form"
         tab.goto("/login")
         bench.step = "Fill seeded account login form"
@@ -121,6 +130,8 @@ def page(bench, browser, request):
         elif not bench.php:
             tab.wait_for_url(BASE + "/")
         shell.wait_for()
+        if probe:
+            bench.probe_login = context.storage_state()
         yield tab
     except Exception:
         # Setup failed. Look at the page before closing it, pytest reports the error later.
