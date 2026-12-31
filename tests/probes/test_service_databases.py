@@ -238,7 +238,7 @@ def test_PRSB_07(bench):
 
 
 def test_PRSB_09(bench):
-    """Restore a dropped MariaDB user from a dump of all databases with users turned on."""
+    """Restore a dropped MariaDB user, whose login works again after the documented restart."""
     route, _ = database(bench, "mariadb", MARIADB)
     container = route.split("/")[1]
     root = 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb -h 127.0.0.1 -u root -N -e '
@@ -266,8 +266,11 @@ def test_PRSB_09(bench):
     bench.step = "Check for the restored account row"
     account = _exec(container, "sh", "-ec", root + "\"SELECT COUNT(*) FROM mysql.global_priv WHERE User='bench_user'\"")
     check(account.splitlines()[-1:] == ["1"], "The restore did not recover the MariaDB account row")
+    # PHP import-form.blade.php:122 says that restored passwords apply after the next restart.
+    bench.step = "Restart the database"
+    bench.api("POST", route + "/restart", 200, {})
     bench.step = "Log in as the restored user"
-    _exec(container, "sh", "-ec", login)
+    _answers(container, login, "the login of the restored user")
 
 
 def test_PRSB_10(bench):
