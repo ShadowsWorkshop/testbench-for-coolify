@@ -1,4 +1,6 @@
 import json
+import os
+import re
 import subprocess
 
 import pytest
@@ -15,26 +17,79 @@ def docker_checked(message, *args, logs=False):
         raise CheckFailed(message) from None
 
 
-@pytest.fixture
-def swarm(bench):
+def mark_swarm_manager(server):
+    # Neither public server update route accepts these two fields. Use the same settings as the UI.
+    check(re.fullmatch(r"[A-Za-z0-9_-]+", server), "Invalid server fixture ID")
+    sql = (
+        "UPDATE server_settings SET is_swarm_manager = TRUE, is_swarm_worker = FALSE "
+        f"WHERE server_id = (SELECT id FROM servers WHERE uuid = '{server}') RETURNING server_id"
+    )
+    if os.environ["DATABASE"] == "sqlite":
+        # The backup CLI used by sqlite_query reads a snapshot. Update the live database here.
+        script = ("import sqlite3, sys\n"
+                  "with sqlite3.connect(sys.argv[1], timeout=10) as db:\n"
+                  "    rows = db.execute(sys.argv[2]).fetchall()\n"
+                  "print(len(rows))\n")
+        try:
+            result = subprocess.run(["sudo", "-n", "python3", "-c", script,
+                                     "/data/coolify/sqlite/coolify.sqlite", sql],
+                                    capture_output=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            raise CheckFailed("Could not set the Swarm manager in SQLite") from None
+        check(result.returncode == 0 and result.stdout.strip() == b"1",
+              "Could not set the Swarm manager in SQLite")
+    else:
+        result = docker_checked("Could not set the Swarm manager in PostgreSQL", "exec", "coolify-db",
+                                "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-U", "coolify",
+                                "-d", "coolify", "-c", sql)
+        check(result.isdecimal(), "Could not set the Swarm manager in PostgreSQL")
+
+
+@pytest.fixture(scope="session")
+def swarm(instance):
+    bench = instance
     server = host(bench)
-    bench.step = "Check the shared Swarm manager and destination"
-    manager = docker_checked("Could not read the Docker Swarm state", "info",
-                             "--format", "{{.Swarm.LocalNodeState}}/{{.Swarm.ControlAvailable}}")
-    check(manager == "active/true", "The shared fixture did not initialize a Swarm manager")
-    route = f"servers/{server}/destinations"
-    destinations = bench.api("GET", route)
-    destination = next((item for item in destinations if item.get("type") == "swarm"), None)
-    if destination is None:
-        destination = bench.api("POST", route, 201, {"network": "coolify-overlay", "type": "swarm"})
-    network = destination["network"]
-    try:
-        driver = docker("network", "inspect", network, "--format", "{{.Driver}}/{{.Attachable}}")
-    except subprocess.CalledProcessError:
+    bench.step = "Initialize the runner's one-node Docker Swarm"
+
+    def manager_state():
+        return docker_checked("Could not read the Docker Swarm state", "info", "--format",
+                              "{{.Swarm.LocalNodeState}}/{{.Swarm.ControlAvailable}}")
+
+    if manager_state() == "inactive/false":
+        docker_checked("Could not initialize the runner Docker Swarm", "swarm", "init",
+                       "--advertise-addr", "127.0.0.1")
+    wait(lambda: manager_state() == "active/true", "an active Docker Swarm manager", 30)
+
+    bench.step = "Mark the localhost server as a Swarm manager in Coolify"
+    mark_swarm_manager(server)
+    server_route = f"servers/{server}"
+    route = server_route + "/destinations"
+    network = "coolify-overlay"
+
+    bench.step = "Create and verify the attachable Swarm overlay"
+    networks = docker_checked("Could not list Docker networks", "network", "ls", "--format", "{{.Name}}")
+    if network not in networks.splitlines():
         docker_checked("Could not create the Swarm destination overlay", "network", "create",
                        "--driver", "overlay", "--attachable", network)
-    else:
-        check(driver == "overlay/true", "The Swarm destination needs an attachable overlay")
+    driver = docker_checked("Could not inspect the Swarm destination overlay", "network", "inspect",
+                            network, "--format", "{{.Driver}}/{{.Attachable}}")
+    check(driver == "overlay/true", "The Swarm destination needs an attachable overlay")
+
+    bench.step = "Register the overlay as a Swarm destination in Coolify"
+    destination = next((item for item in bench.api("GET", route)
+                        if item.get("type") == "swarm" and item.get("network") == network), None)
+    if destination is None:
+        destination = bench.api("POST", route, 201, {"network": network, "type": "swarm"})
+    check(destination.get("type") == "swarm", "Coolify did not register a Swarm destination")
+
+    bench.step = "Validate the Swarm manager through Coolify"
+    bench.api("POST", server_route + "/validate", 201, {})
+
+    def usable():
+        settings = bench.api("GET", server_route)["settings"]
+        return settings["is_usable"] and settings["is_reachable"]
+
+    wait(usable, "the Swarm manager to be reachable and usable in Coolify", 90)
     return server, destination
 
 
