@@ -247,7 +247,7 @@ def test_PRPT_05(bench):
           "The container labels omit the explicit domain upstream port")
     _reply(left, "/probe/index.html", 200, first)
     _reply(right, "/", 200, second)
-    _reply(left, "/index.html", 404)
+    withdrawn(left, "/index.html")
 
 
 def test_PRPT_06(bench):
@@ -270,7 +270,7 @@ def test_PRPT_06(bench):
     check(values.get("SERVICE_FQDN_WEB") == second, "The container has a stale service FQDN")
     check(values.get("SERVICE_URL_WEB") == f"http://{second}", "The container has a stale service URL")
     _reply(second, "/", 200, marker)
-    withdrawn(first, web)
+    withdrawn(first)
 
 
 def test_PRPT_07(bench):
@@ -286,10 +286,10 @@ def test_PRPT_07(bench):
 
     bench.step = "Clear the domain and restart the service"
     bench.api("PATCH", part, 200, {"url": None})
-    web, = _restart(bench, route, web)
+    _restart(bench, route, web)
     bench.step = "Check the cleared domain in the API and through the proxy"
     check(not bench.api("GET", part).get("fqdn"), "The Compose URL variable recreated a cleared domain")
-    withdrawn(hostname, web)
+    withdrawn(hostname)
 
 
 def test_PRPT_08(bench):

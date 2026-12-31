@@ -114,7 +114,7 @@ def test_PRUP_02(bench):
     bench.step = "Read the upstream file through the configured path"
     _body(hostname, marker, "/upkeep/index.html")
     bench.step = "Check that a request outside the configured path has no route"
-    _status(hostname, 404, "/index.html")
+    withdrawn(hostname, "/index.html")
 
     bench.step = "Turn prefix stripping off and redeploy"
     bench.api("PATCH", route, 200, {"is_stripprefix_enabled": False})
@@ -209,18 +209,18 @@ def test_PRUP_07(bench):
 
     bench.step = "Replace the domain and redeploy"
     bench.api("PATCH", route, 200, {"domains": f"http://{new}"})
-    container = _deploy(bench, route)
+    _deploy(bench, route)
     bench.step = "Check the replacement route and require the original route to stop"
     _body(new, marker)
-    withdrawn(old, container)
+    withdrawn(old)
 
     bench.step = "Clear the domain and redeploy"
     bench.api("PATCH", route, 200, {"domains": None})
-    container = _deploy(bench, route)
+    _deploy(bench, route)
     serves(bench, 18501, marker)
     bench.step = "Check that the proxy withdrew the last domain of the running application"
-    withdrawn(new, container)
-    withdrawn(old, container)
+    withdrawn(new)
+    withdrawn(old)
 
 
 def _registry_row(bench, route):
