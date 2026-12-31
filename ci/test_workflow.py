@@ -31,7 +31,7 @@ class WorkflowTests(unittest.TestCase):
     def test_matrix(self):
         jobs = select({})["include"]
         self.assertEqual(len(jobs), 19)
-        self.assertEqual(sum(len(j["cases"]) for j in jobs), 68)
+        self.assertEqual(sum(len(j["cases"]) for j in jobs), 78)
         for cluster in ("compose", "databases", "services", "runtime", "applications", "lifecycle", "fuzz"):
             group = select({"cluster": cluster})["include"]
             self.assertEqual([j["database"] for j in group], ["postgres", "sqlite"])
@@ -57,7 +57,7 @@ class WorkflowTests(unittest.TestCase):
         for seed in ("-1", "1.2", "x", "1" * 21):
             with self.assertRaises(ValueError):
                 select(dict(fuzz_seed=seed))
-        for case in ("FZ-03", "FZ-07"):
+        for case in ("FZ-03", "FZ-07", "FZ-09", "FZ-10"):
             jobs = select(dict(test_id=case, fuzz_seed="00042", suite="full"))["include"]
             self.assertEqual([job["database"] for job in jobs], ["postgres", "sqlite"])
             for job in jobs:

@@ -240,3 +240,67 @@ def test_FZ_08(bench, sample):
     recovered = deploy(bench, app)
     check(recovered["deployment_uuid"] != failed["deployment_uuid"], "Failed deployment ID reused")
     remove(bench, project, app, verify(bench, app, updated))
+
+
+def test_FZ_09(bench, sample):
+    project, app, _, _ = create(bench)
+    route = "applications/" + app
+    expected = dict(health_check_path="/ready", health_check_method="GET",
+                    health_check_return_code=200, health_check_retries=3)
+
+    def verify_settings():
+        row = bench.api("GET", route)
+        for field, value in expected.items():
+            check(row.get(field) == value, f"Unexpected stored value for {field}")
+
+    sample.step("Save initial health check settings", **expected)
+    bench.api("PATCH", route, 200, expected)
+    verify_settings()
+    for _ in range(sample.rounds):
+        edits = [
+            dict(health_check_path=f"/api/v{sample.rng.randint(1, 99)}/ready"),
+            dict(health_check_method=sample.rng.choice(["HEAD", "POST", "OPTIONS"])),
+            dict(health_check_return_code=sample.rng.choice([100, 201, 204, 301, 599])),
+            dict(health_check_retries=sample.rng.randint(4, 12)),
+        ]
+        sample.rng.shuffle(edits)
+        for edit in edits:
+            sample.step("Change one health check setting", **edit)
+            bench.api("PATCH", route, 200, edit)
+            expected.update(edit)
+            verify_settings()
+        for invalid in (99, 600):
+            edit = dict(health_check_return_code=invalid, health_check_path="/unsaved")
+            sample.step("Reject invalid status without saving the path", **edit)
+            bench.api("PATCH", route, 422, edit)
+            verify_settings()
+    bench.api("DELETE", route)
+    bench.api("DELETE", "projects/" + project)
+
+
+def test_FZ_10(bench, sample):
+    project, app, _, _ = create(bench)
+    route = "applications/" + app
+    memory = sample.rng.sample([128, 160, 192, 224, 256], 2)
+    cpus = sample.rng.sample(["0.25", "0.5", "0.75", "1.0"], 2)
+    previous = None
+    for mib, cores in zip(memory, cpus):
+        limits = dict(limits_memory=f"{mib}m", limits_cpus=cores)
+        marker = f"limits-{mib}"
+        sample.step("Save CPU and memory limits", **limits)
+        bench.api("PATCH", route, 200, limits)
+        set_marker(bench, app, marker)
+        deploy(bench, app)
+        endpoint = verify(bench, app, marker)
+        sample.step("Compare saved limits with Docker", **limits)
+        saved = bench.api("GET", route)
+        check(saved["limits_memory"] == limits["limits_memory"], "Stored memory limit changed")
+        check(float(saved["limits_cpus"]) == float(cores), "Stored CPU limit changed")
+        container, = containers(app)
+        check(container != previous, "New resource limits did not replace the container")
+        previous = container
+        actual = docker("inspect", "-f", "{{.HostConfig.Memory}} {{.HostConfig.NanoCpus}}", container)
+        size, quota = map(int, actual.split())
+        check(size == mib * 1024**2, f"Docker applied {size} bytes instead of {mib} MiB")
+        check(quota == int(float(cores) * 10**9), f"Docker applied {quota} NanoCPUs instead of {cores} CPUs")
+    remove(bench, project, app, endpoint)

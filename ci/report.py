@@ -14,6 +14,7 @@ DESCRIPTIONS = {
     "DEP-01": "Check deployment logs and the HTTP response from the app",
     "DEP-02": "Keep an edited variable through redeploy and restart",
     "DEP-03": "Show the build error and deploy the repaired Dockerfile",
+    "DEP-04": "Cancel an active deployment, keep the live app and deploy again",
     "APP-02": "Reach a Compose service through its gateway",
     "APP-05": "Keep the rollback on restart and use the configured tag on fresh start",
     "APP-06": "Cancel a queued release without replacing the live container",
@@ -21,6 +22,8 @@ DESCRIPTIONS = {
     "DB-01": "Keep PostgreSQL data across restart",
     "DB-04": "Keep MySQL data across restart",
     "DB-05": "Keep Redis data across restart",
+    "DB-06": "Restore a PostgreSQL backup into a fresh database and compare rows",
+    "DB-07": "Restore a MySQL backup into a fresh database and compare rows",
     "SVC-01": "Launch Umami from the dashboard catalog",
     "SVC-02": "Retain Umami data on restart",
     "GO-01": "Pause a worker and run its queued task once on resume",
@@ -39,6 +42,8 @@ DESCRIPTIONS = {
     "FZ-06": "Preserve literal values from API to running container",
     "FZ-07": "Rename and search for multilingual projects on mobile and desktop",
     "FZ-08": "Keep the live release after a bad tag and deploy the correction",
+    "FZ-09": "Preserve health check settings across partial edits and invalid updates",
+    "FZ-10": "Apply changed CPU and memory limits to the replacement container",
 }
 
 
