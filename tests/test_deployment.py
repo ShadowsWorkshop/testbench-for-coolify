@@ -64,7 +64,9 @@ def logs(page, url, row):
     page.goto(url + "/deployment/" + row["deployment_uuid"])
     region = page.get_by_role("region", name="Deployment logs")
     expect(region.locator("[data-log-line]").first).to_be_attached()
-    expect(page.get_by_text(row["status"].capitalize(), exact=True).first).to_be_visible()
+    # The deployment history filter also contains a hidden "Failed" option.
+    toolbar = page.locator("#screen .logs-viewer-toolbar")
+    expect(toolbar.get_by_text(row["status"].capitalize(), exact=True)).to_be_visible()
     return region
 
 
