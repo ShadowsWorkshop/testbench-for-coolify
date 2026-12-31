@@ -61,7 +61,8 @@ def docker(*args, logs=False):
 def token(abilities):
     if os.environ["CLUSTER"] == "php":
         # PHP seeds the owner during startup. Never substitute a user if seeding fails.
-        grants = {"root": '["read","read:sensitive","write","delete"]', "read": '["read"]'}[abilities]
+        grants = {"root": '["read","read:sensitive","write","delete"]', "read": '["read"]',
+                  "deploy": '["read","read:sensitive","write","delete","deploy"]'}[abilities]
         if abilities == "root" and "DEP-01" in os.environ["CASES"].split():
             grants = '["read","read:sensitive","write","delete","deploy"]'
         script = (
@@ -73,8 +74,9 @@ def token(abilities):
         match = re.search(r"^\d+\|\S+$", output, re.M)
         check(match, "PHP did not issue an API token for the seeded owner")
         return match[0]
+    # The Go root token can already deploy.
     output = docker("exec", "coolify", "coolify", "api:token", name(),
-                    "--abilities=" + abilities, "--days=1")
+                    "--abilities=" + ("root" if abilities == "deploy" else abilities), "--days=1")
     value = output.splitlines()[-1]
     check(re.fullmatch(r"[0-9]+\|\S+", value), "No API token returned")
     return value
