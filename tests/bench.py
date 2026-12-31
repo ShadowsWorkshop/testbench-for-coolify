@@ -61,9 +61,9 @@ def docker(*args, logs=False):
 def token(abilities):
     if os.environ["CLUSTER"] == "php":
         # PHP seeds the owner during startup. Never substitute a user if seeding fails.
-        grants = {"root": '["read","write","delete"]', "read": '["read"]'}[abilities]
+        grants = {"root": '["read","read:sensitive","write","delete"]', "read": '["read"]'}[abilities]
         if abilities == "root" and "DEP-01" in os.environ["CASES"].split():
-            grants = '["read","write","delete","deploy"]'
+            grants = '["read","read:sensitive","write","delete","deploy"]'
         script = (
             r'$user = App\Models\User::findOrFail(0); '
             r'App\Models\InstanceSettings::findOrFail(0)->update(["is_api_enabled" => true]); '
@@ -78,6 +78,16 @@ def token(abilities):
     value = output.splitlines()[-1]
     check(re.fullmatch(r"[0-9]+\|\S+", value), "No API token returned")
     return value
+
+
+def refused_fields(response, data):
+    """Name the refused fields. Only names from our own request are public."""
+    try:
+        errors = response.json().get("errors") or {}
+        names = sorted(key for key in data or {} if key in errors)
+    except (AttributeError, TypeError, ValueError):
+        return ""
+    return f" for {', '.join(names)}" if names else ""
 
 
 class Bench:
@@ -136,8 +146,11 @@ class Bench:
         response = self.http.request(method, path, json=data, headers=headers)
         if response.status_code >= 500 and re.search(r"database is locked|SQLITE_BUSY", response.text, re.I):
             raise CheckFailed(f"Database lock during {method} {path.split('/')[0]}")
-        check(response.status_code == status,
-              f"{method} {path.split('/')[0]} expected HTTP {status}, got {response.status_code}")
+        if response.status_code != status:
+            message = f"{method} {path.split('/')[0]} expected HTTP {status}, got {response.status_code}"
+            if response.status_code == 422:
+                message += refused_fields(response, data)
+            raise CheckFailed(message)
         if path == "version":
             return response.text.strip()
         return response.json() if response.content else None
