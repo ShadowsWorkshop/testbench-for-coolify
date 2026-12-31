@@ -8,7 +8,7 @@ import httpx
 
 from ..bench import CheckFailed, check, docker, name, wait
 from ..deployment import containers, create, queue
-from ..running import IMAGE, database, host, inspect, running, serves, service, withdrawn
+from ..running import IMAGE, database, host, inspect, proxy, running, serves, service, withdrawn
 
 REGISTRY = "localhost:18500"
 REDIS = "redis:7.4.7-alpine"
@@ -16,19 +16,6 @@ REDIS = "redis:7.4.7-alpine"
 
 def _server(bench):
     return "servers/" + host(bench)
-
-
-def _proxy(bench):
-    route = _server(bench) + "/proxy"
-    if (row := inspect("coolify-proxy")) and row["State"]["Running"]:
-        return
-    bench.step = "Start the server proxy through the API"
-    proxy = bench.api("GET", route)
-    if (proxy.get("proxy_type") or "").upper() in ("", "NONE"):
-        bench.api("PATCH", route, 200, {"proxy_type": "TRAEFIK"})
-    else:
-        bench.api("POST", route + "/restart", 200, {})
-    running(bench, "coolify-proxy")
 
 
 def _hostname():
@@ -91,7 +78,7 @@ def _deploy(bench, route):
 
 def test_PRUP_01(bench):
     """Send requests for two hostnames to their own applications."""
-    _proxy(bench)
+    proxy(bench)
     first, second = _hostname(), _hostname()
     first_route, first_marker = _fixture(bench, domains=f"http://{first}")
     second_route, second_marker = _fixture(bench, domains=f"http://{second}")
@@ -105,7 +92,7 @@ def test_PRUP_01(bench):
 
 def test_PRUP_02(bench):
     """Strip a configured domain path and keep the application off the host root."""
-    _proxy(bench)
+    proxy(bench)
     hostname = _hostname()
     route, marker = _fixture(bench, domains=f"http://{hostname}/upkeep",
                              is_stripprefix_enabled=True)
@@ -128,7 +115,7 @@ def test_PRUP_02(bench):
 
 def test_PRUP_03(bench):
     """Use the domain port for the upstream while serving HTTP on the proxy port."""
-    _proxy(bench)
+    proxy(bench)
     hostname = _hostname()
     route, marker = _fixture(bench, domains=f"http://{hostname}:8080",
                              ports_exposes="8081", health_check_enabled=False)
@@ -140,7 +127,7 @@ def test_PRUP_03(bench):
 
 def test_PRUP_04(bench):
     """Redirect the bare hostname to its www hostname and preserve the request path."""
-    _proxy(bench)
+    proxy(bench)
     hostname = _hostname()
     www = "www." + hostname
     route, marker = _fixture(bench, domains=f"http://{hostname},http://{www}", redirect="www")
@@ -162,7 +149,7 @@ def test_PRUP_04(bench):
 
 def test_PRUP_05(bench):
     """Compress a large response when the request accepts gzip."""
-    _proxy(bench)
+    proxy(bench)
     hostname = _hostname()
     route, marker = _fixture(bench, domains=f"http://{hostname}", is_gzip_enabled=True)
     container = _deploy(bench, route)["Id"]
@@ -178,7 +165,7 @@ def test_PRUP_05(bench):
 
 def test_PRUP_06(bench):
     """Serve the application with valid basic credentials and turn the challenge off again."""
-    _proxy(bench)
+    proxy(bench)
     hostname = _hostname()
     route, marker = _fixture(bench, domains=f"http://{hostname}")
     password = secrets.token_urlsafe(24)
@@ -200,7 +187,7 @@ def test_PRUP_06(bench):
 
 def test_PRUP_07(bench):
     """Withdraw the old proxy route after replacing and then clearing an application domain."""
-    _proxy(bench)
+    proxy(bench)
     old, new = _hostname(), _hostname()
     route, marker = _fixture(bench, domains=f"http://{old}", ports_mappings="18501:8080")
     _deploy(bench, route)

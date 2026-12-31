@@ -5,7 +5,7 @@ import httpx
 
 from ..bench import check, docker, name, wait
 from ..deployment import encoded
-from ..running import IMAGE, application, host, inspect, running, service, withdrawn
+from ..running import IMAGE, application, host, inspect, proxy, running, service, withdrawn
 from ..workloads import service_http
 
 REDIS = "redis:7.4.7-alpine"
@@ -78,19 +78,6 @@ def _unchanged(row):
     check(current and current["Id"] == row["Id"] and current["State"]["Running"]
           and current["State"]["StartedAt"] == row["State"]["StartedAt"],
           "A sibling container stopped or restarted")
-
-
-def _proxy(bench):
-    route = "servers/" + host(bench) + "/proxy"
-    if (row := inspect("coolify-proxy")) and row["State"]["Running"]:
-        return
-    bench.step = "Start the Coolify proxy through the API"
-    state = bench.api("GET", route)
-    if (state.get("proxy_type") or "").upper() in ("", "NONE"):
-        bench.api("PATCH", route, 200, {"proxy_type": "TRAEFIK"})
-    else:
-        bench.api("POST", route + "/restart", 200, {})
-    running(bench, "coolify-proxy")
 
 
 def _domain():
@@ -229,7 +216,7 @@ def test_PRPT_04(bench):
 
 def test_PRPT_05(bench):
     """Route two service parts to their own hosts, including a domain port and path."""
-    _proxy(bench)
+    proxy(bench)
     left, right, first, second = _domain(), _domain(), name(), name()
     route, (web, worker) = service(bench, "services:\n" + _web("web", first, '    expose: ["8081"]\n')
                                    + _web("worker", second), "web", "worker")
@@ -252,7 +239,7 @@ def test_PRPT_05(bench):
 
 def test_PRPT_06(bench):
     """Refresh both service URL variables in the running container after a domain change."""
-    _proxy(bench)
+    proxy(bench)
     first, second, marker = _domain(), _domain(), name()
     env = "      SERVICE_URL_WEB:\n      SERVICE_FQDN_WEB:\n"
     route, (web,) = service(bench, "services:\n" + _web("web", marker, env), "web")
@@ -275,7 +262,7 @@ def test_PRPT_06(bench):
 
 def test_PRPT_07(bench):
     """Withdraw a cleared service domain even when Compose declares its URL variable."""
-    _proxy(bench)
+    proxy(bench)
     hostname, marker = _domain(), name()
     route, (web,) = service(bench, "services:\n" + _web("web", marker, "      SERVICE_URL_WEB:\n"), "web")
     part = _part(bench, route, "web")
@@ -294,7 +281,7 @@ def test_PRPT_07(bench):
 
 def test_PRPT_08(bench):
     """Apply and remove gzip and path-stripping middleware on service restart."""
-    _proxy(bench)
+    proxy(bench)
     hostname, marker = _domain(), name()
     route, (web,) = service(bench, "services:\n" + _web("web", marker), "web")
     part = _part(bench, route, "web")

@@ -4,7 +4,7 @@ import subprocess
 
 import httpx
 
-from .bench import check, docker, name, token, wait
+from .bench import CheckFailed, check, docker, name, token, wait
 from .deployment import containers, create, deploy, encoded
 
 IMAGE = "localhost:5000/testbench:1"
@@ -111,3 +111,28 @@ def withdrawn(hostname, path="/"):
         return code in (404, 503) and code == status(name() + ".127.0.0.1.sslip.io")
 
     wait(unrouted, "the proxy to drop the old route", 45)
+
+
+def proxy(bench):
+    """Start the Coolify proxy through the API. If it does not start, say how far it came."""
+    route = "servers/" + host(bench) + "/proxy"
+    if (row := inspect("coolify-proxy")) and row["State"]["Running"]:
+        return
+    bench.step = "Start the Coolify proxy through the API"
+    if (bench.api("GET", route).get("proxy_type") or "").upper() in ("", "NONE"):
+        action = "type change"
+        bench.api("PATCH", route, 200, {"proxy_type": "TRAEFIK"})
+    else:
+        action = "restart"
+        bench.api("POST", route + "/restart", 200, {})
+    try:
+        running(bench, "coolify-proxy")
+    except CheckFailed:
+        row = inspect("coolify-proxy")
+        if row:
+            state = f"its container is {row['State']['Status']} with exit code {row['State']['ExitCode']}"
+        else:
+            state = "it has an image but no container" if docker("image", "ls", "-q", "traefik") else "its image is missing"
+        saved = str(bench.api("GET", route).get("status"))
+        saved = saved if saved in ("running", "restarting", "starting", "exited", "error", "None") else "another value"
+        raise CheckFailed(f"The proxy did not start after a {action}: {state}. Saved status: {saved}") from None
