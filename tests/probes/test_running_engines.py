@@ -355,7 +355,8 @@ def test_PREN_13(bench):
 def _mysql_tls(container, parsed, mode):
     return _command("exec", container, "mysql", "--protocol=TCP", "--connect-timeout=3",
                     "-h", parsed.hostname, "-P", str(parsed.port), "-u", unquote(parsed.username or ""),
-                    "-p" + unquote(parsed.password or ""), "--ssl-mode=" + mode, "-NBr",
+                    "-p" + unquote(parsed.password or ""), "--ssl-mode=" + mode,
+                    "--get-server-public-key", "-NBr",
                     "-e", "SHOW SESSION STATUS LIKE 'Ssl_cipher'")
 
 
