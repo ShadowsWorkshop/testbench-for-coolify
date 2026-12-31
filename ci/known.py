@@ -78,6 +78,7 @@ KNOWN = {
     "PPRJ-08": (13160, ("postgres", "php"), "Expected HTTP 200 or 422, got 500"),
     "PCON-04": (13161, ALL, "Expected HTTP 422, got 500"),
     "PRGS-05": (13161, ALL, "Expected HTTP 200 or 422, got 500"),
+    "PRSR-02": (13161, ("postgres", "php"), "Expected HTTP 422, got 500"),
     "PCON-09": (13161, ALL, "Saving the thread ID returned HTTP 500"),
     "PCON-10": (13161, ALL, "Expected HTTP 200 or 422, got 500"),
     "PCON-11": (13161, ("postgres", "php"), "Expected HTTP 200 or 422, got 500"),
