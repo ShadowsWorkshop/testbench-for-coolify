@@ -1,7 +1,7 @@
 from playwright.sync_api import expect
 
 from .bench import check, docker, name, wait
-from .deployment import (containers, create, deploy, remove, response_at, set_marker,
+from .deployment import (DOCKERFILE, containers, create, deploy, remove, response_at, set_marker,
                          verify, wait_for_deployment)
 
 
@@ -48,6 +48,36 @@ def test_APP_05(bench):
     started = bench.api("POST", route + "/start", 200, {})
     wait_for_deployment(bench, started["deployment_uuid"])
     remove(bench, project, app, running("v2-" + marker))
+
+
+def test_APP_10(bench):
+    stages = DOCKERFILE.replace("\n", " AS base\n", 1) + (
+        "\nFROM base AS preview\nENV FIXTURE_PREFIX=preview-\n"
+        "FROM base AS release\nENV FIXTURE_PREFIX=release-\n"
+    )
+    project, app, _, marker = create(bench, dockerfile=stages)
+    route = "applications/" + app
+    for target, prefix in (("preview", "preview-"), (None, "release-")):
+        bench.step = "Select the preview stage" if target else "Clear the target to build the final stage"
+        bench.api("PATCH", route, 200, {"dockerfile_target_build": target})
+        check((bench.api("GET", route).get("dockerfile_target_build") or None) == target,
+              "Saved Dockerfile target differs from the requested stage")
+        deploy(bench, app)
+        endpoint = verify(bench, app, prefix + marker)
+    remove(bench, project, app, endpoint)
+
+
+def test_APP_11(bench):
+    project, app, _, marker = create(bench, tag="0")
+    route = "applications/" + app
+    bench.step = "Check the numeric zero tag before the first pull"
+    check(bench.api("GET", route)["docker_registry_image_tag"] == "0", "Creation lost the zero tag")
+    deploy(bench, app)
+    verify(bench, app, "zero-" + marker)
+    bench.step = "Change only the image tag from zero to one"
+    bench.api("PATCH", route, 200, {"docker_registry_image_tag": "1"})
+    deploy(bench, app)
+    remove(bench, project, app, verify(bench, app, marker))
 
 
 def test_INF_03(bench, page):

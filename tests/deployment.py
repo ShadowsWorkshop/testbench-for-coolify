@@ -14,7 +14,7 @@ def encoded(text):
     return base64.b64encode(text.encode()).decode()
 
 
-def create(bench, *, dockerfile=None):
+def create(bench, *, dockerfile=None, tag="1"):
     project = bench.project()
     bench.step = "Register fixture and runtime variable"
     env = bench.api("GET", f"projects/{project}/environments")[0]["uuid"]
@@ -26,7 +26,7 @@ def create(bench, *, dockerfile=None):
     else:
         kind = "dockerimage"
         data.update(docker_registry_image_name="localhost:5000/testbench",
-                    docker_registry_image_tag="1", ports_exposes="8080")
+                    docker_registry_image_tag=tag, ports_exposes="8080")
     app = bench.api("POST", "applications/" + kind, 201, data)["uuid"]
     marker = name()
     bench.api("POST", f"applications/{app}/envs", 201,

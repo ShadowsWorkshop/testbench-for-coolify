@@ -29,6 +29,8 @@ DESCRIPTIONS = {
     "APP-06": "Cancel a queued release without replacing the live container",
     "APP-08": "Keep project variables separate across redeployments",
     "APP-09": "Record one task execution and one write for each manual trigger",
+    "APP-10": "Build a selected Dockerfile stage, then clear it and serve the final stage",
+    "APP-11": "Deploy image tag zero and switch to tag one without changing the marker",
     "DB-01": "Keep PostgreSQL data across restart",
     "DB-04": "Keep MySQL data across restart",
     "DB-05": "Keep Redis data across restart",

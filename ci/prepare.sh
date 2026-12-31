@@ -42,6 +42,10 @@ prepare_fixture() {
       docker build --build-arg FIXTURE_PREFIX=v2- -t localhost:5000/testbench:2 fixtures
       docker push localhost:5000/testbench:2
     fi
+    if [[ " $CASES " == *" APP-11 "* ]]; then
+      docker build --build-arg FIXTURE_PREFIX=zero- -t localhost:5000/testbench:0 fixtures
+      docker push localhost:5000/testbench:0
+    fi
   fi
 }
 

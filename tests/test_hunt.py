@@ -15,6 +15,12 @@ from .bench import CheckFailed, check, name
 OUT = Path("results")
 
 
+def destination(bench, project):
+    if bench.server is None:
+        bench.server = next(s["uuid"] for s in bench.api("GET", "servers") if s["name"] == "localhost")
+    return dict(project_uuid=project, environment_name="production", server_uuid=bench.server)
+
+
 def create_target(bench, domain):
     project = bench.project()
     bench.step = f"Prepare fresh {domain} for edits"
@@ -26,9 +32,7 @@ def create_target(bench, domain):
         bench.api("POST", path, 201, dict(name="qa-blue"))
         env = bench.api("POST", path, 201, dict(name="preview"))["uuid"]
         return path + "/" + env, root + "/" + env
-    if bench.server is None:
-        bench.server = next(s["uuid"] for s in bench.api("GET", "servers") if s["name"] == "localhost")
-    data = dict(name=name(), project_uuid=project, environment_name="production", server_uuid=bench.server)
+    data = dict(name=name(), **destination(bench, project))
     if domain == "database":
         data.update(image="postgres:15.15-alpine")
         route = "databases/" + bench.api("POST", "databases/postgresql", 201, data)["uuid"]
@@ -120,9 +124,40 @@ def variable_trial(bench, route, steps, results):
         event["saved"] = [{field: expected[key][field] for field in initial} for key in sorted(expected)]
 
 
+def docker_trial(bench, steps, results):
+    base = destination(bench, bench.project())
+    bench.step = "Create stopped Docker applications and check saved settings"
+    for step in steps:
+        kind = step["action"]
+        event = dict(action=kind)
+        results.append(event)
+        invalid = step["invalid"]
+        status = 422 if invalid else 201
+        data = base | dict(name=name(), autogenerate_domain=False) | step["fields"]
+        answer = bench.api("POST", f"applications/{kind}", status, data)
+        if invalid:
+            check(invalid in (answer.get("errors") or {}), f"Expected a field error for {invalid}")
+            event["invalid"] = invalid
+        else:
+            check(answer.get("uuid"), "Creation did not return an application UUID")
+            row = bench.api("GET", "applications/" + answer["uuid"])
+            expected = step["expected"]
+            # Report known fixture values only. Never log the full application response.
+            ports = row.get("ports_exposes")
+            if ports in ("80", "443", "3000", "8080") and ports != expected["ports_exposes"]:
+                raise CheckFailed(f"Expected ports {expected['ports_exposes']}, GET returned {ports}")
+            if expected.get("docker_registry_image_tag") == "0":
+                check(row.get("docker_registry_image_tag") != "latest", "GET returned latest instead of tag 0")
+            verify(row, dict(uuid=answer["uuid"], name=data["name"], build_pack=kind) | expected)
+            event["saved"] = {key: row[key] for key in expected}
+        event["status"] = status
+
+
 def run_trial(bench, domain, steps, results):
     # Each attempt gets new IDs. Leave teardown to the disposable runner so a cleanup
     # job cannot race a later attempt or hide the original assertion.
+    if domain == "docker":
+        return docker_trial(bench, steps, results)
     write, read = create_target(bench, domain)
     if domain == "variables":
         return variable_trial(bench, write + "/envs", steps, results)
@@ -224,6 +259,7 @@ def write_issue(case, seed, trial, steps, error, reduced):
         "project": "Edit the new project by UUID.",
         "environment": "Add `qa-blue` and `preview`. Edit `preview` by UUID.",
         "application": "Create a Docker image app using `localhost:5000/testbench:1` on port 8080. Leave it stopped.",
+        "docker": "Use the localhost server and the production environment. Disable automatic domains.",
         "variables": "Create a stopped Docker image app. Add BENCH_A and BENCH_B with value `fixture`, "
                      "comment `initial` and both runtime and build flags enabled.",
         "database": "Create a PostgreSQL database using `postgres:15.15-alpine`. Leave it stopped.",
@@ -236,6 +272,10 @@ def write_issue(case, seed, trial, steps, error, reduced):
         extra = " For `stale_patch`, PATCH the deleted UUID and verify the replacement is unchanged."
     elif case == "H-42":
         extra = " For `rename_lookup`, GET by the new name and check that the old name returns 404."
+    elif domain == "docker":
+        extra = (" POST each set of fields to `/applications/{action}` with a fresh name, project UUID, "
+                 "server UUID and environment. Expect 422 for the indicated invalid field, otherwise 201. "
+                 "GET the new application by UUID and compare the expected fields.")
     elif domain == "variables":
         extra = " Use `/applications/{uuid}/envs` and PATCH `/applications/{uuid}/envs/bulk` for batches. Check both scopes."
     (OUT / f"{case}-issue.md").write_text(

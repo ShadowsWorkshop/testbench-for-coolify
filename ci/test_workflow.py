@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import unittest
+from base64 import b64decode
 from contextlib import chdir, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -33,7 +34,7 @@ class WorkflowTests(unittest.TestCase):
     def test_matrix(self):
         jobs = select({})["include"]
         self.assertEqual(len(jobs), 22)
-        self.assertEqual(sum(len(j["cases"]) for j in jobs), 106)
+        self.assertEqual(sum(len(j["cases"]) for j in jobs), 110)
         for cluster in ("compose", "services", "runtime", "applications", "lifecycle", "fuzz"):
             group = select({"cluster": cluster})["include"]
             self.assertEqual([j["database"] for j in group], ["postgres", "sqlite"])
@@ -96,7 +97,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(outputs["digest"], DIGEST)
             php_jobs = [job for job in jobs if job["cluster"] == "php"]
             self.assertEqual(php_jobs[0], dict(php[0], php_digest=PHP_DIGEST))
-            self.assertEqual(len(php_jobs), 6)
+            self.assertEqual(len(php_jobs), 7)
             self.assertTrue(all(job["php_digest"] == PHP_DIGEST for job in php_jobs))
             self.assertFalse(any("php_digest" in job for job in jobs if job["cluster"] != "php"))
             environments, = [job for job in php_jobs if job.get("shard") == "environment"]
@@ -147,8 +148,8 @@ class WorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
             "GITHUB_OUTPUT": tmp + "/output", "GITHUB_STEP_SUMMARY": tmp + "/summary", "INPUTS": "{}",
         }), patch("plan.resolve", return_value=DIGEST), patch("plan.previous_digest") as previous:
-            for event, old, count in [("schedule", DIGEST, 15), ("schedule", None, 37),
-                                      ("schedule", "older", 37), ("workflow_dispatch", DIGEST, 22)]:
+            for event, old, count in [("schedule", DIGEST, 18), ("schedule", None, 40),
+                                      ("schedule", "older", 40), ("workflow_dispatch", DIGEST, 22)]:
                 previous.return_value = old
                 os.environ["GITHUB_EVENT_NAME"] = event
                 Path(tmp + "/output").write_text("")
@@ -156,15 +157,15 @@ class WorkflowTests(unittest.TestCase):
                 outputs = dict(line.split("=", 1) for line in Path(tmp + "/output").read_text().splitlines())
                 jobs = json.loads(outputs["matrix"])["include"]
                 self.assertEqual(len(jobs), count)
-                self.assertEqual(sum("php_digest" in j for j in jobs), {15: 5, 22: 1, 37: 6}[count])
+                self.assertEqual(sum("php_digest" in j for j in jobs), {18: 6, 22: 1, 40: 7}[count])
 
     def test_hunt_matrix_and_generation(self):
         jobs = select(dict(suite="hunt"))["include"]
-        self.assertEqual(sum(len(j["cases"]) for j in jobs), 286)
-        self.assertEqual(len({(j["database"], j["cluster"], j.get("shard")) for j in jobs}), 37)
+        self.assertEqual(sum(len(j["cases"]) for j in jobs), 338)
+        self.assertEqual(len({(j["database"], j["cluster"], j.get("shard")) for j in jobs}), 40)
         hunts = select(dict(cluster="hunt"))["include"]
-        self.assertEqual(len(hunts), 15)
-        sizes = dict(project=13, environment=13, application=12, database=12, variables=10)
+        self.assertEqual(len(hunts), 18)
+        sizes = dict(project=13, environment=13, application=16, database=12, variables=10, docker=12)
         self.assertTrue(all(len(job["cases"]) == sizes[job["shard"]] for job in hunts))
         for case in HUNTS:
             selected = select(dict(test_id=case))["include"]
@@ -180,6 +181,34 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(len(script), 4)
                 self.assertEqual(script, sequence("007", case, trial))
                 self.assertEqual(json.loads(json.dumps(script)), script)
+
+    def test_docker_creation_inputs(self):
+        for trial in range(TRIALS):
+            def steps(case):
+                return sequence("42", case, trial)
+
+            self.assertEqual(steps("H-61")[0]["fields"]["docker_registry_image_tag"], "0")
+            for step in steps("H-62"):
+                saved = step["expected"]
+                self.assertEqual(step["fields"]["docker_registry_image_name"],
+                                 saved["docker_registry_image_name"] + ":" + saved["docker_registry_image_tag"])
+                self.assertNotIn("docker_registry_image_tag", step["fields"])
+            limit, over, *_ = steps("H-64")
+            self.assertEqual(len(limit["fields"]["docker_registry_image_tag"]), 128)
+            self.assertEqual(len(over["fields"]["docker_registry_image_tag"]), 129)
+            self.assertEqual(over["invalid"], "docker_registry_image_tag")
+            for i in range(67, 73):
+                for step in steps(f"H-{i}"):
+                    self.assertEqual(step["action"], "dockerfile")
+                    content = step["fields"]["dockerfile"]
+                    if step["invalid"] == "dockerfile":
+                        self.assertTrue(content.startswith("FROM scratch"))
+                        continue
+                    source = b64decode(content, validate=True).decode()
+                    if i == 68:
+                        self.assertEqual(step["expected"]["ports_exposes"], step["fields"]["ports_exposes"])
+                    elif i == 70:
+                        self.assertTrue(source.endswith("EXPOSE " + step["expected"]["ports_exposes"] + "\n"))
 
     def test_shorten_without_losing_the_trigger(self):
         steps = sequence("9", "H-08", 0)
@@ -400,7 +429,7 @@ class WorkflowTests(unittest.TestCase):
                 path.write_text(json.dumps(rows))
             complete, passed, table, summary = evaluate(matrix, root, DIGEST)
             self.assertTrue(complete and passed)
-            self.assertEqual(summary, ["106 passed, 0 failed, 0 blocked"])
+            self.assertEqual(summary, ["110 passed, 0 failed, 0 blocked"])
             self.assertIn(f"PHP {PHP_VERSION} / PostgreSQL", table)
             self.assertIn(f"| core | CORE-03 | {DESCRIPTIONS['CORE-03']} | " + "passed (1.0s) | " * 2
                           + "passed (1.0s) |", table)
@@ -428,7 +457,7 @@ class WorkflowTests(unittest.TestCase):
             complete, passed, table, summary = evaluate(matrix, root, DIGEST)
             self.assertTrue(complete)
             self.assertFalse(passed)
-            self.assertEqual(summary, ["105 passed, 1 failed, 0 blocked",
+            self.assertEqual(summary, ["109 passed, 1 failed, 0 blocked",
                                        "FAILED GO-06 sqlite/recovery: known failure"])
             self.assertIn("known failure", table)
             for invalid in [rows[:-1], rows + rows[:1], [dict(r, status="blocked") for r in rows]]:

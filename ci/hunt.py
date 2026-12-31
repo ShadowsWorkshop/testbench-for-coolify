@@ -1,4 +1,5 @@
 """Deterministic API edit sequences shared by the planner, runners and report."""
+from base64 import b64encode
 from itertools import combinations
 from random import Random
 
@@ -63,14 +64,90 @@ HUNTS = {
     "H-58": ("variables", "Update one key in both scopes in the same batch"),
     "H-59": ("variables", "Preserve simultaneous comment and flag edits"),
     "H-60": ("variables", "Recognize a duplicate variable key pasted with spaces"),
+    "H-61": ("docker", "Keep a separate image tag of zero on creation"),
+    "H-62": ("docker", "Split a pasted tag from a nested repository with a registry port"),
+    "H-63": ("docker", "Preserve the order of multiple exposed image ports"),
+    "H-64": ("docker", "Accept a 128-character tag and reject 129 characters"),
+    "H-65": ("docker", "Reject malformed image tags and accept corrected tags"),
+    "H-66": ("docker", "Reject out-of-range image ports and accept both boundaries"),
+    "H-67": ("docker", "Infer the Dockerfile port or use 80 without EXPOSE"),
+    "H-68": ("docker", "Prefer explicit Dockerfile ports over EXPOSE"),
+    "H-69": ("docker", "Read lowercase and mixed-case EXPOSE instructions"),
+    "H-70": ("docker", "Infer the runtime port instead of an unrelated build stage port"),
+    "H-71": ("docker", "Reject unencoded Dockerfiles and accept the encoded text"),
+    "H-72": ("docker", "Keep the requested build stage and reject invalid target names"),
+    "H-73": ("application", "Change a nested image repository separately from its tag"),
+    "H-74": ("application", "Keep the repository when a tag edit is invalid"),
+    "H-75": ("application", "Keep the tag when one exposed port is invalid"),
+    "H-76": ("application", "Save a tag and exposed ports concurrently"),
 }
 
 TRIALS = 6
 
 
+def docker_creations(case, rng):
+    """Create four stopped apps. Only compare fields visible in the ordinary API response."""
+    repo = f"localhost:5000/team{rng.randrange(10000)}/web"
+    port = str(rng.randrange(8100, 9000))
+    tag = f"v{rng.randrange(10000)}.2-rc_1"
+
+    def image(version, ports=port, *, pasted=False, invalid=None):
+        saved = dict(docker_registry_image_name=repo, docker_registry_image_tag=version, ports_exposes=ports)
+        fields = dict(saved)
+        if pasted:
+            fields["docker_registry_image_name"] += ":" + fields.pop("docker_registry_image_tag")
+        return dict(action="dockerimage", fields=fields, invalid=invalid, expected=saved if not invalid else {})
+
+    def file(body, ports=port, *, target=None, override=False, invalid=None):
+        content = "FROM scratch\n" + body + "\n"
+        fields = dict(dockerfile=content if invalid == "dockerfile" else b64encode(content.encode()).decode())
+        saved = dict(ports_exposes=ports)
+        if override:
+            fields["ports_exposes"] = ports
+        if target is not None:
+            fields["dockerfile_target_build"] = saved["dockerfile_target_build"] = target
+        return dict(action="dockerfile", fields=fields, invalid=invalid, expected=saved if not invalid else {})
+
+    expose = "EXPOSE " + port
+    match case:
+        case "H-61":
+            return [image(value) for value in ("0", "00", "0001", tag)]
+        case "H-62":
+            return [image(value, pasted=True) for value in (tag, "RC.2", "2026-12-31", "1_2")]
+        case "H-63":
+            return [image(tag, ports) for ports in (port + ",80", "80," + port, "443,80," + port, port)]
+        case "H-64":
+            limit = tag.ljust(128, "x")
+            return [image(limit), image(limit + "x", invalid="docker_registry_image_tag"), image(tag), image(limit)]
+        case "H-65":
+            return [image("-bad", invalid="docker_registry_image_tag"), image(tag),
+                    image("two words", invalid="docker_registry_image_tag"), image("two-words")]
+        case "H-66":
+            return [image(tag, "0", invalid="ports_exposes"), image(tag, "1"),
+                    image(tag, "65536", invalid="ports_exposes"), image(tag, "65535")]
+        case "H-67":
+            return [file(expose), file("# " + expose, "80"), file(expose + "/tcp"), file("  " + expose + "\r")]
+        case "H-68":
+            return [file(expose, ports, override=True) for ports in ("80", "443,80", "8080", "80,443")]
+        case "H-69":
+            return [file(keyword + " " + port) for keyword in ("expose", "Expose", "eXpOsE", "EXPOSE")]
+        case "H-70":
+            return [file(f"EXPOSE {build}\nFROM scratch AS runtime\n{expose}") for build in (3000, 8080, 80, 443)]
+        case "H-71":
+            return [file(body, invalid=error) for body in (expose, "# test\n" + expose)
+                    for error in ("dockerfile", None)]
+        case "H-72":
+            body = f"FROM scratch AS preview\n{expose}\nFROM scratch AS release\n{expose}"
+            return [file(body, target="preview"), file(body, target="bad name", invalid="dockerfile_target_build"),
+                    file(body, target="release"), file(body, target="bad/name", invalid="dockerfile_target_build")]
+    raise ValueError("Unknown Docker case")
+
+
 def sequence(seed, case, trial):
     """Four actions on a fresh resource. Every value is synthetic."""
     rng = Random(f"{seed}/{case}/{trial}")
+    if HUNTS[case][0] == "docker":
+        return docker_creations(case, rng)
 
     def text(n=10):
         return "".join(rng.choices("acbXYé東京ΔЖ한글123", k=n))
@@ -212,6 +289,18 @@ def sequence(seed, case, trial):
         case "H-60":
             return reject(edit(key="BENCH_A", comment=x),
                           dict(action="post", fields=dict(key="  BENCH_A ", comment=y, value="fixture"), status=409))
+        case "H-73":
+            return repeat(edit(docker_registry_image_name=f"localhost:5000/team{number()}/api"),
+                          edit(docker_registry_image_tag=f"RC-{number()}"))
+        case "H-74":
+            return reject(edit(docker_registry_image_name=f"localhost:5000/team{number()}/web"),
+                          edit(422, docker_registry_image_name="localhost:5000/other", docker_registry_image_tag="bad tag"))
+        case "H-75":
+            return reject(edit(docker_registry_image_tag=f"v{number()}"),
+                          edit(422, ports_exposes="8080,65536", docker_registry_image_tag="other"))
+        case "H-76":
+            return [parallel(dict(docker_registry_image_tag=f"v{i}-{number()}"),
+                             dict(ports_exposes=f"{8000+i},443")) for i in range(4)]
     raise ValueError("Unknown hunt case")
 
 

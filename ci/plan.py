@@ -17,7 +17,7 @@ CASES = {
     "services": ["SVC-01", "SVC-02"],
     "runtime": ["GO-04", "GO-01", "GO-02", "GO-03"],  # Restart Coolify last.
     "applications": ["APP-01", "APP-06", "APP-08", "APP-09", "UI-07"],
-    "lifecycle": ["APP-05", "INF-03"],
+    "lifecycle": ["APP-05", "APP-10", "APP-11", "INF-03"],
     "fuzz": ["FZ-01", "FZ-02", "FZ-03", "FZ-04", "FZ-05", "FZ-06", "FZ-07", "FZ-08",
              "FZ-09", "FZ-10", "FZ-11", "FZ-12", "FZ-13", "FZ-14", "FZ-15", "FZ-16", "FZ-17"],
     "core": ["CORE-01", "CORE-02", "CORE-03", "CORE-04", "CORE-05", "UI-01", "UI-08", "GO-07"],
