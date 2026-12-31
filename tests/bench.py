@@ -68,7 +68,7 @@ class Bench:
         check(self.api("GET", "version"), "Empty version response")
         self.team = self.api("GET", "teams/current")["name"]
         check(self.team == "Root Team", "Unexpected seed team")
-        if os.environ["CLUSTER"] == "deployment":
+        if os.environ["CLUSTER"] != "core":
             self.prepare_server()
 
     def prepare_server(self):

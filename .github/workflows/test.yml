@@ -18,7 +18,7 @@ on:
         default: standard
       cluster:
         type: choice
-        options: [all, core, deployment]
+        options: [all, core, deployment, compose, databases, services]
         default: all
       test_id:
         description: Optional case ID (overrides suite)
@@ -86,7 +86,7 @@ jobs:
           echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
           python -m pip install --only-binary=:all: --no-deps -r requirements.txt
           python -m pip check
-          if [[ "$CASES" == *CORE-01* || "$CASES" == *CORE-02* || "$CASES" == *CORE-04* || "$CLUSTER" == deployment ]]; then
+          if [[ "$CASES" == *CORE-01* || "$CASES" == *CORE-02* || "$CASES" == *CORE-04* || "$CLUSTER" == deployment || "$CASES" == *SVC-01* ]]; then
             python -m playwright install --with-deps chromium --only-shell
           fi
       - name: Start seeded production instance

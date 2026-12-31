@@ -10,6 +10,9 @@ IMAGE = "ghcr.io/coollabsio/coolify"
 CASES = {
     "core": ["CORE-01", "CORE-02", "CORE-03", "CORE-04", "CORE-05"],
     "deployment": ["DEP-01", "DEP-02", "DEP-03"],
+    "compose": ["APP-02"],
+    "databases": ["DB-01", "DB-04", "DB-05"],
+    "services": ["SVC-01", "SVC-02"],
 }
 SMOKE = {"CORE-01", "CORE-02", "DEP-01"}
 DIGEST = r"sha256:[a-f0-9]{64}"

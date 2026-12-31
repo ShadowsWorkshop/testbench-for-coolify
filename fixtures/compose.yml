@@ -1,0 +1,33 @@
+services:
+  origin:
+    image: python:3.12.11-alpine3.22
+    environment:
+      - TEST_MARKER=__TEST_MARKER__
+    command:
+      - python
+      - -c
+      - |
+        import http.server as http
+        import os
+        from pathlib import Path
+        os.chdir("/tmp")
+        Path("index.html").write_text(os.environ["TEST_MARKER"])
+        http.HTTPServer(("", 8080), http.SimpleHTTPRequestHandler).serve_forever()
+  gateway:
+    image: python:3.12.11-alpine3.22
+    depends_on:
+      - origin
+    command:
+      - python
+      - -c
+      - |
+        import http.server as http
+        from urllib.request import urlopen
+        class Gateway(http.BaseHTTPRequestHandler):
+            def do_GET(self):
+                with urlopen("http://origin:8080/", timeout=2) as upstream:
+                    body = upstream.read()
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+        http.HTTPServer(("", 8080), Gateway).serve_forever()
