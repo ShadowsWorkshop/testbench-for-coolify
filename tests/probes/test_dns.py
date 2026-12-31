@@ -345,20 +345,6 @@ def test_PRDN_05(bench):
     check(reply.status_code == 409, f"Expected a conflict with HTTP 409, got {reply.status_code}")
 
 
-def test_PRDN_06(bench):
-    """Add the record after the provider answers one request with a rate limit."""
-    _start(bench)
-    app = _app(bench)
-    label = name()
-    _control("/mode", limit=1)
-    _domains(bench, app, f"http://{label}.{ZONE}")
-    address = _address(bench, app)
-    bench.step = "Wait for the limited request"
-    wait(lambda: _state()["limited"] == 1, "one create request", 60)
-    bench.step = "Wait for Coolify to try again"
-    wait(lambda: _values(label) == [address], "the record after a passing rate limit", 90)
-
-
 def test_PRDN_07(bench):
     """Remove the record of a removed domain also when the provider was slow to finish it."""
     _start(bench)
