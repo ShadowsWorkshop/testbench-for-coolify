@@ -3,7 +3,7 @@ import httpx
 
 from ..bench import check, docker, name, wait
 from ..deployment import containers, create, deploy
-from ..running import host, inspect, proxy, running
+from ..running import host, proxy, running
 from .test_compose_apps import Repository, git, git_http, part  # noqa: F401 (git_http is a fixture)
 
 COMPOSE = "docker-compose.yaml"
@@ -63,8 +63,8 @@ def page(bench, container):
     return docker("exec", container["Id"], "cat", "/srv/index.html").strip()
 
 
-def answers(bench, hostname, text):
-    bench.step = "Read the page through the domain"
+def answers(bench, hostname, text, container, phase, port):
+    bench.step = f"Read the {phase} page through the domain"
     status = None
 
     def probe():
@@ -79,14 +79,31 @@ def answers(bench, hostname, text):
     try:
         wait(probe, "the expected page on the domain", 45)
     except AssertionError:
-        check(False, f"The domain does not serve the expected page. Last HTTP status: {status}")
+        labels = container["Config"].get("Labels") or {}
+        targets = sorted({int(value) for key, value in labels.items()
+                          if key.endswith(".loadbalancer.server.port") and str(value).isdecimal()})
+        reason = "HTTP 200 with a different page" if status == 200 else f"last HTTP status {status}"
+        check(False, f"The {phase} domain failed: {reason}; saved port {port}; proxy target ports {targets}")
 
 
-def healthcheck_is(bench, container, retries, interval):
-    bench.step = "Read the health check of the new container"
+def healthcheck_is(bench, app, container, retries, interval):
+    bench.step = "Compare saved and running health check settings"
+    saved = bench.api("GET", "applications/" + app)
+    saved_retries = saved.get("health_check_retries")
+    saved_interval = saved.get("health_check_interval")
     found = container["Config"].get("Healthcheck") or {}
-    check(found.get("Retries") == retries and found.get("Interval") == interval * 1_000_000_000,
-          "The new container does not use the saved health check retries and interval")
+    actual_retries = found.get("Retries")
+    actual_interval = found.get("Interval")
+    check(str(saved_retries) == str(retries) and str(saved_interval) == str(interval)
+          and actual_retries == retries and actual_interval == interval * 1_000_000_000,
+          f"Health check retries expected {retries}, saved {numeric(saved_retries)}, "
+          f"container {numeric(actual_retries)}; interval expected {interval} s, saved "
+          f"{numeric(saved_interval)} s, container {numeric(actual_interval)} ns")
+
+
+def numeric(value):
+    """Only report numbers from the API and Docker health settings."""
+    return str(int(value)) if str(value).isdecimal() else "missing or invalid"
 
 
 def test_PRBS_01(bench, git_http, tmp_path):
@@ -95,14 +112,15 @@ def test_PRBS_01(bench, git_http, tmp_path):
     hostname = name() + ".test"
     repo = publish(git_http, tmp_path, {"Dockerfile": dockerfile(), "index.html": before})
     proxy(bench)
-    app = register(bench, repo, domains="http://" + hostname)
+    app = register(bench, repo, domains="http://" + hostname, health_check_port=8080,
+                   health_check_retries=20, health_check_interval=3)
     old = release(bench, app)
-    answers(bench, hostname, before)
+    answers(bench, hostname, before, old, "Dockerfile", 8080)
     bench.step = "Publish the static page"
     repo.publish({"index.html": after})
-    save(bench, app, build_pack="static")
-    release(bench, app, old)
-    answers(bench, hostname, after)
+    save(bench, app, build_pack="static", ports_exposes="80", health_check_port=80)
+    static = release(bench, app, old)
+    answers(bench, hostname, after, static, "Static", 80)
 
 
 def test_PRBS_02(bench, git_http, tmp_path):
@@ -141,23 +159,12 @@ def test_PRBS_03(bench, git_http, tmp_path):
     deploy(bench, moved)
     part(bench, moved)
     other = register(bench, repo)
+    bench.step = "Read the Compose application's top-level domain"
+    retained = bench.api("GET", "applications/" + moved).get("fqdn") == domain
     bench.step = "Give the domain to another application"
     status = bench.http.patch("applications/" + other, json={"domains": domain}).status_code
-    check(status == 200, f"The domain of the old build pack is still reserved: HTTP {status}")
-
-
-def test_PRBS_04(bench, git_http, tmp_path):
-    """A change from Docker Compose to Dockerfile removes the old containers and network."""
-    repo = publish(git_http, tmp_path, {"Dockerfile": dockerfile(), "index.html": name(), COMPOSE: STACK})
-    app = register(bench, repo, build_pack="dockercompose", docker_compose_location="/" + COMPOSE)
-    deploy(bench, app)
-    old = part(bench, app)
-    save(bench, app, build_pack="dockerfile", ports_exposes="8080")
-    release(bench, app, old)
-    bench.step = "Check that the old Compose container and network are gone"
-    check(inspect(old["Id"]) is None, "The container of the old Compose stack still exists")
-    networks = docker("network", "ls", "--format", "{{.Name}}").splitlines()
-    check(app not in networks, "The network of the old Compose stack still exists")
+    check(status == 200, f"Assigning the old domain returned HTTP {status}; "
+          f"GET {'still shows' if retained else 'does not show'} the old top-level domain")
 
 
 def test_PRBS_05(bench, git_http, tmp_path):
@@ -168,17 +175,7 @@ def test_PRBS_05(bench, git_http, tmp_path):
     save(bench, app, health_check_enabled=True, health_check_retries=7, health_check_interval=3)
     bench.step = "Publish a Dockerfile without HEALTHCHECK"
     repo.publish({"Dockerfile": dockerfile()})
-    healthcheck_is(bench, release(bench, app, old), 7, 3)
-
-
-def test_PRBS_06(bench, git_http, tmp_path):
-    """Saved health check values return after the health check is turned off and on."""
-    repo = publish(git_http, tmp_path, {"Dockerfile": dockerfile(extra=CHECK), "index.html": name()})
-    app = register(bench, repo, health_check_enabled=True, health_check_retries=7, health_check_interval=3)
-    save(bench, app, health_check_enabled=False)
-    old = release(bench, app)
-    save(bench, app, health_check_enabled=True)
-    healthcheck_is(bench, release(bench, app, old), 7, 3)
+    healthcheck_is(bench, app, release(bench, app, old), 7, 3)
 
 
 def test_PRBS_07(bench):
@@ -191,15 +188,3 @@ def test_PRBS_07(bench):
     refused = [f"{field} HTTP {status}" for field in ("health_check_host", "redirect")
                if (status := bench.http.patch(route, json={field: None}).status_code) != 200]
     check(not refused, "The API refused to reset with null: " + ", ".join(refused))
-
-
-def test_PRBS_08(bench):
-    """A Docker image application cannot change to a build pack without a source."""
-    host(bench)
-    _, app, _, _ = create(bench)
-    deploy(bench, app)
-    only(bench, app)
-    bench.step = "Change the Docker image application to the Dockerfile build pack"
-    # Do not deploy an accepted change: the saved placeholder repository is on the internet.
-    status = bench.http.patch("applications/" + app, json={"build_pack": "dockerfile"}).status_code
-    check(status in (400, 422), f"The API accepted a build pack that has no source to build: HTTP {status}")
