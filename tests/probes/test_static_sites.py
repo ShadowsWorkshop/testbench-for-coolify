@@ -262,8 +262,14 @@ def test_PRSX_05(bench):
     # Save this setting without deploying it, so the fixture claims no host port.
     _save(bench, app, ports_mappings="18080:80")
     bench.step = "Clear the saved host port and request three replicas in one PATCH"
-    status = bench.http.patch(f"applications/{app}", json={"ports_mappings": "", "replicas": 3}).status_code
-    check(status == 200, f"Clearing the host port while scaling to three replicas returned HTTP {status}")
+    reply = bench.http.patch(f"applications/{app}", json={"ports_mappings": "", "replicas": 3})
+    if reply.status_code != 200:
+        fields = sorted(reply.json().get("errors") or {}) if reply.status_code == 422 else []
+        alone = {str(value): bench.http.patch(f"applications/{app}", json={"ports_mappings": value}).status_code
+                 for value in ("", None)}
+        after = bench.http.patch(f"applications/{app}", json={"replicas": 3}).status_code
+        check(False, f"Clearing the host port while scaling to three replicas returned HTTP {reply.status_code} "
+                     f"for {fields}. Alone: empty text {alone['']}, null {alone['None']}, then three replicas {after}")
     expanded = _deploy(bench, app, 3, _ids(initial))
     _healthy(bench, expanded)
     _hosts(bench, hostname, expanded)
