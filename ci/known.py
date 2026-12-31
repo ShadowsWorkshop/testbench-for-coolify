@@ -89,6 +89,7 @@ KNOWN = {
     "PRDB-10": (13176, ALL, "Coolify accepted the restart, but found the old container after 60s. Its record has a skipped start"),
     "PRUP-11": (13179, ALL, "Cleanup removed the second application's retained image"),
     "PREN-01": (13134, ALL, "PATCH databases expected HTTP 200, got 422 for mysql_conf"),
+    "PREN-02": (13134, ALL, "PATCH databases expected HTTP 200, got 422 for mariadb_conf"),
     "PREN-03": (13134, ALL, "PATCH databases expected HTTP 200, got 422 for mongo_conf"),
     "PREN-04": (13134, ALL, "PATCH databases expected HTTP 200, got 422 for keydb_conf"),
     "PREN-05": (13134, ALL, "PATCH databases expected HTTP 200, got 422 for redis_conf"),
