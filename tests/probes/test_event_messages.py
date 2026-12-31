@@ -7,7 +7,8 @@ import httpx
 from ..bench import CheckFailed, check, docker, name, wait
 from ..deployment import DOCKERFILE, containers, create, encoded, queue
 from ..running import IMAGE, database, host, inspect, running
-from .test_notifications import BASE, NETWORK, POSTGRES, SERVER, channel, receiver, stored, webhook
+from .test_notifications import (BASE, NETWORK, POSTGRES, SERVER, accepts_connections, channel, receiver, stored,
+                                 webhook)
 
 
 def payloads(bodies):
@@ -100,6 +101,7 @@ def start_task(bench, route, command, title):
 def backup(bench, **fields):
     title = "prem-db-" + name()
     route, _ = database(bench, "postgresql", POSTGRES, name=title)
+    accepts_connections(bench, route)
     bench.step = "Wait for the running database status"
     wait(lambda: bench.api("GET", route)["status"].startswith("running"), "a running database", 90)
     bench.step = "Start a manual backup"
@@ -223,21 +225,7 @@ def test_PREM_05(bench):
     try:
         route, title, schedule = backup(bench)
         uuid = route.split("/")[-1]
-        try:
-            row = event(bench, hook, "backup_success", 120)
-        except CheckFailed as error:
-            if stored(hook):
-                raise
-            # Tell a failed backup from a lost message. Print only fixed phrases of its reason.
-            rows = bench.api("GET", f"{route}/backups/{schedule}/executions")
-            rows = (rows["executions"] if isinstance(rows, dict) else rows) or []
-            text = " ".join(str(row.get("message") or "") for row in rows).lower()
-            reasons = [phrase for phrase in (
-                "starting up", "shutting down", "connection refused", "no such file", "is not running", "no such container",
-                "does not exist", "authentication failed", "permission denied", "timed out", "timeout", "database is locked",
-                "empty or was not created", "terminated", "exit code 143", "exit code 137", "exit code 255") if phrase in text]
-            raise CheckFailed(f"{error}. Backup states: {[row['status'] for row in rows]}, reasons: {reasons}, "
-                              f"length {len(text)}") from None
+        row = event(bench, hook, "backup_success", 120)
         message = embed(bench, chat)
         bench.step = "Check the manual trigger and database link"
         link = split_link(row.get("url"))

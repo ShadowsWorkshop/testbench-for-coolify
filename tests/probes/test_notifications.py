@@ -243,9 +243,23 @@ def test_PRNT_08(bench):
     channel(bench, "discord", discord_enabled=False)
 
 
+def accepts_connections(bench, route):
+    """Wait for the final PostgreSQL server. The temporary server of the first start does not listen on TCP."""
+    bench.step = "Wait for database connections over TCP"
+
+    def ready():
+        try:
+            return docker("exec", route.split("/")[1], "pg_isready", "-h", "127.0.0.1")
+        except subprocess.CalledProcessError:
+            return False
+
+    wait(ready, "a database that accepts connections", 90)
+
+
 def backup(bench, event, **fields):
     path = webhook(bench, "backup_success", "backup_failure")
     route, _ = database(bench, "postgresql", POSTGRES)
+    accepts_connections(bench, route)
     bench.step = "Wait for the running database status"
     wait(lambda: bench.api("GET", route)["status"].startswith("running"), "a running database", 150)
     bench.step = "Run a local backup on demand"
