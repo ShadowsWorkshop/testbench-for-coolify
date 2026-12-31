@@ -160,7 +160,20 @@ def test_PRST_01(bench, page):
         # PHP environment-variable/show.blade.php:21,133,138 and Go env-vars/EnvVarRow.svelte:207,279,282.
         row = page.locator('.env-table-item[data-env-key="PRST_EDIT"]')
         button(row, "Edit environment variable").click()
-        return dialog(page, "Edit environment variable")
+        form = dialog(page, "Edit environment variable")
+        # PHP environment-variable/show.blade.php:196–202 renders a placeholder until loadValues completes.
+        # Go env-vars/EnvVarRow.svelte:134–152,338–345 fetches the value before rendering the input.
+        value = field(page, "Value", form)
+        wait(lambda: value.is_enabled() and value.input_value() == "old", "the loaded shared variable value", 30)
+        return form
+
+    def update(form):
+        save = button(form, "Update variable")
+        wait(save.is_enabled, "the enabled shared variable update button", 30)
+        try:
+            save.click()
+        except BrowserError:
+            raise CheckFailed("The shared variable update button could not be clicked") from None
 
     visit(bench, page, path)
     before = read()
@@ -168,7 +181,7 @@ def test_PRST_01(bench, page):
     # PHP environment-variable/show.blade.php:146,148,359 and Go EnvVarRow.svelte:297,299,463.
     form = open_form()
     field(page, "Comment", form).fill("")
-    button(form, "Update variable").click()
+    update(form)
     wait(lambda: not read()["PRST_EDIT"].get("comment"), "the cleared comment", 30)
     visit(bench, page, path)
     form = open_form()
@@ -178,11 +191,10 @@ def test_PRST_01(bench, page):
     unchanged(before, after, ("PRST_EDIT",))
     bench.step = "Submit a duplicate shared variable name"
     field(page, "Name", form).fill("PRST_KEEP")
-    submit_request(page, lambda: button(form, "Update variable").click(),
-                   f"/shared-variables/variables/{after['PRST_EDIT']['id']}/update")
+    status = submit_request(page, lambda: update(form), f"/shared-variables/variables/{after['PRST_EDIT']['id']}/update")
     bench.step = "Check the duplicate name error and the API"
     unchanged(after, read())
-    duplicate_error(page, form, "The duplicate shared variable name was refused without a visible error")
+    duplicate_error(page, form, f"The duplicate shared variable name was refused without a visible error after HTTP {status}")
 
 
 def test_PRST_02(bench, page):
@@ -354,8 +366,12 @@ def test_PRST_07(bench, page):
         raise CheckFailed("The file save removed the leading spaces")
     if content == value.removesuffix("\n"):
         raise CheckFailed("The file save removed the trailing line end")
+    if content == value.replace("\n", "\r\n"):
+        raise CheckFailed("The file mount editor replaced LF with CRLF")
+    if content == value.replace("\n", "\r"):
+        raise CheckFailed("The file mount editor replaced LF with CR")
     if isinstance(content, str) and content.replace("\r\n", "\n").replace("\r", "\n") == value:
-        raise CheckFailed("The file save changed the line endings")
+        raise CheckFailed("The file mount editor saved mixed line endings")
     check(content != before.get("content"), f"The file save left content unchanged after HTTP {status}")
     check(content == value, "The file save changed content")
     visit(bench, page, path)
@@ -407,10 +423,10 @@ def test_PRST_08(bench, page):
     unchanged(before, after, (value,))
     bench.step = "Submit the duplicate tag name"
     form = tag_form(value)
-    submit_request(page, lambda: button(form, "Create tag").click(), "/tags")
+    status = submit_request(page, lambda: button(form, "Create tag").click(), "/tags")
     bench.step = "Check the duplicate tag name through the API"
     unchanged(after, read())
-    duplicate_error(page, form, "The duplicate tag name was refused without a visible error")
+    duplicate_error(page, form, f"The duplicate tag name was refused without a visible error after HTTP {status}")
 
 
 def test_PRST_09(bench, page):
