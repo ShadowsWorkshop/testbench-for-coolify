@@ -38,7 +38,7 @@ Use a tiny HTTP application from a pinned fixture image. The response must inclu
 
 ### Prove the workflow
 
-- [ ] The first scheduled run starts 19 Go jobs and one PHP job. A second check of the same completed Go digest skips the matrix. A new Go digest starts all 20 jobs.
+- [ ] The first scheduled run starts 21 Go jobs and one PHP job. A second check of the same completed Go digest skips the matrix. A new Go digest starts all 22 jobs.
 - [ ] Manually select `DEP-01` and SQLite on an unchanged digest. Only the SQLite deployment job runs. An unknown ID fails during planning.
 - [ ] In a disposable workflow test, simulate an assertion failure in one shard. The other three finish, the summary names the failed step and the overall run fails.
 - [ ] Simulate a missing result file. The summary identifies the missing shard and the next scheduled check can retry that digest.
@@ -122,7 +122,8 @@ Keep the one-click selection small. Add a template only when it exercises behavi
 
 ## Phase 3
 
-- [ ] Verify PHP `4.7.13` on PostgreSQL with CORE-03, CORE-05, GO-07 and FZ-01 through FZ-03. Compare the generated inputs with both Go profiles.
+- [x] Verify PHP `4.7.13` on PostgreSQL with CORE-03, CORE-05, GO-07 and FZ-01 through FZ-03. Compare the generated inputs with both Go profiles.
+- [ ] Verify UI-08 and DEP-01 on PHP. Reset and save a project name in Livewire at both viewport widths. Check the deployment status and logs, the HTTP marker and cleanup.
 - [ ] **REF-01** · Run shared project, environment and deployment cases against PHP `4.7.13` and Go on PostgreSQL. Compare user-visible outcomes. Normalize generated IDs, timestamps and hostnames. Record intentional differences, including Go-only worker controls.
 - [ ] **REF-02** · When the upgrade path is supported, populate PHP with projects, variables, a team and a running fixture. Upgrade a disposable copy to Go on PostgreSQL. Confirm sign-in, record counts, variable expansion and a new deployment.
 - [ ] **REF-03** · For each confirmed regression, retain the smallest reproducing case, its affected image digest and expected behavior. Verify it on the fixed image and keep it in the appropriate suite.

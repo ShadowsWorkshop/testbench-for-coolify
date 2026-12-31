@@ -7,7 +7,7 @@ The [first milestone](TEST-PLAN.md#phase-1) uses one GitHub Actions workflow wit
 | Stage | Jobs | Output |
 | --- | --- | --- |
 | Plan | 1 | Immutable image reference, selected cases and expected shards, or a reason to skip |
-| Test | 4 smoke or 20 standard or full | One result file per shard and diagnostics for failures |
+| Test | 4 smoke or 22 standard or full | One result file per shard and diagnostics for failures |
 | Report | 1 | Actions summary, overall outcome and a record of completed scheduled checks |
 
 Use one workflow concurrency group for scheduled and manual runs. Keep the active run alive. Allow up to 20 concurrent test jobs with `fail-fast: false`. Other workflows and runner availability can affect queue time.
@@ -26,7 +26,7 @@ The record contains the digest, testbench revision, run ID and outcome. The plan
 
 Accept only a tag or SHA-256 digest in the fixed Coolify image repository. Validate each input before building the matrix. Do not interpolate input into shell commands. Manual runs bypass the digest check and never update the scheduled record.
 
-The default standard and full suites include PHP on PostgreSQL. An exact case ID selects Go unless the cluster is `php`. The PHP cluster runs the shared API cases and ignores the Go image input. Reject unknown IDs, conflicting filters and empty selections, including PHP with SQLite.
+The default standard and full suites include PHP on PostgreSQL. An exact case ID selects Go unless the cluster is `php`. The PHP cluster runs shared API, browser and deployment cases and ignores the Go image input. Reject unknown IDs, conflicting filters and empty selections, including PHP with SQLite.
 
 | Suite | Selection | Initial wall-clock goal |
 | --- | --- | --- |
@@ -45,7 +45,7 @@ A **cluster** groups related scenarios. A **shard** runs a subset of one cluster
 | Core | 1 of 1 | 1 of 1 |
 | Deployment | 1 of 1 | 1 of 1 |
 | Compose | 1 of 1 | 1 of 1 |
-| Databases | 1 of 1 | 1 of 1 |
+| Databases | 2 shards | 2 shards |
 | Services | 1 of 1 | 1 of 1 |
 | Runtime | 1 of 1 | 1 of 1 |
 | Applications | 1 of 1 | 1 of 1 |
@@ -67,6 +67,8 @@ The applications jobs use a single server build slot for the cancellation case a
 The deployment jobs also cancel a replacement while its helper container is running. They check that the helper disappears, the original endpoint still serves the old value and a new deployment can finish. This exercises user cancellation. A worker crash during a build remains a separate scenario.
 
 The recovery job runs only on SQLite. The test process pipes the compressed database through Docker and keeps its copy in memory. Coolify's own temporary files and pre-restore copy stay on the disposable runner. The damaged copy has a valid gzip stream and a broken SQLite header. A successful restore must recover the project under its original UUID and support a new deployment.
+
+Each Go profile runs separate MySQL and PostgreSQL/Redis shards. The MySQL shard pulls its workload image during setup. The two restores can run in parallel on separate hosts. Selecting one case starts only its shard. The planner places the PHP and database jobs first and leaves the shorter core and recovery jobs last.
 
 The database cases record the container start time before requesting a restart. They wait for a different start time and a healthy container before reading the marker through the native client. The service cases also check Coolify's activity result and make a direct HTTP request on the service network.
 

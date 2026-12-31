@@ -2,7 +2,7 @@
 
 Testbench checks Coolify images from a user's point of view. It signs in through Chromium, uses the public API, deploys real workloads and checks what those workloads serve.
 
-**Status** · [78 Go checks passed](https://github.com/ShadowsWorkshop/testbench-for-coolify/actions/runs/52913549652). The suite now includes six PHP comparisons. All checks run on disposable GitHub-hosted runners. No local Python, Docker or Coolify setup is required.
+**Status** · [78 Go and six PHP checks passed](https://github.com/ShadowsWorkshop/testbench-for-coolify/actions/runs/52916745438). The suite now adds two PHP checks for Livewire and application deployment. All checks run on disposable GitHub-hosted runners. No local Python, Docker or Coolify setup is required.
 
 ## What we want to catch
 
@@ -12,7 +12,7 @@ The first target is the Go rewrite with the Svelte dashboard. We run the same sc
 | --- | --- | --- |
 | `ghcr.io/coollabsio/coolify:go` | PostgreSQL and Redis | Test the Go rewrite |
 | `ghcr.io/coollabsio/coolify:go` | SQLite without Redis | Repeat the same checks on the file-based installation |
-| `ghcr.io/coollabsio/coolify:4.7.13` | PostgreSQL and Redis | Run six shared API checks against PHP |
+| `ghcr.io/coollabsio/coolify:4.7.13` | PostgreSQL and Redis | Compare API, Livewire and deployment behavior with Go |
 
 The database in this table stores Coolify's own data. Either Go installation can deploy a separate database for an application.
 
@@ -35,27 +35,29 @@ For example, to reproduce a failed deployment on SQLite, select its recorded ima
 
 ## First run
 
-Select `smoke` and leave the other inputs at their defaults. This runs sign-in, the project round trip and one deployment on both databases. Select `standard` for 84 checks. Both Go profiles run 38 shared cases. SQLite also runs two recovery cases. PHP repeats six API cases on PostgreSQL. The `full` suite uses the same case IDs and increases the number of generated edits.
+Select `smoke` and leave the other inputs at their defaults. This runs sign-in, the project round trip and one deployment on both databases. Select `standard` for 86 checks. Both Go profiles run 38 shared cases. SQLite also runs two recovery cases. PHP repeats six API cases, a project edit and a deployment on PostgreSQL. The `full` suite uses the same case IDs and increases the number of generated edits.
 
-Smoke uses four Go jobs. Standard and full allow all 20 test jobs to run at once. Each runner installs tools, starts a fresh production instance and prepares fixtures in parallel. The setup log shows the time for each task.
+Smoke uses four Go jobs. Standard and full use 22 test jobs with up to 20 running at once. Each runner installs tools, starts a fresh production instance and prepares fixtures in parallel. The setup log shows the time for each task.
 
 | Cluster | PostgreSQL | SQLite | What proves it works |
 | --- | --- | --- | --- |
 | Core | 1 job | 1 job | A user signs in, finds the same project in grid and table views, and resets or saves edits on desktop and mobile layouts. |
 | Deployment | 1 job | 1 job | Check live HTTP responses after deployment, build failure recovery and cancellation of an active replacement. |
 | Compose | 1 job | 1 job | A gateway retrieves the expected value from another container by service name. |
-| Databases | 1 job | 1 job | PostgreSQL, MySQL and Redis retain data across restarts. PostgreSQL and MySQL backups restore the original rows in fresh instances. |
+| Databases | 2 jobs | 2 jobs | PostgreSQL, MySQL and Redis retain data across restarts. PostgreSQL and MySQL backups restore the original rows in fresh instances. |
 | Services | 1 job | 1 job | Umami starts from the dashboard and API, answers its heartbeat and retains data after restart. |
 | Runtime | 1 job | 1 job | Workers pause, resume, resize and retry failed tasks. Concurrent writes persist and project data survives a Coolify restart. |
 | Applications | 1 job | 1 job | Cancelling a queued revision preserves the live container. Two projects resolve the same variable key independently after redeployment. |
 | Lifecycle | 1 job | 1 job | Rollback serves the earlier image, restart keeps it, and a named volume retains data across container replacement. |
 | Fuzz | 1 job | 1 job | Check generated edits, simultaneous saves, dashboard search, bad releases, health check settings and the variables and limits Docker applies. |
 | Recovery | — | 1 job | Coolify rejects a damaged SQLite backup, restores a valid snapshot and completes a fresh deployment. |
-| PHP 4.7.13 | 1 job | — | Check environment lookup, permissions, project edits, validation and concurrent saves. |
+| PHP 4.7.13 | 1 job | — | Check environment lookup, permissions, project edits, validation, concurrent saves, desktop and mobile forms, deployment logs and the live HTTP response. |
+
+Select `databases` to run two shards per Go profile. The `mysql` shard runs DB-04 and DB-07. The `postgres-redis` shard runs DB-01, DB-05 and DB-06. Database artifact names end in `-mysql` or `-postgres-redis`.
 
 Select `recovery` with `both` or `sqlite` to run only the SQLite job.
 
-Select `php` with `both` or `postgres` to run only PHP 4.7.13. Optionally enter `CORE-03`, `CORE-05`, `GO-07`, `FZ-01`, `FZ-02` or `FZ-03`. With `all`, a single test ID selects Go only. The image input applies to Go.
+Select `php` with `both` or `postgres` to run only PHP 4.7.13. Optionally enter `CORE-03`, `CORE-05`, `GO-07`, `FZ-01`, `FZ-02`, `FZ-03`, `UI-08` or `DEP-01`. With `all`, a single test ID selects Go only. The image input applies to Go.
 
 The Actions summary compares the selected Go and PHP profiles by test ID. Open the matching `results-<database>-<cluster>` artifact for timings, selected startup events and failure evidence. A browser failure can include a response timeline and a masked screenshot of the dashboard or project list. The workflow omits raw browser traces, credentials and complete container logs.
 
@@ -71,7 +73,7 @@ The standard run includes 24 environment operations and eight pairs of concurren
 
 1. Measure the slowest jobs and split long clusters when that reduces total time.
 2. Expand dashboard coverage, deployment methods, backup and restore, and infrastructure. Simulate external providers on the runner.
-3. Extend PHP coverage to Livewire and deployments, then test supported upgrades to Go.
+3. Compare redeployments and failure recovery on PHP and Go, then test supported upgrades to Go.
 
 Every confirmed bug gets a regression test that stays in the suite after the fix.
 
