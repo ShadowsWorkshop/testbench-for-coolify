@@ -132,9 +132,10 @@ def test_PRAP_10(bench):
     """Keep the previous container running when the new health check fails."""
     route, _, old = application(
         bench, health_check_enabled=True, health_check_host="127.0.0.1", health_check_path="/",
-        health_check_interval=1, health_check_timeout=2, health_check_retries=2, health_check_start_period=0)
+        health_check_interval=1, health_check_timeout=2, health_check_retries=20, health_check_start_period=0)
     app = route.split("/")[1]
-    patch(bench, route, health_check_path="/bench-missing")
+    # A slow runner needs the retries above. Only the deployment that must fail stays strict.
+    patch(bench, route, health_check_path="/bench-missing", health_check_retries=2)
     wait_for_deployment(bench, queue(bench, app), "failed")
     bench.step = "Check that only the previous container remains"
     wait(lambda: len(containers(app)) == 1, "one application container", 60)
