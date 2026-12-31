@@ -37,7 +37,7 @@ Use a tiny HTTP application from a pinned fixture image. The response must inclu
 
 ### Prove the workflow
 
-- [ ] The first scheduled run starts twelve standard jobs on one digest. A second check of the same completed digest skips the matrix. A new digest starts all twelve jobs.
+- [ ] The first scheduled run starts fifteen standard jobs on one digest. A second check of the same completed digest skips the matrix. A new digest starts all fifteen jobs.
 - [ ] Manually select `DEP-01` and SQLite on an unchanged digest. Only the SQLite deployment job runs. An unknown ID fails during planning.
 - [ ] In a disposable workflow test, simulate an assertion failure in one shard. The other three finish, the summary names the failed step and the overall run fails.
 - [ ] Simulate a missing result file. The summary identifies the missing shard and the next scheduled check can retry that digest.
@@ -46,18 +46,18 @@ Use a tiny HTTP application from a pinned fixture image. The response must inclu
 
 ## Phase 2
 
-The standard suite adds [Compose](tests/test_compose.py), [databases](tests/test_databases.py) and [services](tests/test_services.py). The core cluster also runs [dashboard cases](tests/test_dashboard.py). The [runtime cluster](tests/test_runtime.py) checks concurrent writes and restart persistence in a separate instance. Each cluster runs once per profile.
+The standard suite adds [Compose](tests/test_compose.py), [databases](tests/test_databases.py), [services](tests/test_services.py) and [applications](tests/test_applications.py). The core cluster also runs [dashboard cases](tests/test_dashboard.py). The [runtime cluster](tests/test_runtime.py) checks concurrent writes and restart persistence in a separate instance. These clusters run once per profile. [Recovery](tests/test_recovery.py) runs on SQLite only.
 
 ### Dashboard and teams
 
-- [ ] **UI-01** · Switch the projects page between grid and table. Search, sort and page through a known set. Confirm the same project opens in both views.
+- [x] **UI-01** · Switch the projects page between grid and table. Search, sort and page through a known set. Confirm the same project opens in both views.
 - [ ] **UI-02** · Open a project, environment and resource from the dashboard and from the canvas. Check that both routes show the same names, counts and resource state after a change.
 - [ ] **UI-03** · Invite a fixture account through the local mail service, accept the invitation and switch teams. Confirm each team sees its own projects and the selected team survives reload.
 - [ ] **UI-04** · Change a member's role and verify the permitted dashboard actions and API responses for that role. Remove the member and confirm the team list updates.
 - [ ] **UI-05** · Test registration on a separate unseeded instance. Complete first-run setup. Exercise password reset through the local mail service and sign in with the new password.
 - [ ] **UI-06** · Create and revoke a token on the API tokens page. Verify the token works before revocation and fails afterwards. Keep token values out of recordings.
 - [ ] **UI-07** · Navigate between two deployments in the resource history. Verify the URL, selected row and log content change together. Reload a direct link to the older deployment.
-- [ ] **UI-08** · Change a setting, discard it and reload. Repeat with Save. Verify only the saved value persists. Repeat in a narrow browser viewport.
+- [x] **UI-08** · Change a setting, discard it and reload. Repeat with Save. Verify only the saved value persists. Repeat in a narrow browser viewport.
 
 ### Applications and deployment queue
 
@@ -75,8 +75,8 @@ The standard suite adds [Compose](tests/test_compose.py), [databases](tests/test
 
 - [ ] **GO-01** · Compare Settings → Workers with `GET /workers`. Pause and resume a worker in an isolated job. Confirm queued work waits and then completes once.
 - [ ] **GO-02** · Change worker slots and check the reported capacity. Induce a controlled failed job, inspect its entry and retry it after removing the cause.
-- [ ] **GO-03** · Create projects with mixed case, punctuation and Unicode. Verify filtered lists, ordering and stored values after restarting Coolify. Compare the two database profiles by logical record.
-- [ ] **GO-04** · Submit independent project changes while a deployment runs. Check all writes and the deployment result after completion. Report database lock errors separately.
+- [x] **GO-03** · Create projects with mixed case, punctuation and Unicode. Verify filtered lists, ordering and stored values after restarting Coolify. Compare the two database profiles by logical record.
+- [x] **GO-04** · Submit independent project changes while a deployment runs. Check all writes and the deployment result after completion. Report database lock errors separately.
 - [ ] **GO-05** · On SQLite, take a consistent backup with `coolify db:dump`. Change a project, restore with `coolify db:restore` and restart. Check the earlier value, then run a fresh deployment. Do not expect queued jobs or cached entries in the backup.
 - [ ] **GO-06** · On SQLite, attempt to restore a damaged fixture backup. Confirm the command refuses it and the original project data remains readable.
 - [ ] **GO-07** · Create two environments in a project. Give the second the first environment's UUID as its name. Look up the first by UUID and verify the API returns the first environment. Check that the second remains accessible by its own UUID.

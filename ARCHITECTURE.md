@@ -7,7 +7,7 @@ The [first milestone](TEST-PLAN.md#phase-1) uses one GitHub Actions workflow wit
 | Stage | Jobs | Output |
 | --- | --- | --- |
 | Plan | 1 | Immutable image reference, selected cases and expected shards, or a reason to skip |
-| Test | 4 smoke or 12 standard | One result file per shard and diagnostics for failures |
+| Test | 4 smoke or 15 standard | One result file per shard and diagnostics for failures |
 | Report | 1 | Actions summary, overall outcome and a record of completed scheduled checks |
 
 Use one workflow concurrency group for scheduled and manual runs. Keep the active run alive. Limit the test matrix to 16 concurrent jobs with `fail-fast: false`. This leaves four of the requested 20 slots available to other work when the matrix is full. Other workflows can still affect queue time.
@@ -48,10 +48,16 @@ A **cluster** groups related scenarios. A **shard** runs a subset of one cluster
 | Databases | 1 of 1 | 1 of 1 |
 | Services | 1 of 1 | 1 of 1 |
 | Runtime | 1 of 1 | 1 of 1 |
+| Applications | 1 of 1 | 1 of 1 |
+| Recovery | — | 1 of 1 |
 
 Smoke selects only Core and Deployment. Each shard runs its cases in sequence. Each case creates its own data and must work alone. A single-case run must include its setup and cleanup.
 
 The runtime jobs isolate the Coolify restart from the other clusters. They first check concurrent project changes during an active deployment. They then restart the Coolify container and check stored projects through the API and dashboard. A standalone `GO-03` run skips the fixture registry. A standalone `GO-04` run skips Chromium.
+
+The applications jobs use a single server build slot for the cancellation case and restore the original limit afterwards. The variable case queues a pair of deployments in separate projects and checks each HTTP response.
+
+The recovery job runs only on SQLite. The test process pipes the compressed database through Docker and keeps its copy in memory. Coolify's own temporary files and pre-restore copy stay on the disposable runner. The damaged copy has a valid gzip stream and a broken SQLite header. A successful restore must recover the project under its original UUID and support a new deployment.
 
 The database cases record the container start time before requesting a restart. They wait for a different start time and a healthy container before reading the marker through the native client. The service cases also check Coolify's activity result and make a direct HTTP request on the service network.
 
