@@ -479,7 +479,13 @@ def compose_config(text, env):
             env={"PATH": os.environ.get("PATH", os.defpath)} | magic,
         )
     if result.returncode:
-        return None
+        error = result.stderr.lower()  # Never print it, it can hold values.
+        for text in ("unknown flag", "env file", "no such file", "invalid interpolation", "required variable",
+                     "invalid reference", "undefined network", "undefined volume", "undefined service",
+                     "additional properties", "must be a", "invalid proto", "unexpected character", "yaml"):
+            if text in error:
+                return text
+        return "another reason"
     return json.loads(result.stdout)
 
 
@@ -582,7 +588,7 @@ def template_issues(bench, target, template, expected):
     except (OSError, subprocess.TimeoutExpired, ValueError):
         config = None
     if not isinstance(config, dict):
-        issues.append("Docker Compose rejected the generated file")
+        issues.append(f"Docker Compose rejected the generated file ({config})")
         return issues
 
     services = config.get("services") or {}
