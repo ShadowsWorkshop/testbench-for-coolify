@@ -2,7 +2,7 @@ import re
 
 from playwright.sync_api import expect
 
-from .bench import check, name
+from .bench import check, name, open_screen
 
 
 def test_UI_01(bench, page):
@@ -49,14 +49,22 @@ def test_UI_08(bench, page):
     project = bench.project()
     route = "projects/" + project
     expected = bench.api("GET", route)["name"]
-    field = page.get_by_role("main").get_by_label("Name", exact=True)
+    main = page.get_by_role("main")
+    field = main.locator('form input[name="name"]') if bench.php else main.get_by_label("Name", exact=True)
     for width in (1280, 390):
-        bench.step = f"Discard a project rename at {width}px"
+        bench.step = f"Open project settings at {width}px"
         page.set_viewport_size({"width": width, "height": 844})
-        page.goto(f"/project/{project}/edit")
+        open_screen(page, f"/project/{project}/edit")
+        bench.step = f"Find the project name field at {width}px"
+        expect(field).to_be_visible()
+        bench.step = f"Match initial project name to API at {width}px"
         expect(field).to_have_value(expected)
-        field.fill(name())
+        bench.step = f"Discard a project rename at {width}px"
+        draft = name()
+        field.fill(draft)
+        expect(field).to_have_value(draft)
         page.get_by_role("button", name="Reset", exact=True).click()
+        bench.step = f"Verify Reset restored the original name at {width}px"
         expect(field).to_have_value(expected)
         check(bench.api("GET", route)["name"] == expected, "Reset persisted an edit")
 
@@ -65,6 +73,7 @@ def test_UI_08(bench, page):
         field.fill(expected)
         page.get_by_role("button", name="Save changes").click()
         expect(page.get_by_role("heading", name=expected, exact=True)).to_be_visible()
+        bench.step = f"Verify saved project name after reload at {width}px"
         page.reload()
         expect(field).to_have_value(expected)
         check(bench.api("GET", route)["name"] == expected, "Saved name missing from API")

@@ -3,6 +3,7 @@ import re
 import secrets
 import subprocess
 import time
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -17,6 +18,18 @@ class CheckFailed(AssertionError):
 def check(condition, message):
     if not condition:
         raise CheckFailed(message)
+
+
+def open_screen(page, path):
+    response = page.goto(path)
+    check(response is not None, "No page response")
+    check(response.status == 200, f"Expected page HTTP 200, got {response.status}")
+    actual = urlsplit(page.url).path
+    if actual != path:
+        # Never include identifiers, query strings or arbitrary redirect targets in the report.
+        target = {"/": "dashboard", "/onboarding": "onboarding", "/login": "login",
+                  "/projects": "project list"}.get(actual, "another page")
+        raise CheckFailed(f"Redirected to {target}")
 
 
 def wait(probe, expected, timeout=60):

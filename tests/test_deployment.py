@@ -1,16 +1,23 @@
 from playwright.sync_api import expect
 
-from .bench import check, docker, name, wait
+from .bench import check, docker, name, open_screen, wait
 from .deployment import (DOCKERFILE, ERROR, containers, create, deploy, encoded, queue, remove,
                          response_at, set_marker, verify, wait_until_active)
 
 
-def logs(page, url, row, *, php=False):
-    page.goto(url + "/deployment/" + row["deployment_uuid"])
-    region = page.locator("#logs") if php else page.get_by_role("region", name="Deployment logs")
+def logs(bench, page, url, row):
+    bench.step = "Open deployment details"
+    open_screen(page, url + "/deployment/" + row["deployment_uuid"])
+    region = page.locator("#logs") if bench.php else page.get_by_role("region", name="Deployment logs")
+    bench.step = "Find deployment log viewer"
+    expect(region).to_be_attached()
+    bench.step = "Find a log line in the deployment viewer"
     expect(region.locator("[data-log-line]").first).to_be_attached()
     # The deployment history filter also contains a hidden "Failed" option.
-    toolbar = page.locator(".logs-viewer-toolbar" if php else "#screen .logs-viewer-toolbar")
+    toolbar = page.locator(".logs-viewer-toolbar" if bench.php else "#screen .logs-viewer-toolbar")
+    bench.step = "Find deployment status toolbar"
+    expect(toolbar).to_be_visible()
+    bench.step = f"Match visible deployment status to {row['status']}"
     expect(toolbar.get_by_text(row["status"].capitalize(), exact=True)).to_be_visible()
     return region
 
@@ -21,9 +28,9 @@ def test_DEP_01(bench, page):
         bench.prepare_server()
     project, app, url, marker = create(bench)
     row = deploy(bench, app)
-    bench.step = "Check dashboard deployment and logs"
-    logs(page, url, row, php=bench.php)
-    remove(bench, project, app, verify(bench, app, marker))
+    endpoint = verify(bench, app, marker)
+    logs(bench, page, url, row)
+    remove(bench, project, app, endpoint)
 
 
 def test_DEP_02(bench, page):
@@ -53,7 +60,9 @@ def test_DEP_03(bench, page):
     failed = deploy(bench, app, expected="failed")
     bench.step = "Check deliberate build failure in API and dashboard"
     check(ERROR in (failed.get("logs") or ""), "Expected build error absent from API logs")
-    expect(logs(page, url, failed)).to_contain_text(ERROR)
+    region = logs(bench, page, url, failed)
+    bench.step = "Find deliberate build failure in dashboard logs"
+    expect(region).to_contain_text(ERROR)
     bench.step = "Repair Dockerfile"
     bench.api("PATCH", f"applications/{app}", 200, {"dockerfile": encoded(DOCKERFILE)})
     deploy(bench, app)
