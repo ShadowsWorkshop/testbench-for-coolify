@@ -277,12 +277,21 @@ def test_PRMT_05(bench, page):
 
 
 def _redirect(source, path, scheme, destination, *, permanent):
+    seen = []
+
     def redirected():
         reply = _http(source, path)
-        return reply if reply is not None and reply.status_code in (301, 302, 307, 308) else None
+        if reply is None or reply.status_code not in (301, 302, 307, 308):
+            return None
+        seen.append(reply)
+        # The proxy can answer with the settings of the old release for a short time.
+        return reply if (reply.status_code in (301, 308)) == permanent else None
 
-    reply = wait(redirected, "an HTTP redirect from the configured route", 45)
-    check((reply.status_code in (301, 308)) == permanent, "The redirect status has the wrong permanence")
+    try:
+        reply = wait(redirected, "an HTTP redirect from the configured route", 45)
+    except CheckFailed:
+        check(not seen, "The redirect status has the wrong permanence")
+        raise
     try:
         target = urlsplit(reply.headers.get("location", ""))
     except ValueError:
