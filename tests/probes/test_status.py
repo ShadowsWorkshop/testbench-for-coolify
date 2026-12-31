@@ -212,8 +212,10 @@ def _health(bench, container, expected):
 def test_PRSU_04(bench):
     """Reflect health changes on the same container and record its recovery time."""
     where = _location(bench)
+    index = "/usr/share/nginx/html/index.html"
+    hidden_index = index + ".probe-hidden"
     route = _app(bench, where, health_check_enabled=True, health_check_type="cmd",
-                 health_check_command="test ! -f /tmp/probe-unhealthy",
+                 health_check_command=f"test -f {index}",
                  health_check_interval=2, health_check_timeout=2,
                  health_check_start_period=0, health_check_retries=2)
     _deployment(bench, route)
@@ -222,12 +224,12 @@ def test_PRSU_04(bench):
     healthy = _detail(bench, route, lambda state: state == "running:healthy", "running and healthy")
     before = _online(healthy)
     bench.step = "Make the health command fail without stopping the container"
-    _docker("exec", container, "touch", "/tmp/probe-unhealthy")
+    _docker("exec", container, "mv", index, hidden_index)
     _health(bench, container, "unhealthy")
     _detail(bench, route, lambda state: state in ("running:unhealthy", "degraded:unhealthy"),
             "an unhealthy resource with a live container")
     bench.step = "Restore the same container's health"
-    _docker("exec", container, "rm", "/tmp/probe-unhealthy")
+    _docker("exec", container, "mv", hidden_index, index)
     _health(bench, container, "healthy")
     recovered = _detail(bench, route, lambda state: state == "running:healthy", "healthy again")
     bench.step = "Compare the recorded online times before and after recovery"
