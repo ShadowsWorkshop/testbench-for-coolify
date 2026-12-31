@@ -247,6 +247,16 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn(f"PHP {PHP_VERSION} / PostgreSQL", table)
             self.assertIn(f"| core | CORE-03 | {DESCRIPTIONS['CORE-03']} | " + "passed (1.0s) | " * 2
                           + "passed (1.0s) |", table)
+            php = root / "results-postgres-php" / "cases.json"
+            original = php.read_text()
+            results = json.loads(original)
+            next(row for row in results if row["id"] == "UI-08")["status"] = "failed"
+            php.write_text(json.dumps(results))
+            complete, passed, _, summary = evaluate(matrix, root, DIGEST)
+            self.assertTrue(complete and not passed)
+            self.assertIn(f"DIFF UI-08: Go / PostgreSQL passed, Go / SQLite passed, PHP {PHP_VERSION} / PostgreSQL failed",
+                          summary)
+            php.write_text(original)
             trace = root / "results-postgres-php" / "FZ-01.jsonl"
             trace.write_text('{"step":2}\n')
             complete, passed, _, summary = evaluate(matrix, root, DIGEST)

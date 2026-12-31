@@ -119,7 +119,7 @@ def evaluate(matrix, shards, digest):
             counts[status] += 1
             complete &= status != "blocked"
             passed &= status == "passed"
-            rows.setdefault(case, {})[profile] = f"{status} ({float(record['seconds']):.1f}s)"
+            rows.setdefault(case, {})[profile] = (status, float(record["seconds"]))
             if status != "passed":
                 detail = " ".join(str(record.get("detail") or "No details recorded").split())
                 notes.append(f"- **{profile} / {case}** {detail}")
@@ -135,13 +135,19 @@ def evaluate(matrix, shards, digest):
     columns = [key for key in labels if any(key in states for states in rows.values())]
     header = " | ".join(labels[key] for key in columns)
     lines = [f"| Cluster | Case | What we check | {header} |", "| " + "--- | " * (3 + len(columns))]
+    differences = []
     for case, states in rows.items():
-        cells = " | ".join(states.get(key, "—") for key in columns)
+        cells = " | ".join(f"{states[key][0]} ({states[key][1]:.1f}s)" if key in states else "—"
+                           for key in columns)
         lines.append(f"| {GROUP[case]} | {case} | {DESCRIPTIONS[case]} | {cells} |")
+        if {"passed", "failed"} <= {status for status, _ in states.values()}:
+            comparison = ", ".join(f"{labels[key]} {states[key][0]}" for key in columns if key in states)
+            differences.append(f"DIFF {case}: {comparison}")
     # Put counts and failed assertions first in the watcher's limited log excerpt.
     totals = ", ".join(f"{count} {status}" for status, count in counts.items())
-    summary = [totals, *failures, *(f"INCOMPLETE {issue}" for issue in issues), *blocked]
-    return complete, passed, "\n".join(lines + [""] + notes), summary
+    summary = [totals, *failures, *differences, *(f"INCOMPLETE {issue}" for issue in issues), *blocked]
+    highlights = [f"- {difference}" for difference in differences]
+    return complete, passed, "\n".join(highlights + [""] + lines + [""] + notes), summary
 
 
 def main():

@@ -89,6 +89,12 @@ def page(bench, browser, request):
 
 
 def evidence(item, key):
+    inputs = dict(database=os.environ["DATABASE"], cluster=os.environ["CLUSTER"], test_id=key,
+                  suite="full" if os.environ["FUZZ_ROUNDS"] == "4" else "standard",
+                  fuzz_seed=os.environ["FUZZ_SEED"])
+    if inputs["cluster"] != "php":
+        inputs["image"] = os.environ["DIGEST"]
+    (OUT / f"{key}-replay.json").write_text(json.dumps(inputs, indent=2))
     if not hasattr(item, "page"):
         return
     (OUT / f"{key}-browser.json").write_text(json.dumps(item.events))
@@ -118,8 +124,9 @@ def pytest_runtest_makereport(item, call):
         failed = report.when == "call" and isinstance(error, AssertionError)
         record.update(status="failed" if failed else "blocked",
                       detail=f"{report.when} / {step} / {detail}")
-        evidence(item, key)
     elif report.when == "call":
         record["status"] = "passed"
-    if report.when == "teardown":
+    if report.when == "teardown" or report.failed or report.skipped:
         (OUT / "cases.json").write_text(json.dumps(list(records.values()), indent=2))
+    if report.failed or report.skipped:
+        evidence(item, key)
