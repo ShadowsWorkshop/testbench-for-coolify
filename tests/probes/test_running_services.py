@@ -32,6 +32,10 @@ def environment(container):
 
 
 def act(bench, route, action):
+    if action != "start":
+        # Coolify refuses to stop or restart a service until its status is running.
+        bench.step = "Wait for the running service status"
+        wait(lambda: bench.api("GET", route)["status"].startswith("running"), "running status", 150)
     bench.step = f"Request a service {action}"
     bench.api("POST", f"{route}/{action}", 200, {})
 
@@ -163,8 +167,6 @@ def test_PRSV_10(bench):
     part = "web-" + route.split("/")[1]
     bench.step = "Read the Compose default"
     check(environment(container).get("PROBE_RESULT") == "fallback", "Expected the Compose default")
-    bench.step = "Wait for the running service status"
-    wait(lambda: bench.api("GET", route)["status"].startswith("running"), "running status", 150)
     act(bench, route, "stop")
     bench.step = "Wait for the container removal"
     wait(lambda: inspect(part) is None, "a removed container", 90)
