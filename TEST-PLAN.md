@@ -53,18 +53,27 @@ The standard suite adds [Compose](tests/test_compose.py), [databases](tests/test
 
 Run the [case catalog](ci/hunt.py) through the [hunt runner](tests/test_hunt.py) on both Go databases and PHP on PostgreSQL. Compare observations after each mutation and retain a replay for any failure.
 
-- [ ] **H-01 through H-09** · Round-trip project names and descriptions, reject invalid lengths and preserve concurrent edits.
-- [ ] **H-10 through H-18** · Check normalized environment names, duplicate handling, delete and recreate, and concurrent edits.
-- [ ] **H-19 through H-27** · Change image tags, ports, health checks, restart counts and resource limits.
-- [ ] **H-28 through H-36** · Edit PostgreSQL settings before first start. Check partial changes, rejected values and concurrent edits.
-- [ ] **H-37 through H-40** · Submit empty and whitespace-only names for all four resource types. Check that the previous name survives.
-- [ ] **H-41 through H-44** · Preserve numeric names and image tags, check new and old environment links after renaming, and clear database descriptions without changing the database name.
-- [ ] **H-45 and H-46** · Delete a project or environment, reuse the name, then submit an edit from the old record. Verify the replacement stays unchanged.
-- [ ] **H-47 and H-48** · Submit a valid memory change alongside an invalid decimal CPU limit. Confirm neither change persists and a corrected CPU limit saves.
+[Hunt #26](https://github.com/ShadowsWorkshop/testbench-for-coolify/actions/runs/52930876251) passed 166 checks and failed 14. It tested PHP `4.8.0-rc.2.20261230.1` and Go `sha256:1cf9d946ace4ba3e50342c1f718756bfb7dd52a43958abf6878b753ffc8eb2e6`.
+
+- H-13 and H-14 returned HTTP 500 on PHP. Both Go profiles returned 409.
+- H-37, H-38, H-49 and H-50 saved blank project and environment names on all three profiles. GET confirmed the change for both an empty string and three spaces. The tests stopped before the tab input.
+- H-57 saved the first edit in all 18 rejected batches. All corrected retries passed.
+
+- [x] **H-01 through H-09** · Round-trip project names and descriptions, reject invalid lengths and preserve concurrent edits.
+- [x] **H-10 through H-12** · Check normalized environment names and exact duplicates.
+- [ ] **H-13 and H-14** · Reject case-only and slash-normalized duplicates with HTTP 409.
+- [x] **H-15 through H-18** · Check short names, description changes, delete and recreate, and concurrent edits.
+- [x] **H-19 through H-27** · Change image tags, ports, health checks, restart counts and resource limits.
+- [x] **H-28 through H-36** · Edit PostgreSQL settings before first start. Check partial changes, rejected values and concurrent edits.
+- [ ] **H-37 and H-38** · Reject empty project and environment names. Check that the previous name survives.
+- [x] **H-39 and H-40** · Reject empty and whitespace-only application and database names. Check that the previous name survives.
+- [x] **H-41 through H-44** · Preserve numeric names and image tags, check new and old environment links after renaming, and clear database descriptions without changing the database name.
+- [x] **H-45 and H-46** · Delete a project or environment, reuse the name, then submit an edit from the old record. Verify the replacement stays unchanged.
+- [x] **H-47 and H-48** · Submit a valid memory change alongside an invalid decimal CPU limit. Confirm neither change persists and a corrected CPU limit saves.
 - [ ] **H-49 and H-50** · Start with whitespace-only project and environment renames so the empty-string cases cannot block them.
-- [ ] **H-51 through H-54** · Check variable comments and build and runtime flags in production and preview. Test clearing a comment, a literal zero and the 256-character limit.
-- [ ] **H-55 through H-58** · Repeat and reverse batches, reject the first or last edit and verify the corrected retry. Record how often the first item persisted when the second failed.
-- [ ] **H-59 and H-60** · Save a comment and a build flag concurrently. Check that spaces around a duplicate key cannot create a second variable.
+- [x] **H-51 through H-54** · Check variable comments and build and runtime flags in production and preview. Test clearing a comment, a literal zero and the 256-character limit.
+- [x] **H-55 through H-58** · Repeat and reverse batches, reject the first or last edit and verify the corrected retry. Record how often the first item persisted when the second failed.
+- [x] **H-59 and H-60** · Save a comment and a build flag concurrently. Check that spaces around a duplicate key cannot create a second variable.
 
 ### Generated workflows
 
