@@ -12,11 +12,13 @@ from unittest.mock import patch
 
 from hunt import HUNTS, TRIALS, sequence, shortest
 from known import ALL, GO, KNOWN, known_issue
-from plan import BROWSER, PHP_CASES, PHP_VERSION, main, previous_digest, resolve, select
+from plan import BROWSER, GENERATED, PHP_CASES, PHP_VERSION, main, previous_digest, resolve, select
+from probes import PROBES, find
 from report import DESCRIPTIONS, evaluate, main as report_main
 
 DIGEST = "sha256:" + "a" * 64
 PHP_DIGEST = "sha256:" + "b" * 64
+PROBE_SHARDS = len({shard for shard, _ in PROBES.values()})
 
 
 class WorkflowTests(unittest.TestCase):
@@ -98,7 +100,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(outputs["digest"], DIGEST)
             php_jobs = [job for job in jobs if job["cluster"] == "php"]
             self.assertEqual(php_jobs[0], dict(php[0], php_digest=PHP_DIGEST))
-            self.assertEqual(len(php_jobs), 7)
+            self.assertEqual(len(php_jobs), 7 + PROBE_SHARDS)
             self.assertTrue(all(job["php_digest"] == PHP_DIGEST for job in php_jobs))
             self.assertFalse(any("php_digest" in job for job in jobs if job["cluster"] != "php"))
             environments, = [job for job in php_jobs if job.get("shard") == "environment"]
@@ -140,17 +142,18 @@ class WorkflowTests(unittest.TestCase):
                     cases[case] = any(arg.arg == "page" for arg in fn.args.args)
         planned = [case for job in select({"database": "sqlite"})["include"] for case in job["cases"]]
         self.assertCountEqual(planned, list(cases))
-        self.assertCountEqual(planned + list(HUNTS), list(DESCRIPTIONS))
+        self.assertCountEqual(planned + list(GENERATED), list(DESCRIPTIONS))
         for case, browser in cases.items():
             job = select({"test_id": case})["include"][0]
             self.assertEqual(job["browser"], browser, case)
 
     def test_schedule_always_hunts(self):
+        hunts = 18 + 3 * PROBE_SHARDS
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
             "GITHUB_OUTPUT": tmp + "/output", "GITHUB_STEP_SUMMARY": tmp + "/summary", "INPUTS": "{}",
         }), patch("plan.resolve", return_value=DIGEST), patch("plan.previous_digest") as previous:
-            for event, old, count in [("schedule", DIGEST, 18), ("schedule", None, 40),
-                                      ("schedule", "older", 40), ("workflow_dispatch", DIGEST, 22)]:
+            for event, old, count in [("schedule", DIGEST, hunts), ("schedule", None, hunts + 22),
+                                      ("schedule", "older", hunts + 22), ("workflow_dispatch", DIGEST, 22)]:
                 previous.return_value = old
                 os.environ["GITHUB_EVENT_NAME"] = event
                 Path(tmp + "/output").write_text("")
@@ -158,14 +161,15 @@ class WorkflowTests(unittest.TestCase):
                 outputs = dict(line.split("=", 1) for line in Path(tmp + "/output").read_text().splitlines())
                 jobs = json.loads(outputs["matrix"])["include"]
                 self.assertEqual(len(jobs), count)
-                self.assertEqual(sum("php_digest" in j for j in jobs), {18: 6, 22: 1, 40: 7}[count])
+                self.assertEqual(sum("php_digest" in j for j in jobs), {hunts: hunts // 3, 22: 1, hunts + 22: hunts // 3 + 1}[count])
 
     def test_hunt_matrix_and_generation(self):
         jobs = select(dict(suite="hunt"))["include"]
-        self.assertEqual(sum(len(j["cases"]) for j in jobs), 338)
-        self.assertEqual(len({(j["database"], j["cluster"], j.get("shard")) for j in jobs}), 40)
+        self.assertEqual(sum(len(j["cases"]) for j in jobs), 338 + 3 * len(PROBES))
+        self.assertEqual(len({(j["database"], j["cluster"], j.get("shard")) for j in jobs}), 40 + 3 * PROBE_SHARDS)
         hunts = select(dict(cluster="hunt"))["include"]
-        self.assertEqual(len(hunts), 18)
+        self.assertEqual(len(hunts), 18 + 3 * PROBE_SHARDS)
+        hunts = [job for job in hunts if not job["shard"].startswith("probe-")]
         sizes = dict(project=13, environment=13, application=16, database=12, variables=10, docker=12)
         self.assertTrue(all(len(job["cases"]) == sizes[job["shard"]] for job in hunts))
         for case in HUNTS:
@@ -332,6 +336,21 @@ class WorkflowTests(unittest.TestCase):
                 f"FAILED H-49 php: {step} / HTTP 500",
             ])
             self.assertEqual(table.count(f"call / {DESCRIPTIONS[case]}"), 3)
+
+    def test_probes(self):
+        for case, (shard, _) in PROBES.items():
+            self.assertRegex(case, r"^[A-Z0-9]+-[0-9]{2}$")
+            jobs = select(dict(test_id=case))["include"]
+            self.assertEqual([(j["database"], j["cluster"]) for j in jobs],
+                             [("postgres", "hunt"), ("sqlite", "hunt"), ("postgres", "php")])
+            self.assertTrue(all(j["shard"] == shard and j["cases"] == [case] for j in jobs))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "test_demo.py")
+            path.write_text('def test_DEMO_01(bench):\n    """Save zero."""\n')
+            self.assertEqual(find(Path(tmp)), {"DEMO-01": ("probe-demo", "Save zero.")})
+            path.write_text("def test_DEMO_01(bench):\n    pass\n")
+            with self.assertRaises(ValueError):
+                find(Path(tmp))
 
     def test_known_cases_exist(self):
         self.assertLessEqual(KNOWN.keys(), DESCRIPTIONS.keys())

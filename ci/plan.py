@@ -8,6 +8,9 @@ from urllib.request import Request, urlopen
 
 from hunt import HUNTS
 from images import IMAGE, PHP_VERSION
+from probes import PROBES
+
+GENERATED = HUNTS | PROBES
 
 DB_SHARDS = {"mysql": ["DB-04", "DB-07"], "postgres-redis": ["DB-01", "DB-05", "DB-06"]}
 CASES = {
@@ -67,9 +70,9 @@ def select(inputs):
             # Leave short core and recovery jobs for the next available slots.
             jobs.insert(0, dict(database="postgres", cluster="php", cases=shared,
                                 browser=not BROWSER.isdisjoint(shared)))
-    if cluster in ("all", "hunt", "php") and (case in HUNTS or not case and (suite == "hunt" or cluster == "hunt")):
-        for domain in sorted({value[0] for value in HUNTS.values()}):
-            ids = [key for key, (kind, _) in HUNTS.items() if kind == domain and (not case or case == key)]
+    if cluster in ("all", "hunt", "php") and (case in GENERATED or not case and (suite == "hunt" or cluster == "hunt")):
+        for domain in sorted({value[0] for value in GENERATED.values()}):
+            ids = [key for key, (kind, _) in GENERATED.items() if kind == domain and (not case or case == key)]
             if not ids:
                 continue
             if cluster != "php":

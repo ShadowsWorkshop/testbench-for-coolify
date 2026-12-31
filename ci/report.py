@@ -5,13 +5,13 @@ from pathlib import Path
 
 from hunt import HUNTS, TRIALS, sequence
 from known import reported
-from plan import CASES, PHP_VERSION
+from plan import CASES, GENERATED, PHP_VERSION
 
 GROUP = {case: group for group, cases in CASES.items() for case in cases}
-GROUP.update({case: "hunt / " + domain for case, (domain, _) in HUNTS.items()})
+GROUP.update({case: "hunt / " + domain for case, (domain, _) in GENERATED.items()})
 
 DESCRIPTIONS = {
-    **{case: title for case, (_, title) in HUNTS.items()},
+    **{case: title for case, (_, title) in GENERATED.items()},
     "CORE-01": "Sign in, reload the team and sign out",
     "CORE-02": "Create, rename and delete a project across dashboard and API",
     "CORE-03": "Find, rename and remove staging by name and UUID",
@@ -187,7 +187,7 @@ def evaluate(matrix, shards, digest):
                 if status == "known":
                     known.setdefault((case, record["issue"]), []).append(profile)
                 elif status == "failed":
-                    failures.setdefault((case, detail), []).append(profile if case in HUNTS else target)
+                    failures.setdefault((case, detail), []).append(profile if case in GENERATED else target)
                 else:
                     blocked.append(f"BLOCKED {case} {target}: {short_error(detail)}")
     if any(p.name not in expected for p in shards.glob("results-*")):
