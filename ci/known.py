@@ -87,6 +87,8 @@ KNOWN = {
     "PRDB-06": (13174, ALL, "Expected a Redis reply on the public port within 30s. Still unavailable"),
     "PRDB-07": (13175, ALL, "Redis does not use the password of the custom configuration"),
     "PRDB-10": (13176, ALL, "Coolify accepted the restart, but found the old container after 60s. Its record has a skipped start"),
+    "PREN-13": (13176, GO, "Coolify accepted the start after a stop, but its record has a skipped start"),
+    "PREN-16": (13176, GO, "Coolify accepted the start after a stop, but its record has a skipped start"),
     "PRUP-11": (13179, ALL, "Cleanup removed the second application's retained image"),
     "PREN-01": (13134, ALL, "PATCH databases expected HTTP 200, got 422 for mysql_conf"),
     "PREN-02": (13134, ALL, "PATCH databases expected HTTP 200, got 422 for mariadb_conf"),
