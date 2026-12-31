@@ -1,7 +1,8 @@
 from playwright.sync_api import expect
 
-from .bench import check, name
-from .deployment import DOCKERFILE, ERROR, create, deploy, encoded, remove, verify
+from .bench import check, docker, name, wait
+from .deployment import (DOCKERFILE, ERROR, containers, create, deploy, encoded, queue, remove,
+                         response_at, set_marker, verify, wait_until_active)
 
 
 def logs(page, url, row):
@@ -44,7 +45,8 @@ def test_DEP_02(bench, page):
 
 
 def test_DEP_03(bench, page):
-    project, app, url, marker = create(bench, broken=True)
+    broken = DOCKERFILE + f"\nRUN echo {ERROR} >&2 && exit 1\n"
+    project, app, url, marker = create(bench, dockerfile=broken)
     failed = deploy(bench, app, expected="failed")
     bench.step = "Check deliberate build failure in API and dashboard"
     check(ERROR in (failed.get("logs") or ""), "Expected build error absent from API logs")
@@ -53,3 +55,47 @@ def test_DEP_03(bench, page):
     bench.api("PATCH", f"applications/{app}", 200, {"dockerfile": encoded(DOCKERFILE)})
     deploy(bench, app)
     remove(bench, project, app, verify(bench, app, marker))
+
+
+def test_DEP_04(bench):
+    project, app, _, original = create(bench, dockerfile=DOCKERFILE)
+    deploy(bench, app)
+    endpoint = verify(bench, app, original)
+    live = containers(app)
+    route = "applications/" + app
+    bench.step = "Start a slow replacement build for a healthy application"
+    # Leave time to observe the helper. Cancellation is triggered by state, not a timer.
+    slow = DOCKERFILE + "\nRUN sleep 45\n"
+    bench.api("PATCH", route, 200, {"dockerfile": encoded(slow)})
+    set_marker(bench, app, name())
+    revision = queue(bench, app)
+    deployment = "deployments/" + revision
+    wait_until_active(bench, revision)
+
+    def helper(*flags):
+        return docker("ps", *flags, "--filter", f"name=^/{revision}$", "--format", "{{.ID}}")
+
+    bench.step = "Confirm the deployment helper is running before cancelling"
+    wait(helper, "a running helper for the active deployment", 90)
+    check(bench.api("GET", deployment)["status"] == "in_progress", "Deployment left the active state")
+    result = bench.api("POST", deployment + "/cancel", 200, {})
+    check(result["deployment_uuid"] == revision and result["status"] == "cancelled-by-user",
+          "Active cancellation returned the wrong deployment or status")
+    bench.step = "Check helper cleanup and the original live endpoint"
+    wait(lambda: not helper("--all"), "removal of the cancelled deployment helper", 60)
+    check(containers(app) == live, "Active cancellation replaced the live container")
+    response = response_at(endpoint)
+    check(response is not None and response.status_code == 200 and response.text == original,
+          "The original endpoint stopped serving the live release")
+
+    bench.step = "Deploy a fresh revision after interrupting an active build"
+    updated = name()
+    bench.api("PATCH", route, 200, {"dockerfile": encoded(DOCKERFILE)})
+    set_marker(bench, app, updated)
+    recovered = deploy(bench, app)
+    check(recovered["deployment_uuid"] != revision, "Reused cancelled revision")
+    endpoint = verify(bench, app, updated)
+    bench.step = "Check that the interrupted release stayed cancelled"
+    check(bench.api("GET", deployment)["status"] == "cancelled-by-user", "Cancelled release resumed")
+    check(not helper("--all"), "Cancelled helper reappeared")
+    remove(bench, project, app, endpoint)

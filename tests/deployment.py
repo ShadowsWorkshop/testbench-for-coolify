@@ -14,15 +14,15 @@ def encoded(text):
     return base64.b64encode(text.encode()).decode()
 
 
-def create(bench, broken=False):
+def create(bench, *, dockerfile=None):
     project = bench.project()
     bench.step = "Register fixture and runtime variable"
     env = bench.api("GET", f"projects/{project}/environments")[0]["uuid"]
     data = dict(project_uuid=project, environment_uuid=env, server_uuid=bench.server,
                 name=name(), autogenerate_domain=False)
-    if broken:
+    if dockerfile is not None:
         kind = "dockerfile"
-        data["dockerfile"] = encoded(DOCKERFILE + f"\nRUN echo {ERROR} >&2 && exit 1\n")
+        data["dockerfile"] = encoded(dockerfile)
     else:
         kind = "dockerimage"
         data.update(docker_registry_image_name="localhost:5000/testbench",
