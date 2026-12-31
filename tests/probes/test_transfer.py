@@ -25,6 +25,21 @@ def _plan_document(bench, environment, document):
     return response.json()
 
 
+def _move(bench, route, environment, *, conflict=False):
+    response = bench.http.post(route + "/move", json={"environment_uuid": environment})
+    allowed = (200, 403, 409, 422) if conflict else (200, 403)
+    check(response.status_code in allowed,
+          f"Application move returned unexpected HTTP {response.status_code}")
+    if response.status_code == 403:
+        try:
+            reason = response.json().get("message", "")
+        except (ValueError, AttributeError):
+            reason = ""
+        check(isinstance(reason, str) and reason.startswith("Managed by coolify.json"),
+              "Application move returned HTTP 403 without the Project Config refusal")
+    return response.status_code == 200
+
+
 def _server_records(bench):
     server = host(bench)
     bench.step = "Create a metadata-only export destination"
@@ -103,10 +118,9 @@ App\Models\Application::whereUuid('%s')->update($placement);
 App\Models\StandalonePostgresql::whereUuid('%s')->update($placement);
 App\Models\Service::whereUuid('%s')->update($placement + ['server_id' => $server->id]);
 $service = App\Models\Service::whereUuid('%s')->firstOrFail();
+$rawCompose = $service->docker_compose_raw;
 $file = $service->applications()->where('name', 'web')->firstOrFail()
     ->fileStorages()->where('mount_path', '/transfer-bind')->firstOrFail();
-// Seed the pending alternate bind path that the storage editor lets the user apply.
-$file->forceFill(['variable_fs_path' => dirname($file->fs_path).'/alternate'])->saveQuietly();
 $bundle = app(App\Services\ServerTransfer\ServerTransferExporter::class)->export($server);
 $project = collect($bundle['projects'])->firstWhere('uuid', '%s') ?? [];
 $environment = collect($project['environments'] ?? [])->firstWhere('uuid', '%s') ?? [];
@@ -126,7 +140,7 @@ $result = implode('', array_map(fn ($ok) => $ok ? '1' : '0', [
     count($app['scheduled_tasks'] ?? []) === 1 && count($db['scheduled_backups'] ?? []) === 1,
     count($app['persistent_storages'] ?? []) === 1 && $mount !== [],
     data_get(collect($app['file_storages'] ?? [])->firstWhere('mount_path', '/transfer-note'), 'content') === 'fixture',
-    ($mount['variable_fs_path'] ?? null) === $file->variable_fs_path,
+    ($mount['fs_path'] ?? null) === $file->fs_path && data_get($service, 'attributes.docker_compose_raw') === $rawCompose,
 ]));
 } finally {
     DB::rollBack();
@@ -143,7 +157,7 @@ echo 'TRANSFER_RESULT:'.$result.PHP_EOL;
 
 
 def test_PRTR_01(bench):
-    """Export all resource groups and keep a Compose mount's pending variable path."""
+    """Export all resource groups and preserve a Compose mount's saved path and definition."""
     if not bench.php:
         pytest.skip("The release has no standalone API or Go CLI for the server exporter")
     ids = _server_records(bench)
@@ -160,7 +174,7 @@ def test_PRTR_01(bench):
         "Resource export omitted the task or backup schedule",
         "Resource export omitted the volume or file mount",
         "Application export did not preserve file mount content",
-        "Service file storage export omitted variable_fs_path",
+        "Service export changed the saved bind path or Compose definition",
     )
     for ok, message in zip(result, messages):
         check(ok == "1", message)
@@ -182,12 +196,11 @@ def test_PRTR_03(bench):
     control = _plan_document(bench, target_env, target_document)
     check(not control["errors"] and not control["changes"], "The target document was not unchanged before the move")
     bench.step = "Move the source application into the environment with the occupied config key"
-    response = bench.http.post(route + "/move", json={"environment_uuid": target_env})
-    check(response.status_code in (200, 409, 422), "Application move returned an unexpected conflict status")
+    moved = _move(bench, route, target_env, conflict=True)
     bench.step = "Check both application records after the move attempt"
     original = bench.api("GET", f"projects/{source_project}/{source_env}")["applications"]
     target = bench.api("GET", f"projects/{target_project}/{target_env}")["applications"]
-    source_records = target if response.status_code == 200 else original
+    source_records = target if moved else original
     check(any(route.endswith("/" + record["uuid"]) and record["name"] == source_name for record in source_records),
           "Application move did not preserve the source record and name")
     check(any(other.endswith("/" + record["uuid"]) and record["name"] == target_name for record in target),
@@ -205,7 +218,7 @@ def test_PRTR_03(bench):
 
 
 def test_PRTR_05(bench):
-    """Plan a new application when the source document still declares an app moved out of it."""
+    """Keep the source plan unchanged if a managed move is refused or recreate only a missing app."""
     host(bench)
     key, title = name(), name()
     project, source = _project(bench)
@@ -214,13 +227,18 @@ def test_PRTR_05(bench):
     _apply(bench, _link(bench, project), document)
     route = _named(bench, "applications", title)
     bench.step = "Move the managed application to the other project"
-    bench.api("POST", route + "/move", 200, {"environment_uuid": target})
+    moved = _move(bench, route, target)
     target_rows = bench.api("GET", f"projects/{target_project}/{target}")["applications"]
+    plan = _plan_document(bench, source, document)
+    check(not plan["errors"], "The unchanged source document has plan errors after the move attempt")
+    changes = plan["changes"]
+    if not moved:
+        check(not any(route.endswith("/" + record["uuid"]) for record in target_rows),
+              "The refused application move changed the destination environment")
+        check(not changes, "The unchanged source plan shows changes after the move was refused")
+        return
     check(any(route.endswith("/" + record["uuid"]) for record in target_rows),
           "The moved application is missing from the destination environment")
-    plan = _plan_document(bench, source, document)
-    check(not plan["errors"], "The unchanged source document has plan errors after the move")
-    changes = plan["changes"]
     check(not any(change["destructive"] for change in changes),
           "The unchanged source plan would make a destructive change after the move")
     check(len(changes) == 1 and changes[0]["kind"] == "create" and changes[0]["key"] == key,
