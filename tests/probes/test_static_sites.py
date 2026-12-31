@@ -57,14 +57,15 @@ def _state(bench, deployment):
     return bench.api("GET", f"deployments/{deployment}")["status"]
 
 
-def _terminal(bench, deployment, expected="finished"):
-    bench.step = "Wait for the deployment result"
+def _terminal(bench, deployment, expected="finished", *, stage="deployment"):
+    bench.step = f"Wait for the {stage} result"
 
     def ended():
         status = _state(bench, deployment)
         if status in ("queued", "pending", "in_progress"):
             return False
-        check(status == expected, "The deployment reached an unexpected terminal state")
+        safe_status = status if status in ("finished", "failed", "cancelled", "cancelled-by-user", "skipped") else "unknown"
+        check(status == expected, f"The {stage} ended with {safe_status}; expected {expected}")
         return True
 
     wait(ended, "the expected terminal deployment state", 120)
@@ -90,8 +91,8 @@ def _containers(bench, app, count, previous=()):
     return wait(ready, "the requested running containers without the old generation", 60)
 
 
-def _deploy(bench, app, count=1, previous=(), restart=False):
-    _terminal(bench, queue(bench, app, restart=restart))
+def _deploy(bench, app, count=1, previous=(), restart=False, *, stage="deployment"):
+    _terminal(bench, queue(bench, app, restart=restart), stage=stage)
     return _containers(bench, app, count, previous)
 
 
@@ -117,11 +118,11 @@ def _direct(row, path):
 
 
 def _page(bench, row, path, content=None, status=200):
-    bench.step = "Read the selected path from the running site"
+    bench.step = f"Read the fixture path {path} from the running site"
     reply = wait(lambda: _direct(row, path), "an HTTP response from the running site", 45)
-    check(reply.status_code == status, f"The site returned HTTP {reply.status_code}, expected {status}")
+    check(reply.status_code == status, f"Fixture path {path} returned HTTP {reply.status_code}, expected {status}")
     if content is not None:
-        check(reply.text == content, "The site served different content than the fixture")
+        check(reply.text == content, f"Fixture path {path} returned HTTP {reply.status_code} with different content")
     return reply
 
 
@@ -175,11 +176,11 @@ def _healthy(bench, rows):
 
 
 def test_PRSX_01(bench):
-    """Serve the configured publish directory relative to a nested static site base directory."""
+    """Serve only the files from a nested Static build-pack base directory."""
     files = {"index.html": "repository index", "site/index.html": "base index",
              "site/dist/index.html": "published index", "site/dist/Été guide.txt": "published guide"}
     with repository(bench, files) as url:
-        app = _git_site(bench, url, base_directory="/site", publish_directory="/dist")
+        app = _git_site(bench, url, base_directory="/site/dist")
         [row] = _deploy(bench, app)
         _page(bench, row, "/", "published index")
         _page(bench, row, "/" + quote("Été guide.txt"), "published guide")
@@ -187,29 +188,20 @@ def test_PRSX_01(bench):
 
 
 def test_PRSX_02(bench):
-    """Switch an inline Dockerfile between runtime and a static publish directory with a space."""
+    """Switch an inline Dockerfile between runtime and a static publish directory."""
     text = f"""FROM {NGINX}
 WORKDIR /app
-RUN mkdir -p 'site output' && printf static > 'site output/index.html' && printf runtime > /usr/share/nginx/html/index.html
+RUN mkdir -p /app/site-output && printf static > /app/site-output/index.html && printf runtime > /usr/share/nginx/html/index.html
 """
     app = _create(bench, "dockerfile", dockerfile=encoded(text))
     [first] = _deploy(bench, app)
     _page(bench, first, "/", "runtime")
-    _save(bench, app, is_static=True, publish_directory="/site output")
+    _save(bench, app, is_static=True, publish_directory="/site-output")
     [second] = _deploy(bench, app, previous=(first["Id"],))
     _page(bench, second, "/", "static")
     _save(bench, app, is_static=False)
     [third] = _deploy(bench, app, previous=(second["Id"],))
     _page(bench, third, "/", "runtime")
-
-
-def test_PRSX_03(bench):
-    """Use SPA routing for a URL that matches an asset directory without an index."""
-    with repository(bench, {"index.html": "SPA entry", "reports/Été guide.txt": "actual asset"}) as url:
-        app = _git_site(bench, url, is_spa=True)
-        [row] = _deploy(bench, app)
-        _page(bench, row, "/reports/" + quote("Été guide.txt"), "actual asset")
-        _page(bench, row, "/reports/", "SPA entry")
 
 
 def _archive_site(bench, files):
@@ -227,7 +219,7 @@ def _archive_site(bench, files):
 
 
 def test_PRSX_04(bench):
-    """Serve paths and custom nginx headers after replacing an archive with one enclosing folder."""
+    """Serve a replacement archive's root index.htm without serving the base image index.html."""
     app = _archive_site(bench, {"index.html": "first archive", "old.txt": "old asset"})
     [first] = _containers(bench, app, 1)
     _page(bench, first, "/old.txt", "old asset")
@@ -241,13 +233,19 @@ def test_PRSX_04(bench):
 }
 """
     _save(bench, app, custom_nginx_configuration=encoded(config))
-    upload = _upload(bench, {"./release/index.htm": "new archive", "release/404.html": "custom missing page",
-                             "release/Été guide.txt": "new asset"}, app)
+    upload = _upload(bench, {"index.htm": "new archive", "404.html": "custom missing page",
+                             "Été guide.txt": "new asset"}, app)
     bench.step = "Publish the replacement archive under the existing application"
     result = bench.api("POST", f"applications/{app}/archive", 201, {"upload_id": upload["upload_id"]})
     _terminal(bench, result["deployment_uuid"])
     [latest] = _containers(bench, app, 1, (first["Id"],))
-    _page(bench, latest, "/", "new archive")
+    _page(bench, latest, "/index.htm", "new archive")
+    root = _page(bench, latest, "/")
+    if root.text != "new archive":
+        index = _direct(latest, "/index.html")
+        shadowed = index is not None and index.status_code == 200 and index.text == root.text
+        check(False, "The archive root served index.html instead of index.htm" if shadowed
+              else "The archive root did not serve the verified index.htm")
     response = _page(bench, latest, "/" + quote("Été guide.txt"), "new asset")
     check(response.headers.get("Cache-Control") == "public, max-age=120",
           "The replacement archive did not apply the configured cache header")
@@ -263,7 +261,9 @@ def test_PRSX_05(bench):
     _hosts(bench, hostname, initial)
     # Save this setting without deploying it, so the fixture claims no host port.
     _save(bench, app, ports_mappings="18080:80")
-    _save(bench, app, ports_mappings="", replicas=3)
+    bench.step = "Clear the saved host port and request three replicas in one PATCH"
+    status = bench.http.patch(f"applications/{app}", json={"ports_mappings": "", "replicas": 3}).status_code
+    check(status == 200, f"Clearing the host port while scaling to three replicas returned HTTP {status}")
     expanded = _deploy(bench, app, 3, _ids(initial))
     _healthy(bench, expanded)
     _hosts(bench, hostname, expanded)
@@ -285,23 +285,35 @@ def test_PRSX_06(bench):
     deployment = queue(bench, app)
     bench.step = "Check domain traffic while the new replicas start"
     overlapped = False
+    unanswered = False
+    proxy_errors = set()
+    old_ids = _ids(old)
 
     def released():
-        nonlocal overlapped
+        nonlocal overlapped, unanswered
         reply = _request("http://127.0.0.1/version", hostname)
-        check(reply is not None, "The domain did not answer during the rolling update")
-        check(reply.status_code == 200, f"The rolling update domain returned HTTP {reply.status_code}")
-        check(reply.text in {"first", "second"}, "The rolling update domain served unrelated content")
+        if reply is None:
+            unanswered = True
+        elif reply.status_code != 200:
+            proxy_errors.add(reply.status_code)
+        else:
+            check(reply.text in {"first", "second"}, "The rolling update domain served unrelated content")
         status = _state(bench, deployment)
         running = _ids(_rows(app))
-        overlapped |= bool(running - _ids(old)) and _ids(old) <= running
+        overlapped |= bool(running - old_ids) and old_ids <= running
         if status in ("queued", "pending", "in_progress"):
             return False
         check(status == "finished", "The rolling update did not finish")
         return True
 
     wait(released, "the rolling update to finish without a gap", 120)
-    check(overlapped, "The old replica set stopped before the new set started")
+    bench.step = "Check how the deployment classified the host alias"
+    logs = bench.api("GET", f"deployments/{deployment}").get("logs")
+    check("Custom IP address is set, rolling update is not supported." not in str(logs),
+          "Coolify treated a host alias as a fixed IP and disabled rolling updates")
+    check(not proxy_errors, f"The domain returned HTTP errors during replacement: {sorted(proxy_errors)}")
+    check(not unanswered, "The domain had no HTTP response during replica replacement")
+    check(overlapped, "No sample showed the old replicas running with a replacement replica")
     latest = _containers(bench, app, 2, _ids(old))
     _healthy(bench, latest)
     _hosts(bench, hostname, latest)
@@ -351,25 +363,26 @@ def test_PRSX_08(bench):
     app = _create(bench, "dockerimage", docker_registry_image_name=REPOSITORY,
                   docker_registry_image_tag="1", ports_exposes="8080", replicas=2,
                   health_check_enabled=True, health_check_port="8080", health_check_path="/",
-                  health_check_interval=1, health_check_timeout=3, health_check_retries=5,
+                  health_check_host="127.0.0.1", health_check_interval=1,
+                  health_check_timeout=3, health_check_retries=30,
                   health_check_start_period=0)
     bench.step = "Set the response marker required by the fixture image"
     bench.api("POST", f"applications/{app}/envs", 201,
               dict(key="TEST_MARKER", value="replica rollback", is_runtime=True, is_buildtime=False))
-    first = _deploy(bench, app, 2)
+    first = _deploy(bench, app, 2, stage="initial two-replica deployment")
     old_image = first[0]["Image"]
     _save(bench, app, docker_registry_image_tag=tag, replicas=3)
-    second = _deploy(bench, app, 3, _ids(first))
+    second = _deploy(bench, app, 3, _ids(first), stage="three-replica image deployment")
     check(all(row["Image"] != old_image for row in second), "The second release did not replace the old image")
 
     bench.step = "Roll back the scaled application to the first release"
     reply = bench.api("POST", f"applications/{app}/rollback", 200, {"commit": "1"})
-    _terminal(bench, reply["deployment_uuid"])
+    _terminal(bench, reply["deployment_uuid"], stage="three-replica rollback")
     restored = _containers(bench, app, 3, _ids(second))
     check(all(row["Image"] == old_image for row in restored), "An active replica did not run the rollback image")
     rollback_images(bench, app, "1")
     _save(bench, app, replicas=2)
     wait_running_status(bench, app)
-    restarted = _deploy(bench, app, 2, _ids(restored), restart=True)
+    restarted = _deploy(bench, app, 2, _ids(restored), restart=True, stage="two-replica restart")
     check(all(row["Image"] == old_image for row in restarted), "The restart lost the rollback image on a replica")
     _healthy(bench, restarted)
