@@ -1,4 +1,5 @@
 import json
+import time
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
@@ -223,7 +224,19 @@ def test_PREM_05(bench):
     try:
         route, title, schedule = backup(bench)
         uuid = route.split("/")[-1]
-        row = event(bench, hook, "backup_success", 120)
+        try:
+            row = event(bench, hook, "backup_success", 120)
+        except CheckFailed as error:
+            if stored(hook):
+                raise
+            # Tell a backup that never ended from a lost message, and look once more for a late one.
+            rows = bench.api("GET", f"{route}/backups/{schedule}/executions")
+            rows = (rows["executions"] if isinstance(rows, dict) else rows) or []
+            states = [item["status"] for item in rows]
+            on_discord = bool(stored(chat))
+            time.sleep(90)
+            raise CheckFailed(f"{error}. Backup states: {states}, Discord message: {on_discord}, "
+                              f"webhook message 90s later: {bool(stored(hook))}") from None
         message = embed(bench, chat)
         bench.step = "Check the manual trigger and database link"
         link = split_link(row.get("url"))
