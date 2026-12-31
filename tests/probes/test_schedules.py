@@ -152,7 +152,7 @@ def schedules(instance):
             state["backup_since"] = _now().replace(second=0, microsecond=0) + timedelta(minutes=1)
 
         bench.step = "Set the server timezone while the instance stays in UTC"
-        zone_result = _capture(lambda: bench.api("PATCH", server, 200, {"server_timezone": "Asia/Kathmandu"}))
+        zone_result = _capture(lambda: bench.api("PATCH", server, 201, {"server_timezone": "Asia/Kathmandu"}))
         due, cron = _cron_due()
         state["due"] = due
         state["zone"] = zone_result if isinstance(zone_result, CheckFailed) else _capture(
@@ -176,7 +176,7 @@ def schedules(instance):
         finally:
             bench.step = "Restore the original server timezone"
             if original:
-                bench.api("PATCH", server, 200, {"server_timezone": original})
+                bench.api("PATCH", server, 201, {"server_timezone": original})
 
 
 def _edit(bench, task):
@@ -328,7 +328,11 @@ def test_PRSC_11(bench, schedules):
     frequencies = {
         "hourly": ("hourly", "@hourly", "0 * * * *"),
         "daily": ("daily", "@daily", "0 0 * * *"),
-        "5-55/10 9-17 * JAN MON-FRI": ("5-55/10 9-17 * JAN MON-FRI", "5-55/10 9-17 * 1 1-5"),
+        "5-55/10 * * * *": ("5-55/10 * * * *",),
+        "0 9-17 * * *": ("0 9-17 * * *",),
+        "0 0 * JAN *": ("0 0 * JAN *", "0 0 * 1 *"),
+        "0 0 * * MON": ("0 0 * * MON", "0 0 * * 1"),
+        "0 0 * * MON-FRI": ("0 0 * * MON-FRI", "0 0 * * 1-5"),
         "0 0 * * 7": ("0 0 * * 7", "0 0 * * 0", "0 0 * * SUN"),
     }
     created = {}
