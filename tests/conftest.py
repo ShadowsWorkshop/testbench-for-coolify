@@ -54,6 +54,15 @@ def page(bench, browser, request):
     context = browser.new_context(base_url=BASE)
     request.node.page = tab = context.new_page()
     tab.set_default_timeout(15000)
+    # Coolify reads these dismissals on mount. A late popup can cover Log out after reload.
+    tab.add_init_script(f"""
+        if (location.origin === {json.dumps(BASE)}) {{
+            const now = String(Date.now());
+            localStorage.setItem("popupSponsorship", now);
+            localStorage.setItem("popupNotification", now);
+            localStorage.setItem("popupRealtime", "disabled");
+        }}
+    """)
     # Capture a browser timeline without headers, payloads, URL parameters or DOM snapshots.
     request.node.events = events = []
     tab.on("response", lambda r: events.append([round(time.monotonic() - started, 2),
