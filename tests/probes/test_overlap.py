@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from ..bench import CheckFailed, check, name, wait
 from ..deployment import DOCKERFILE, containers, create, deploy, queue, wait_for_deployment, wait_until_active
-from ..running import IMAGE, database, host, inspect, running, service
+from ..running import IMAGE, database, host, inspect, running, service, skipped_start
 
 REDIS = "redis:7.4.7-alpine"
 STOPPED = ("missing", "exited")
@@ -29,6 +29,13 @@ def _application_state(uuid):
     return ("exited", rows[0]["Id"]) if rows else ("missing", None)
 
 
+def _fail(bench, route, message):
+    """Fail with the known cause when the record of a database has a skipped start."""
+    if route.startswith("databases/") and skipped_start(route.split("/")[1]):
+        raise CheckFailed("Coolify accepted the action, but its record has a skipped start")
+    raise CheckFailed(f"{message}, saved status {_saved(bench, route)}")
+
+
 def _settle(bench, route, read, wanted, number=1, previous=None, hold=8):
     """Wait at most 90 seconds for the wanted container state, then require that it stays."""
     bench.step = f"Round {number}: wait for the container state after the last accepted action"
@@ -39,15 +46,14 @@ def _settle(bench, route, read, wanted, number=1, previous=None, hold=8):
             break
         if time.monotonic() >= end:
             old = " (still the old container)" if state in wanted else ""
-            raise CheckFailed(f"Round {number}: the container is {state}{old}, saved status {_saved(bench, route)}")
+            _fail(bench, route, f"Round {number}: the container is {state}{old}")
         time.sleep(1)
     end = time.monotonic() + hold
     while time.monotonic() < end:
         time.sleep(1)
         state, _ = read()
         if state not in wanted:
-            raise CheckFailed(f"Round {number}: the container later became {state}, "
-                              f"saved status {_saved(bench, route)}")
+            _fail(bench, route, f"Round {number}: the container later became {state}")
 
 
 def _send(bench, method, path):
@@ -63,13 +69,16 @@ def _send_when_accepted(bench, route, action, number=1):
     end = time.monotonic() + 90
     while not _send(bench, "POST", f"{route}/{action}"):
         if time.monotonic() >= end:
-            raise CheckFailed(f"Round {number}: {action} stayed refused, saved status {_saved(bench, route)}")
+            _fail(bench, route, f"Round {number}: {action} stayed refused")
         time.sleep(0.2)
 
 
 def _wait_running(bench, route, number=1):
     bench.step = f"Round {number}: wait for the running API status"
-    wait(lambda: _saved(bench, route) == "running", "the running status", 90)
+    try:
+        wait(lambda: _saved(bench, route) == "running", "the running status", 90)
+    except CheckFailed:
+        _fail(bench, route, f"Round {number}: the running status did not come within 90s")
 
 
 def _redis(bench, **fields):
