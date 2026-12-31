@@ -36,6 +36,19 @@ def executions(bench, task, expected):
     wait(finished, "task results in newest-first order: " + ", ".join(expected))
 
 
+def test_APP_09(bench):
+    project, app, endpoint, container, task = task_fixture(bench, "echo done >> /tmp/manual-runs")
+    bench.step = "Check the disabled schedule has no executions"
+    check(not bench.api("GET", task + "/executions"), "Task ran before manual request")
+    for count in (1, 2):
+        bench.step = f"Verify one task record and one write per manual run, request {count}"
+        bench.api("POST", task + "/execute", 200, {})
+        executions(bench, task, ["success"] * count)
+        writes = docker("exec", container, "cat", "/tmp/manual-runs").splitlines()
+        check(writes == ["done"] * count, "Manual execution missed or duplicated a write")
+    remove(bench, project, app, endpoint)
+
+
 def test_GO_01(bench, page):
     project, app, endpoint, container, task = task_fixture(bench, "echo ran >> /tmp/task-runs")
     node = worker(bench)

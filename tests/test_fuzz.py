@@ -9,7 +9,7 @@ from threading import Barrier
 import pytest
 from playwright.sync_api import expect
 
-from .bench import check, docker
+from .bench import check, docker, token
 from .deployment import containers, create, deploy, remove, response_at, set_marker, verify
 
 
@@ -304,3 +304,141 @@ def test_FZ_10(bench, sample):
         check(size == mib * 1024**2, f"Docker applied {size} bytes instead of {mib} MiB")
         check(quota == int(float(cores) * 10**9), f"Docker applied {quota} NanoCPUs instead of {cores} CPUs")
     remove(bench, project, app, endpoint)
+
+
+def stored(bench, route, expected):
+    row = bench.api("GET", route)
+    for field, value in expected.items():
+        check(field in row, f"Missing saved field {field}")
+        check(type(row[field]) is type(value) and row[field] == value,
+              f"Unexpected saved value or type for {field}")
+
+
+def test_FZ_11(bench, sample):
+    project, app, _, _ = create(bench)
+    route = "applications/" + app
+    for _ in range(sample.rounds):
+        for length in (3, sample.rng.randint(4, 254), 255):
+            fields = dict(description=sample.text(length), max_restart_count=sample.rng.randint(1, 20),
+                          health_check_interval=sample.rng.randint(5, 120),
+                          health_check_timeout=sample.rng.randint(1, 4))
+            sample.step("Save application settings and read them back", **fields)
+            bench.api("PATCH", route, 200, fields)
+            stored(bench, route, fields)
+    bench.api("DELETE", route)
+    bench.api("DELETE", "projects/" + project)
+
+
+def test_FZ_12(bench, sample):
+    project, app, _, _ = create(bench)
+    route = "applications/" + app
+    for empty in ("", None):
+        initial = dict(description=sample.text(16), max_restart_count=7, health_check_enabled=True)
+        sample.step("Set nonempty fields before clearing", **initial)
+        bench.api("PATCH", route, 200, initial)
+        stored(bench, route, initial)
+        edit = dict(description=empty, max_restart_count=0, health_check_enabled=False)
+        sample.step("Clear text and save explicit zero and false", **edit)
+        bench.api("PATCH", route, 200, edit)
+        stored(bench, route, dict(edit, description=None))
+    bench.api("DELETE", route)
+    bench.api("DELETE", "projects/" + project)
+
+
+def test_FZ_13(bench, sample):
+    project, app, _, _ = create(bench)
+    route = "applications/" + app
+    editor = token("read,write")
+    ready = Barrier(2)
+
+    def save(edit, bearer):
+        ready.wait(timeout=10)
+        bench.api("PATCH", route, 200, edit, bearer=bearer)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for i in range(4 * sample.rounds):
+            left = dict(description=sample.text(20))
+            right = dict(max_restart_count=i + 1)
+            sample.step("Save two fields concurrently from separate clients", left=left, right=right)
+            list(pool.map(save, [left, right], [None, editor]))
+            stored(bench, route, left | right)
+    bench.api("DELETE", route)
+    bench.api("DELETE", "projects/" + project)
+
+
+def test_FZ_14(bench, sample):
+    project, app, _, _ = create(bench)
+    route = "applications/" + app
+    editor = token("read,write")
+    # Force the interleaving instead of depending on thread timing.
+    sample.step("Open an application and prepare an unsaved edit")
+    check(bench.api("GET", route, bearer=editor)["uuid"] == app, "Wrong application in editor")
+    edit = dict(description=sample.text(18))
+    sample.step("Delete while the editor is open")
+    bench.api("DELETE", route)
+    sample.step("Reject stale save and keep the application deleted", **edit)
+    bench.api("PATCH", route, 404, edit, bearer=editor)
+    bench.api("GET", route, 404)
+    check(all(row["uuid"] != app for row in bench.api("GET", "applications")),
+          "Deleted application reappeared in list")
+    bench.api("DELETE", "projects/" + project)
+
+
+def test_FZ_15(bench, sample):
+    project, app, _, _ = create(bench)
+    route = "applications/" + app
+    stable = dict(health_check_path="/ready", max_restart_count=4, ports_exposes="8080")
+    sample.step("Save settings that should survive later edits", **stable)
+    bench.api("PATCH", route, 200, stable)
+    for _ in range(sample.rounds):
+        edit = dict(description=sample.text(25))
+        for _ in range(3):
+            sample.step("Resubmit the same partial edit", **edit)
+            bench.api("PATCH", route, 200, edit)
+            stored(bench, route, stable | edit | dict(docker_registry_image_tag="1"))
+    bench.api("DELETE", route)
+    bench.api("DELETE", "projects/" + project)
+
+
+def test_FZ_16(bench, sample):
+    project = bench.project()
+    sample.step("Create a PostgreSQL resource before first start")
+    data = dict(project_uuid=project, environment_name="production", server_uuid=bench.server,
+                image="postgres:15.15-alpine", name="bench-database")
+    route = "databases/" + bench.api("POST", "databases/postgresql", 201, data)["uuid"]
+    for i in range(sample.rounds):
+        fields = dict(postgres_db=f"bench_{i}", postgres_user=f"owner_{i}",
+                      health_check_interval=sample.rng.randint(5, 60), health_check_start_period=0)
+        sample.step("Save database names and health check values", **fields)
+        bench.api("PATCH", route, 200, fields)
+        stored(bench, route, fields)
+        invalid = dict(postgres_db="discarded", health_check_interval=0)
+        sample.step("Reject zero interval without changing database name", **invalid)
+        bench.api("PATCH", route, 422, invalid)
+        stored(bench, route, fields)
+    bench.api("DELETE", route)
+    bench.api("DELETE", "projects/" + project)
+
+
+def test_FZ_17(bench, sample):
+    project, app, _, _ = create(bench)
+    route = f"applications/{app}/tags"
+    suffix = sample.rng.randrange(100000)
+    names = [f"  QA Team {suffix}  ", f"qa team {suffix}", "東京", "東京", "R&D + café"]
+    expected = sorted([f"qa team {suffix}", "東京", "r&d + café"])
+    sample.step("Attach repeated and mixed-case tags", tags=names)
+    bench.api("POST", route, 201, dict(tag_names=names))
+    rows = bench.api("GET", route)
+    check(sorted(t["name"] for t in rows) == expected, "Tags changed or duplicated after normalization")
+    sample.step("Attach the same tags in reverse order", tags=names[::-1])
+    bench.api("POST", route, 201, dict(tag_names=names[::-1]))
+    sample.step("Reject a partial tag batch", tags=["new tag", "x"])
+    bench.api("POST", route, 422, dict(tag_names=["new tag", "x"]))
+    check(bench.api("GET", route) == rows, "Repeated or rejected request changed the tag set")
+    for tag in sorted(rows, key=lambda t: t["name"]):
+        sample.step("Detach one tag", name=tag["name"])
+        bench.api("DELETE", route + "/" + tag["uuid"])
+        bench.api("DELETE", "tags/" + tag["uuid"])
+    check(bench.api("GET", route) == [], "Detached tags remain on application")
+    bench.api("DELETE", "applications/" + app)
+    bench.api("DELETE", "projects/" + project)

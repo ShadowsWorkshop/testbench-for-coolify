@@ -1,6 +1,6 @@
 from playwright.sync_api import expect
 
-from .bench import check, docker, name, open_screen, wait
+from .bench import BASE, check, docker, name, open_screen, wait
 from .deployment import (DOCKERFILE, ERROR, containers, create, deploy, encoded, queue, remove,
                          response_at, set_marker, verify, wait_until_active)
 
@@ -30,6 +30,43 @@ def test_DEP_01(bench, page):
     row = deploy(bench, app)
     endpoint = verify(bench, app, marker)
     logs(bench, page, url, row)
+    remove(bench, project, app, endpoint)
+
+
+def test_UI_07(bench, page):
+    broken = DOCKERFILE + f"\nRUN echo {ERROR} >&2 && exit 1\n"
+    project, app, url, marker = create(bench, dockerfile=broken)
+    older = deploy(bench, app, expected="failed")
+    bench.api("PATCH", f"applications/{app}", 200, {"dockerfile": encoded(DOCKERFILE)})
+    newer = deploy(bench, app)
+    endpoint = verify(bench, app, marker)
+    region = logs(bench, page, url, newer)
+    history = page.locator(".deployment-table-row")
+
+    def selected(row):
+        uuid = row["deployment_uuid"]
+        return history.filter(has=page.locator(f'a[data-select-deployment="{uuid}"]'))
+
+    def verify_selection(row):
+        expect(page).to_have_url(BASE + url + "/deployment/" + row["deployment_uuid"])
+        expect(page.locator(".deployment-table-row.data-table-row-active")).to_have_count(1)
+        expect(selected(row).and_(page.locator(".data-table-row-active"))).to_be_visible()
+        toolbar = page.locator("#screen .logs-viewer-toolbar")
+        expect(toolbar.get_by_text(row["status"].capitalize(), exact=True)).to_be_visible()
+        expect(region.locator("[data-log-line]").first).to_be_attached()
+        if row is older:
+            expect(region).to_contain_text(ERROR)
+        else:
+            expect(region).not_to_contain_text(ERROR)
+
+    verify_selection(newer)
+    for row in (older, newer, older):
+        bench.step = f"Select {row['status']} deployment and match URL, active row and logs"
+        selected(row).locator('a[data-select-deployment]:visible:not([aria-hidden="true"])').first.click()
+        verify_selection(row)
+    bench.step = "Reload the older deployment and check its failure log"
+    page.reload()
+    verify_selection(older)
     remove(bench, project, app, endpoint)
 
 

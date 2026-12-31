@@ -32,7 +32,7 @@ class WorkflowTests(unittest.TestCase):
     def test_matrix(self):
         jobs = select({})["include"]
         self.assertEqual(len(jobs), 22)
-        self.assertEqual(sum(len(j["cases"]) for j in jobs), 86)
+        self.assertEqual(sum(len(j["cases"]) for j in jobs), 106)
         for cluster in ("compose", "services", "runtime", "applications", "lifecycle", "fuzz"):
             group = select({"cluster": cluster})["include"]
             self.assertEqual([j["database"] for j in group], ["postgres", "sqlite"])
@@ -100,7 +100,7 @@ class WorkflowTests(unittest.TestCase):
         for seed in ("-1", "1.2", "x", "1" * 21):
             with self.assertRaises(ValueError):
                 select(dict(fuzz_seed=seed))
-        for case in ("FZ-03", "FZ-07", "FZ-09", "FZ-10"):
+        for case in ("FZ-03", "FZ-07", "FZ-09", "FZ-10", *(f"FZ-{i}" for i in range(11, 18))):
             jobs = select(dict(test_id=case, fuzz_seed="00042", suite="full"))["include"]
             self.assertEqual([job["database"] for job in jobs], ["postgres", "sqlite"])
             for job in jobs:
@@ -243,7 +243,7 @@ class WorkflowTests(unittest.TestCase):
                 path.write_text(json.dumps(rows))
             complete, passed, table, summary = evaluate(matrix, root, DIGEST)
             self.assertTrue(complete and passed)
-            self.assertEqual(summary, ["86 passed, 0 failed, 0 blocked"])
+            self.assertEqual(summary, ["106 passed, 0 failed, 0 blocked"])
             self.assertIn(f"PHP {PHP_VERSION} / PostgreSQL", table)
             self.assertIn(f"| core | CORE-03 | {DESCRIPTIONS['CORE-03']} | " + "passed (1.0s) | " * 2
                           + "passed (1.0s) |", table)
@@ -261,7 +261,7 @@ class WorkflowTests(unittest.TestCase):
             complete, passed, table, summary = evaluate(matrix, root, DIGEST)
             self.assertTrue(complete)
             self.assertFalse(passed)
-            self.assertEqual(summary, ["85 passed, 1 failed, 0 blocked",
+            self.assertEqual(summary, ["105 passed, 1 failed, 0 blocked",
                                        "FAILED GO-06 sqlite/recovery: known failure"])
             self.assertIn("known failure", table)
             for invalid in [rows[:-1], rows + rows[:1], [dict(r, status="blocked") for r in rows]]:

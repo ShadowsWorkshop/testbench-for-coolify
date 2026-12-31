@@ -1,6 +1,47 @@
+import re
+from urllib.parse import urlsplit
+
+from playwright.sync_api import expect
+
 from .bench import check, name
 from .deployment import (containers, create, deploy, queue, remove, set_marker, verify,
                          wait_for_deployment, wait_until_active)
+
+
+def test_APP_01(bench, page):
+    project = bench.project()
+    env = bench.api("GET", f"projects/{project}/environments")[0]["uuid"]
+    base = f"/project/{project}/environment/{env}"
+    bench.step = "Open the Docker Image form"
+    page.goto(base + "/new")
+    page.get_by_role("button", name="Configure Docker Image", exact=True).click()
+    image = page.get_by_label("Image name", exact=True)
+    tag = page.get_by_label("Tag", exact=True)
+    digest = page.get_by_label("SHA256 digest", exact=True)
+    submit = page.get_by_role("button", name="Create application", exact=True)
+    bench.step = "Reject a tag and digest without creating an application"
+    repository = "localhost:5000/testbench"
+    image.fill(repository)
+    tag.fill("1")
+    digest.fill("a" * 64)
+    submit.click()
+    expect(page.get_by_text("Provide either a tag or SHA256 digest, not both.", exact=True).first).to_be_visible()
+    listing = f"applications?project_uuid={project}"
+    check(not bench.api("GET", listing), "Invalid form created an application")
+
+    bench.step = "Paste a full reference with a registry port and check the parsed image"
+    digest.fill("")
+    tag.fill("")
+    image.fill(repository + ":1")
+    submit.click()
+    page.wait_for_url(re.compile(re.escape(base) + r"/application/[^/?#]+"))
+    app = urlsplit(page.url).path.split("/application/")[1].split("/")[0]
+    check([r["uuid"] for r in bench.api("GET", listing)] == [app], "Expected exactly one application")
+    row = bench.api("GET", "applications/" + app)
+    check(row["build_pack"] == "dockerimage" and row["docker_registry_image_name"] == repository
+          and row["docker_registry_image_tag"] == "1", "Saved image name or tag differs from pasted reference")
+    bench.api("DELETE", "applications/" + app)
+    bench.api("DELETE", "projects/" + project)
 
 
 def test_APP_06(bench):
