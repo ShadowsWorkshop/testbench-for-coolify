@@ -2,7 +2,7 @@
 
 Testbench checks Coolify images from a user's point of view. It signs in through Chromium, uses the public API, deploys real workloads and checks what those workloads serve.
 
-**Status** · [78 Go and six PHP checks passed](https://github.com/ShadowsWorkshop/testbench-for-coolify/actions/runs/52916745438). The suite now adds two PHP checks for Livewire and application deployment. All checks run on disposable GitHub-hosted runners. No local Python, Docker or Coolify setup is required.
+**Status** · [78 Go and six PHP checks passed](https://github.com/ShadowsWorkshop/testbench-for-coolify/actions/runs/52916745438). The expanded suite includes 98 Go checks and eight PHP checks. All checks run on disposable GitHub-hosted runners. No local Python, Docker or Coolify setup is required.
 
 ## What we want to catch
 
@@ -35,7 +35,7 @@ For example, to reproduce a failed deployment on SQLite, select its recorded ima
 
 ## First run
 
-Select `smoke` and leave the other inputs at their defaults. This runs sign-in, the project round trip and one deployment on both databases. Select `standard` for 86 checks. Both Go profiles run 38 shared cases. SQLite also runs two recovery cases. PHP repeats six API cases, a project edit and a deployment on PostgreSQL. The `full` suite uses the same case IDs and increases the number of generated edits.
+Select `smoke` and leave the other inputs at their defaults. This runs sign-in, the project round trip and one deployment on both databases. Select `standard` for 106 checks. Both Go profiles run 48 shared cases. SQLite also runs two recovery cases. PHP repeats six API cases, a project edit and a deployment on PostgreSQL. The `full` suite uses the same case IDs and increases the number of generated edits.
 
 Smoke uses four Go jobs. Standard and full use 22 test jobs with up to 20 running at once. Each runner installs tools, starts a fresh production instance and prepares fixtures in parallel. The setup log shows the time for each task.
 
@@ -47,9 +47,9 @@ Smoke uses four Go jobs. Standard and full use 22 test jobs with up to 20 runnin
 | Databases | 2 jobs | 2 jobs | PostgreSQL, MySQL and Redis retain data across restarts. PostgreSQL and MySQL backups restore the original rows in fresh instances. |
 | Services | 1 job | 1 job | Umami starts from the dashboard and API, answers its heartbeat and retains data after restart. |
 | Runtime | 1 job | 1 job | Workers pause, resume, resize and retry failed tasks. Concurrent writes persist and project data survives a Coolify restart. |
-| Applications | 1 job | 1 job | Cancelling a queued revision preserves the live container. Two projects resolve the same variable key independently after redeployment. |
+| Applications | 1 job | 1 job | Check Docker image parsing, queue cancellation, project variables, manual task execution and deployment history. |
 | Lifecycle | 1 job | 1 job | Rollback serves the earlier image, restart keeps it, and a named volume retains data across container replacement. |
-| Fuzz | 1 job | 1 job | Check generated edits, simultaneous saves, dashboard search, bad releases, health check settings and the variables and limits Docker applies. |
+| Fuzz | 1 job | 1 job | Check edits, conflicting saves, deleted resources, tag normalization, database settings, dashboard search, bad releases and live container configuration. |
 | Recovery | — | 1 job | Coolify rejects a damaged SQLite backup, restores a valid snapshot and completes a fresh deployment. |
 | PHP 4.7.13 | 1 job | — | Check environment lookup, permissions, project edits, validation, concurrent saves, desktop and mobile forms, deployment logs and the live HTTP response. |
 
@@ -63,11 +63,13 @@ The Actions summary compares the selected Go and PHP profiles by test ID. Open t
 
 ## Replay a generated case
 
-Select `fuzz` to run only the [ten generated scenarios](tests/test_fuzz.py). A fresh run uses its run ID as the seed. All selected profiles use the same generated inputs. Each case has its own random sequence, so running one case alone preserves its inputs. The report compares the recorded steps across passing profiles.
+Select `fuzz` to run only the [17 generated scenarios](tests/test_fuzz.py). A fresh run uses its run ID as the seed. All selected profiles use the same generated inputs. Each case has its own random sequence, so running one case alone preserves its inputs. The report compares the recorded steps across passing profiles.
 
 To reproduce a failure, use the same testbench revision, image digest, suite, seed and test ID from the summary. The matching `results-<database>-fuzz` or `results-postgres-php` artifact contains a file such as `FZ-02.jsonl` with the generated input for each step. Timing and Docker-generated IDs can differ. Repeat a concurrent failure if necessary.
 
-The standard run includes 24 environment operations and eight pairs of concurrent edits per profile. Full runs use 96 and 32 respectively. Fixed boundary cases still run with every seed. Each scenario counts once per profile, regardless of the number of inputs.
+When a case fails, its artifact includes `<case>-replay.json` with the manual workflow inputs. Use the recorded testbench revision. PHP uses the fixed release tag, so check its digest against the report. Replaying the seed reproduces inputs but cannot guarantee concurrent request order. A `DIFF` line highlights shared cases with both a pass and a failure. A blocked job alone does not count as a difference.
+
+The standard run includes 24 environment operations, eight pairs of concurrent project edits and four pairs of concurrent application edits per Go profile. Full runs use 96, 32 and 16 respectively. Fixed boundary cases still run with every seed. Each scenario counts once per profile, regardless of the number of inputs.
 
 ## Roadmap
 

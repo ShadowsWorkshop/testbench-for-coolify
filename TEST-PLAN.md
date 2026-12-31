@@ -63,6 +63,13 @@ Run [the fuzz cluster](tests/test_fuzz.py) with the same seed on both profiles. 
 - [x] **FZ-08** · Deploy a missing tag over a healthy release. Require the original container and response after failure, then correct the tag and verify the new marker.
 - [x] **FZ-09** · Apply partial edits to health check settings in a generated order. Reject invalid HTTP status codes and confirm that the companion path change is discarded.
 - [x] **FZ-10** · Deploy two sets of CPU and memory limits. Verify the API values, the running container's limits, container replacement and the served response.
+- [ ] **FZ-11** · Read generated descriptions, restart counts and health check intervals back from the application API. Check the values and their types.
+- [ ] **FZ-12** · Clear a description with an empty string and null. Save zero and false over nonzero and true settings.
+- [ ] **FZ-13** · Use two API clients for the seeded owner to edit different application fields at the same time. Verify both edits survive.
+- [ ] **FZ-14** · Open an editor, delete the application in a second client, then submit the stale edit. Confirm the application stays deleted.
+- [ ] **FZ-15** · Submit an identical partial update three times. Verify the image tag, exposed port, health check path and restart count remain unchanged.
+- [ ] **FZ-16** · Edit PostgreSQL settings before first start. Reject an invalid health check interval and confirm the paired database rename did not persist.
+- [ ] **FZ-17** · Normalize tags with whitespace, duplicates and Unicode. Check repeated and invalid batch requests, then detach the tags.
 
 ### Dashboard and teams
 
