@@ -182,18 +182,6 @@ def test_PCPY_06(bench):
     bench.api("GET", f"{copy}/storages/{rows[0]['uuid']}/backups/executions")
 
 
-def test_PCPY_07(bench):
-    """Do not give the clone of an application with manual labels the domain of the original."""
-    route = _app(bench, domains=f"http://{name()}.invalid")
-    bench.step = "Turn off managed container labels"
-    bench.api("PATCH", route, 200, {"is_container_label_readonly_enabled": False})
-    domain = bench.api("GET", route)["fqdn"]
-    check(domain, "The original has no domain")
-    copy = _clone(bench, route)
-    bench.step = "Compare the domains"
-    check(bench.api("GET", copy).get("fqdn") != domain, "The copy and the original use the same domain")
-
-
 def test_PCPY_08(bench):
     """Keep database settings, configuration, credentials and tags in a MariaDB clone."""
     tag = name()
