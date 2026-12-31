@@ -90,6 +90,8 @@ class Bench:
     def api(self, method, path, status=200, data=None, *, bearer=None):
         headers = {} if bearer is None else {"Authorization": "Bearer " + bearer}
         response = self.http.request(method, path, json=data, headers=headers)
+        if response.status_code >= 500 and re.search(r"database is locked|SQLITE_BUSY", response.text, re.I):
+            raise CheckFailed(f"Database lock during {method} {path.split('/')[0]}")
         check(response.status_code == status,
               f"{method} {path.split('/')[0]} expected HTTP {status}, got {response.status_code}")
         if path == "version":

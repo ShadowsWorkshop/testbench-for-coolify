@@ -29,15 +29,19 @@ class WorkflowTests(unittest.TestCase):
 
     def test_matrix(self):
         jobs = select({})["include"]
-        self.assertEqual(len(jobs), 10)
-        self.assertEqual(sum(len(j["cases"]) for j in jobs), 28)
-        for cluster in ("compose", "databases", "services"):
+        self.assertEqual(len(jobs), 12)
+        self.assertEqual(sum(len(j["cases"]) for j in jobs), 36)
+        for cluster in ("compose", "databases", "services", "runtime"):
             group = select({"cluster": cluster})["include"]
             self.assertEqual([j["database"] for j in group], ["postgres", "sqlite"])
             self.assertEqual(group[0]["cases"], group[1]["cases"])
         smoke = select({"suite": "smoke"})["include"]
         self.assertEqual(len(smoke), 4)
         self.assertEqual(sum(len(j["cases"]) for j in smoke), 6)
+        self.assertTrue(all(j["browser"] for j in smoke))
+        runtime = select({"cluster": "runtime"})["include"][0]
+        self.assertEqual(runtime["cases"], ["GO-04", "GO-03"])
+        self.assertTrue(runtime["browser"])
         one = select(dict(database="sqlite", test_id="DEP-01"))
         self.assertEqual(one["include"], [dict(database="sqlite", cluster="deployment",
                                                cases=["DEP-01"], browser=True)])
