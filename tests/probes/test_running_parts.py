@@ -515,3 +515,19 @@ def test_PRPT_16(bench):
     saved = bench.api("GET", part)
     check(cache["Config"]["Image"] == REDIS and not saved.get("human_name") and not saved.get("description"),
           "A replaced database image or cleared field remained")
+
+
+def test_PRPT_17(bench):
+    """Do not run a scheduled task in another container when its own container is stopped."""
+    route, (web, worker) = service(bench, "services:\n" + _web("web", name()) + _web("worker", name()),
+                                   "web", "worker")
+    _status(bench, _part(bench, route, "web"), "running")
+    task = _task(bench, route, "touch /tmp/worker-only", container="worker")
+    _stop(bench, _part(bench, route, "worker"), worker["Name"].lstrip("/"))
+    bench.step = "Run the worker task while only the web container runs"
+    bench.api("POST", task + "/execute", 200, {})
+    wait(lambda: any(row["status"] not in ("queued", "pending", "running") for row in _executions(bench, task)),
+         "a finished task execution", 90)
+    bench.step = "Check that the web container did not run the worker task"
+    check(docker("exec", web["Id"], "sh", "-c", "test -e /tmp/worker-only && echo yes || true") != "yes",
+          "The worker task ran in the web container")
