@@ -1,4 +1,5 @@
 import secrets
+import subprocess
 from urllib.parse import urlsplit
 
 import httpx
@@ -13,41 +14,78 @@ def _caddy_image(image):
     return repository in ("caddy", "caddy-docker-proxy")
 
 
-def _start_caddy(bench):
-    route = "servers/" + host(bench) + "/proxy"
-    bench.step = "Read the saved proxy type"
-    saved = bench.api("GET", route)
-    row = inspect("coolify-proxy")
-    is_caddy = (saved.get("proxy_type") or "").upper() == "CADDY"
-    if is_caddy and row and row["State"]["Running"] and _caddy_image(row["Config"]["Image"]):
-        return
+def _compose_check(*args):
+    try:
+        return subprocess.run(
+            ["sudo", "-n", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=5,
+        ).returncode
+    except (OSError, subprocess.TimeoutExpired):
+        return None
 
-    bench.step = "Start Caddy through the server proxy API"
-    if is_caddy:
-        bench.api("POST", route + "/restart", 200, {})
-    else:
-        bench.api("PATCH", route, 200, {"proxy_type": "CADDY"})
+
+def _compose_status(path):
+    exists = _compose_check("test", "-f", path)
+    if exists != 0:
+        return "missing" if exists == 1 else "unavailable"
+    images = []
+    for kind, repository in (("traefik", "traefik"), ("caddy", "caddy(-docker-proxy)?")):
+        pattern = rf"""^[[:space:]]*image:[[:space:]]*['"]?([^[:space:]'"]+/)?{repository}([:@[:space:]'"]|$)"""
+        if _compose_check("grep", "-Eq", pattern, path) == 0:
+            images.append(kind)
+    result = _compose_check("docker", "compose", "-f", path, "config", "-q")
+    config = "unavailable" if result is None else "accepted" if result == 0 else "rejected"
+    return f"present, image {', '.join(images) or 'unknown'}, config {config}"
+
+
+def _proxy_status(bench, route):
+    try:
+        response = bench.api("GET", route)
+    except (CheckFailed, httpx.HTTPError, ValueError):
+        return "unavailable"
+    status = response.get("status") if isinstance(response, dict) else None
+    if status in ("created", "starting", "running", "restarting", "stopping", "stopped", "exited", "error"):
+        return status
+    return "unset" if status is None else "unknown"
+
+
+def _start_caddy(bench):
+    bench.step = "Check the Caddy startup prerequisite"
+    check(not getattr(bench, "caddy_start_failed", False), "Caddy did not start in an earlier case")
+    route = None
 
     def started():
         row = inspect("coolify-proxy")
         return row and _caddy_image(row["Config"]["Image"]) and row["State"]["Running"]
 
-    bench.step = "Wait for the Caddy proxy container"
+    reason = "Could not read the initial proxy state"
     try:
+        route = "servers/" + host(bench) + "/proxy"
+        bench.step = "Read the saved proxy type"
+        saved = bench.api("GET", route)
+        is_caddy = (saved.get("proxy_type") or "").upper() == "CADDY"
+        if is_caddy and started():
+            return
+
+        bench.step = "Start Caddy through the server proxy API"
+        reason = "The Caddy start request failed"
+        if is_caddy:
+            bench.api("POST", route + "/restart", 200, {})
+        else:
+            bench.api("PATCH", route, 200, {"proxy_type": "CADDY"})
+
+        bench.step = "Wait for the Caddy proxy container"
+        reason = "The Caddy proxy container did not start"
         wait(started, "a running Caddy proxy container", 180)
-    except CheckFailed:
-        row = inspect("coolify-proxy")
-        if row and _caddy_image(row["Config"]["Image"]):
-            if row["State"]["Status"] == "created":
-                raise CheckFailed("The Caddy proxy container was created but never started") from None
-            code = int(row["State"]["ExitCode"])
-            raise CheckFailed(f"The Caddy proxy container stopped with exit code {code}") from None
-        images = docker("image", "ls", "--format", "{{.Repository}}").splitlines()
-        if not any(_caddy_image(image) for image in images):
-            raise CheckFailed("The Caddy proxy image is missing") from None
-        if row:
-            raise CheckFailed("The old proxy container still exists instead of Caddy") from None
-        raise CheckFailed("The Caddy proxy image exists but its container was not created") from None
+    except (CheckFailed, httpx.HTTPError, OSError, subprocess.SubprocessError, ValueError):
+        bench.caddy_start_failed = True
+        status = _proxy_status(bench, route) if route else "unavailable"
+        base = "/data/coolify/proxy"
+        caddy = _compose_status(base + "/caddy/docker-compose.yml")
+        proxy = _compose_status(base + "/docker-compose.yml")
+        raise CheckFailed(
+            f"{reason}. API status {status}. Caddy subdirectory Compose {caddy}. Proxy root Compose {proxy}."
+        ) from None
 
 
 def _host():
