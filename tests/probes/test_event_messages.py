@@ -61,7 +61,8 @@ def check_url(value, path):
 
 
 def special_name():
-    return 'Café "blue" & <notes> ' + name()
+    # Coolify removes HTML tags from saved names (HasSafeStringAttribute.php:12).
+    return 'Café "blue" & notes ' + name()
 
 
 def wait_for_deployment(bench, uuid, expected="finished"):
