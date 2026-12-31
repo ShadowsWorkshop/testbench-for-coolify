@@ -87,6 +87,7 @@ KNOWN = {
     "PRDB-06": (13174, ALL, "Expected a Redis reply on the public port within 30s. Still unavailable"),
     "PRDB-07": (13175, ALL, "Redis does not use the password of the custom configuration"),
     "PRDB-10": (13176, ALL, "Coolify accepted the restart, but found the old container after 60s. Its record has a skipped start"),
+    "PRUP-11": (13179, ALL, "Cleanup removed the second application's retained image"),
     "PRSV-02": (13164, ALL, "Expected the label com.example.enabled to be true"),
     "PRSV-03": (13165, ALL, "Expected PROBE_WORD to keep its saved literal dollar sign"),
     "PRSV-04": (13166, ALL, "Expected PROBE_UNSET to stay unset"),
