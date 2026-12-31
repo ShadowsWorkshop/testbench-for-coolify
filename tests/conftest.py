@@ -1,13 +1,12 @@
 import json
 import os
-import re
 import time
 from pathlib import Path
 
 import pytest
 from playwright.sync_api import sync_playwright
 
-from .bench import BASE, EMAIL, Bench, CheckFailed
+from .bench import BASE, EMAIL, Bench, CheckFailed, check, open_screen
 
 OUT = Path("results")
 records = {}
@@ -50,7 +49,7 @@ def browser(instance):
 
 @pytest.fixture
 def page(bench, browser, request):
-    bench.step = "Sign in and open dashboard"
+    bench.step = "Open browser context"
     context = browser.new_context(base_url=BASE)
     request.node.page = tab = context.new_page()
     tab.set_default_timeout(15000)
@@ -68,21 +67,45 @@ def page(bench, browser, request):
     tab.on("response", lambda r: events.append([round(time.monotonic() - started, 2),
                                                r.request.resource_type, r.status]))
     try:
+        bench.step = "Load login form"
         tab.goto("/login")
+        bench.step = "Fill seeded account login form"
         if bench.php:
             form = tab.locator('form[action="/login"]')
             form.locator('input[name="email"]').fill(EMAIL)
             form.locator('input[name="password"]').fill(os.environ["BENCH_PASSWORD"])
-            form.locator('button[type="submit"]').click()
+            submit = form.locator('button[type="submit"]')
         else:
             tab.get_by_label("Email", exact=True).fill(EMAIL)
             tab.get_by_label("Password", exact=True).fill(os.environ["BENCH_PASSWORD"])
-            tab.get_by_role("button", name="Login", exact=True).click()
-        tab.wait_for_url(re.compile(r"/(?:onboarding)?$"))
-        if tab.url.endswith("/onboarding"):
-            tab.get_by_role("button", name="Skip setup").click()
+            submit = tab.get_by_role("button", name="Login", exact=True)
+        bench.step = "Submit login and wait for the server response"
+        with tab.expect_response(lambda r: r.url == BASE + "/login" and r.request.method == "POST") as login:
+            submit.click()
+        check(login.value.status in (302, 303), f"Login returned HTTP {login.value.status}")
+
+        # Both the guest and onboarding layouts also have a main element.
+        shell = tab.locator("main.app-main")
+        skip = tab.get_by_role("button", name="Skip setup", exact=True)
+        landing = shell.or_(skip).first
+        bench.step = "Wait for dashboard or first-run setup"
+        landing.wait_for()
+        if bench.php and shell.is_visible():
+            # A fresh PHP team can be sent to onboarding on its first protected page.
+            bench.step = "Check first protected navigation after PHP login"
+            tab.goto("/projects")
+            landing.wait_for()
+        if skip.is_visible():
+            bench.step = "Skip first-run setup and verify dashboard"
+            skip.click()
+            shell.wait_for()
             tab.wait_for_url(BASE + "/")
-        tab.get_by_role("main").wait_for()
+        bench.step = "Confirm access to the signed-in application"
+        if bench.php and tab.url != BASE + "/projects":
+            open_screen(tab, "/projects")
+        elif not bench.php:
+            tab.wait_for_url(BASE + "/")
+        shell.wait_for()
         yield tab
     finally:
         context.close()
