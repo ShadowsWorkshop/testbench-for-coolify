@@ -6,19 +6,22 @@ import os
 import tempfile
 import unittest
 from base64 import b64decode
+from collections import Counter
 from contextlib import chdir, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 from hunt import HUNTS, TRIALS, sequence, shortest
 from known import ALL, GO, KNOWN, known_issue
-from plan import BROWSER, GENERATED, PHP_CASES, PHP_VERSION, main, previous_digest, resolve, select
+from plan import BROWSER, GENERATED, PHP_CASES, PHP_VERSION, SMALL, main, previous_digest, resolve, select
 from probes import PROBES, find
 from report import DESCRIPTIONS, evaluate, main as report_main
 
 DIGEST = "sha256:" + "a" * 64
 PHP_DIGEST = "sha256:" + "b" * 64
-PROBE_SHARDS = len({shard for shard, _ in PROBES.values()})
+_SIZES = Counter(shard for shard, _ in PROBES.values())
+_SMALL = {shard for shard, size in _SIZES.items() if size < SMALL and not shard.startswith("probe-page")}
+PROBE_SHARDS = len(_SIZES) - len(_SMALL) + bool(_SMALL)
 
 
 class WorkflowTests(unittest.TestCase):

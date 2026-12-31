@@ -31,6 +31,7 @@ PHP_CASES = ["CORE-03", "CORE-05", "GO-07", "FZ-01", "FZ-02", "FZ-03", "UI-08", 
 BROWSER = {"CORE-01", "CORE-02", "CORE-04", "UI-01", "UI-07", "UI-08", "APP-01",
            "DEP-01", "DEP-02", "DEP-03", "SVC-01", "GO-01", "GO-03", "INF-03", "FZ-07"}
 DIGEST = r"sha256:[a-f0-9]{64}"
+SMALL = 5
 
 
 def select(inputs):
@@ -76,10 +77,16 @@ def select(inputs):
             jobs.insert(0, dict(database="postgres", cluster="php", cases=shared,
                                 browser=not BROWSER.isdisjoint(shared)))
     if cluster in ("all", "hunt", "php") and (case or suite == "hunt" or cluster == "hunt"):
-        for domain in sorted({value[0] for value in GENERATED.values()}):
-            ids = [key for key, (kind, _) in GENERATED.items() if kind == domain and (not case or case & {key, kind.upper()})]
-            if not ids:
-                continue
+        shards = {}
+        for key, (kind, _) in GENERATED.items():
+            if not case or case & {key, kind.upper()}:
+                shards.setdefault(kind, []).append(key)
+        if not case:
+            # GitHub allows 256 jobs in one matrix, so the very small probe files share a job in a run of all probes.
+            for kind in sorted(shards):
+                if kind.startswith("probe-") and not kind.startswith("probe-page") and len(shards[kind]) < SMALL:
+                    shards.setdefault("probe-small", []).extend(shards.pop(kind))
+        for domain, ids in sorted(shards.items()):
             if cluster != "php":
                 for db in ("postgres", "sqlite"):
                     if database in ("both", db):
