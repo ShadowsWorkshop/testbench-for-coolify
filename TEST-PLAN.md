@@ -59,6 +59,12 @@ Run the [case catalog](ci/hunt.py) through the [hunt runner](tests/test_hunt.py)
 - H-37, H-38, H-49 and H-50 saved blank project and environment names on all three profiles. GET confirmed the change for both an empty string and three spaces. The tests stopped before the tab input.
 - H-57 saved the first edit in all 18 rejected batches. All corrected retries passed.
 
+[Hunt #28](https://github.com/ShadowsWorkshop/testbench-for-coolify/actions/runs/52932944970) added the Docker cases on the same versions. It passed 313 checks and failed 25. The 14 failures from hunt #26 returned.
+
+- H-61 saved image tag `0` as `latest` on all three profiles. APP-11 stopped at the same check on both Go databases, before its first deployment.
+- H-69 ignored a lowercase `expose` instruction and saved port 80 on all three profiles. The mixed-case forms did not run.
+- H-70 expected the port of the last build stage. Coolify documents the first `EXPOSE` port, so the case now expects that.
+
 - [x] **H-01 through H-09** · Round-trip project names and descriptions, reject invalid lengths and preserve concurrent edits.
 - [x] **H-10 through H-12** · Check normalized environment names and exact duplicates.
 - [ ] **H-13 and H-14** · Reject case-only and slash-normalized duplicates with HTTP 409.
@@ -74,10 +80,13 @@ Run the [case catalog](ci/hunt.py) through the [hunt runner](tests/test_hunt.py)
 - [x] **H-51 through H-54** · Check variable comments and build and runtime flags in production and preview. Test clearing a comment, a literal zero and the 256-character limit.
 - [x] **H-55 through H-58** · Repeat and reverse batches, reject the first or last edit and verify the corrected retry. Record how often the first item persisted when the second failed.
 - [x] **H-59 and H-60** · Save a comment and a build flag concurrently. Check that spaces around a duplicate key cannot create a second variable.
-- [ ] **H-61 through H-66** · Create Docker image applications with numeric tags, pasted references, a registry port, multiple exposed ports, and tags or ports at and beyond the limits.
-- [ ] **H-67 through H-70** · Check default, explicit and inferred Dockerfile ports. Compare mixed-case instructions and separate build and runtime stages.
-- [ ] **H-71 and H-72** · Check Dockerfile encoding and stage name validation. Read back the selected target.
-- [ ] **H-73 through H-76** · Edit repositories, tags and port lists. Check that rejected edits leave the old settings intact and concurrent edits both persist.
+- [ ] **H-61** · Create Docker image applications with numeric tags, including a literal zero.
+- [x] **H-62 through H-66** · Create Docker image applications with pasted references, a registry port, multiple exposed ports, and tags or ports at and beyond the limits.
+- [x] **H-67 and H-68** · Check default, explicit and inferred Dockerfile ports.
+- [ ] **H-69** · Compare uppercase, lowercase and mixed-case `EXPOSE` instructions.
+- [ ] **H-70** · Use the first `EXPOSE` port when the build and runtime stages differ.
+- [x] **H-71 and H-72** · Check Dockerfile encoding and stage name validation. Read back the selected target.
+- [x] **H-73 through H-76** · Edit repositories, tags and port lists. Check that rejected edits leave the old settings intact and concurrent edits both persist.
 
 ### Generated workflows
 
@@ -123,7 +132,7 @@ Run [the fuzz cluster](tests/test_fuzz.py) with the same seed on both profiles. 
 - [ ] **APP-07** · Deploy two tagged applications together. Check both markers and confirm an untagged application keeps its previous revision.
 - [x] **APP-08** · Set a shared variable for a project and reference it from one environment. Change the value, redeploy and check expansion. Confirm another project's value is unchanged.
 - [x] **APP-09** · Run a scheduled task on demand. Check its execution record, completion state and exactly one observable effect in the test workload.
-- [ ] **APP-10** · Build a non-final Dockerfile stage. Clear the target and redeploy. Verify the HTTP marker for each stage.
+- [x] **APP-10** · Build a non-final Dockerfile stage. Clear the target and redeploy. Verify the HTTP marker for each stage.
 - [ ] **APP-11** · Deploy the local image with tag `0`. Switch to tag `1` and verify the HTTP marker changes.
 
 ### Go workers and persistence
