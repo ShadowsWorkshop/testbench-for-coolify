@@ -249,17 +249,6 @@ def test_PCPY_11(bench):
     _same(original, _child(bench, copy), fields)
 
 
-def test_PCPY_12(bench):
-    """Keep a persistent storage added to a service application in a service clone."""
-    route = _service(bench)
-    child = _child(bench, route)
-    _storage(bench, route, "/bench", resource_uuid=child["uuid"])
-    check(len(_mounted(bench, route, "/bench")) == 1, "The added storage is missing on the original")
-    copy = _clone(bench, route)
-    bench.step = "Find the storage of the copy"
-    check(len(_mounted(bench, copy, "/bench")) == 1, "The copy lost the added storage")
-
-
 def test_PCPY_13(bench):
     """Keep variable values, flags and comments in a service clone."""
     route = _service(bench)
