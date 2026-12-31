@@ -5,7 +5,7 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import chdir
+from contextlib import chdir, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -122,7 +122,9 @@ class WorkflowTests(unittest.TestCase):
                 (folder / "cases.json").write_text(json.dumps([dict(id=case, status="passed", seconds=1)]))
                 if suite:
                     (folder / f"{case}.jsonl").write_text('{"step":1}\n')
-                self.assertEqual(report_main(), 0)
+                with redirect_stdout(io.StringIO()) as log:
+                    self.assertEqual(report_main(), 0)
+                self.assertEqual(log.getvalue(), "SUMMARY: 1 passed, 0 failed, 0 blocked\n")
                 summary = Path("summary").read_text()
                 self.assertIn(DESCRIPTIONS[case], summary)
                 if suite:
@@ -131,6 +133,31 @@ class WorkflowTests(unittest.TestCase):
                     self.assertNotIn("fuzz seed", summary)
                 self.assertIn("complete=true", Path("output").read_text())
                 self.assertEqual(json.loads(Path("checked.json").read_text())["outcome"], "Passed")
+
+    def test_report_logs_failures_before_missing_results(self):
+        matrix = select(dict(test_id="DEP-02"))
+        env = {
+            "MATRIX": json.dumps(matrix), "DIGEST": DIGEST, "GITHUB_RUN_ID": "42",
+            "GITHUB_SHA": "abc", "GITHUB_REPOSITORY": "fixture/test",
+            "GITHUB_SERVER_URL": "https://example.invalid", "GITHUB_STEP_SUMMARY": "summary",
+            "GITHUB_OUTPUT": "output",
+        }
+        with (tempfile.TemporaryDirectory() as tmp, chdir(tmp), patch.dict(os.environ, env),
+              redirect_stdout(io.StringIO()) as log):
+            # PostgreSQL's artifact is missing. SQLite recorded an assertion failure.
+            folder = Path("shards/results-sqlite-deployment")
+            folder.mkdir(parents=True)
+            meta = dict(database="sqlite", cluster="deployment", digest=DIGEST, elapsed=1)
+            (folder / "job.json").write_text(json.dumps(meta))
+            row = dict(id="DEP-02", status="failed", seconds=1, detail="expected 200,\r\ngot 502")
+            (folder / "cases.json").write_text(json.dumps([row]))
+            self.assertEqual(report_main(), 1)
+            self.assertEqual(log.getvalue().splitlines(), [
+                "SUMMARY: 0 passed, 1 failed, 1 blocked",
+                "SUMMARY: FAILED DEP-02 sqlite/deployment: expected 200, got 502",
+                "SUMMARY: BLOCKED DEP-02 postgres/deployment: Missing or invalid results",
+            ])
+            self.assertFalse(Path("checked.json").exists())
 
     def test_failed_case_and_incomplete_shard(self):
         matrix = select({})
@@ -147,18 +174,23 @@ class WorkflowTests(unittest.TestCase):
                         (folder / f"{case}.jsonl").write_text('{"step":1}\n')
                 path = folder / "cases.json"
                 path.write_text(json.dumps(rows))
-            complete, passed, table = evaluate(matrix, root, DIGEST)
+            complete, passed, table, summary = evaluate(matrix, root, DIGEST)
             self.assertTrue(complete and passed)
+            self.assertEqual(summary, ["78 passed, 0 failed, 0 blocked"])
             trace = root / "results-sqlite-fuzz" / "FZ-01.jsonl"
             trace.write_text('{"step":2}\n')
-            self.assertEqual(evaluate(matrix, root, DIGEST)[:2], (False, False))
+            complete, passed, _, summary = evaluate(matrix, root, DIGEST)
+            self.assertFalse(complete or passed)
+            self.assertIn("INCOMPLETE FZ-01 has empty or different inputs across profiles", summary)
             trace.write_text('{"step":1}\n')
             self.assertIn(f"| recovery | GO-05 | {DESCRIPTIONS['GO-05']} | — | passed (1.0s) |", table)
             rows[0].update(status="failed", detail="known failure")
             path.write_text(json.dumps(rows))
-            complete, passed, table = evaluate(matrix, root, DIGEST)
+            complete, passed, table, summary = evaluate(matrix, root, DIGEST)
             self.assertTrue(complete)
             self.assertFalse(passed)
+            self.assertEqual(summary, ["77 passed, 1 failed, 0 blocked",
+                                       "FAILED GO-06 sqlite/recovery: known failure"])
             self.assertIn("known failure", table)
             for invalid in [rows[:-1], rows + rows[:1], [dict(r, status="blocked") for r in rows]]:
                 path.write_text(json.dumps(invalid))

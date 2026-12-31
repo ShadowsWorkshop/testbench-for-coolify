@@ -139,6 +139,7 @@ jobs:
           pattern: results-*
           path: shards
       - name: Compare results
+        if: always()
         id: report
         env:
           MATRIX: ${{ needs.plan.outputs.matrix }}

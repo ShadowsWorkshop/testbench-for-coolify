@@ -53,6 +53,10 @@ def evaluate(matrix, shards, digest):
     rows = {}
     traces = {}
     notes = []
+    counts = {"passed": 0, "failed": 0, "blocked": 0}
+    failures = []
+    blocked = []
+    issues = []
     expected = set()
     for job in matrix["include"]:
         db, cluster = job["database"], job["cluster"]
@@ -75,33 +79,46 @@ def evaluate(matrix, shards, digest):
                     case = record["id"]
                     trace = (folder / f"{case}.jsonl").read_bytes()
                     if not trace or traces.setdefault(case, trace) != trace:
-                        notes.append(f"- **{case}** has empty or different inputs across profiles")
+                        issues.append(f"{case} has empty or different inputs across profiles")
                         complete = passed = False
         except (OSError, KeyError, ValueError, TypeError):
             notes.append(f"- **{db} / {cluster}** has missing or invalid results")
-            records = [dict(id=case, status="blocked", seconds=0) for case in cases]
+            records = [dict(id=case, status="blocked", seconds=0, detail="Missing or invalid results")
+                       for case in cases]
         for record in records:
             case = record["id"]
             status = record["status"]
+            counts[status] += 1
             complete &= status != "blocked"
             passed &= status == "passed"
             rows.setdefault((cluster, case), {})[db] = f"{status} ({float(record['seconds']):.1f}s)"
-            if record.get("detail"):
-                notes.append(f"- **{db} / {case}** {record['detail']}")
+            if status != "passed":
+                detail = " ".join(str(record.get("detail") or "No details recorded").split())
+                notes.append(f"- **{db} / {case}** {detail}")
+                # Keep the error at the end of a long step description.
+                short = detail if len(detail) <= 160 else "..." + detail[-157:]
+                target = failures if status == "failed" else blocked
+                target.append(f"{status.upper()} {case} {db}/{cluster}: {short}")
     if any(p.name not in expected for p in shards.glob("results-*")):
-        notes.append("- Unexpected shard artifact")
+        issues.append("Unexpected shard artifact")
         complete = passed = False
+    notes.extend(f"- {issue}" for issue in issues)
     lines = ["| Cluster | Case | What we check | PostgreSQL | SQLite |", "| --- | --- | --- | --- | --- |"]
     for (group, case), states in rows.items():
         lines.append(f"| {group} | {case} | {DESCRIPTIONS[case]} | "
                      f"{states.get('postgres', '—')} | {states.get('sqlite', '—')} |")
-    return complete, passed, "\n".join(lines + [""] + notes)
+    # Put counts and failed assertions first in the watcher's limited log excerpt.
+    totals = ", ".join(f"{count} {status}" for status, count in counts.items())
+    summary = [totals, *failures, *(f"INCOMPLETE {issue}" for issue in issues), *blocked]
+    return complete, passed, "\n".join(lines + [""] + notes), summary
 
 
 def main():
     digest = os.environ["DIGEST"]
     matrix = json.loads(os.environ["MATRIX"])
-    complete, passed, table = evaluate(matrix, Path("shards"), digest)
+    complete, passed, table, summary = evaluate(matrix, Path("shards"), digest)
+    for line in summary:
+        print(f"SUMMARY: {line}")
     outcome = "Passed" if passed else "Failed" if complete else "Incomplete"
     run = os.environ["GITHUB_RUN_ID"]
     url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run}"
