@@ -100,6 +100,7 @@ KNOWN = {
     "PRCP-01": (13183, ALL, "The service did not join the declared default network"),
     "PRCP-03": (13184, ALL, "Two distinct Compose volume keys share a Docker volume"),
     "PRCP-04": (13182, ALL, "The running container lost the inherited restart policy"),
+    "PRCP-05": (13187, ALL, "Expected a running container within 180s. Still unavailable"),
     "PRCP-06": (13169, ALL, "POST services expected HTTP 201, got 422 for docker_compose_raw"),
     "PRCP-08": (13185, ALL, "The selected volume lost its declared label"),
     "PRSV-02": (13164, ALL, "Expected the label com.example.enabled to be true"),
