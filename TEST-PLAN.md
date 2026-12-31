@@ -74,6 +74,10 @@ Run the [case catalog](ci/hunt.py) through the [hunt runner](tests/test_hunt.py)
 - [x] **H-51 through H-54** · Check variable comments and build and runtime flags in production and preview. Test clearing a comment, a literal zero and the 256-character limit.
 - [x] **H-55 through H-58** · Repeat and reverse batches, reject the first or last edit and verify the corrected retry. Record how often the first item persisted when the second failed.
 - [x] **H-59 and H-60** · Save a comment and a build flag concurrently. Check that spaces around a duplicate key cannot create a second variable.
+- [ ] **H-61 through H-66** · Create Docker image applications with numeric tags, pasted references, a registry port, multiple exposed ports, and tags or ports at and beyond the limits.
+- [ ] **H-67 through H-70** · Check default, explicit and inferred Dockerfile ports. Compare mixed-case instructions and separate build and runtime stages.
+- [ ] **H-71 and H-72** · Check Dockerfile encoding and stage name validation. Read back the selected target.
+- [ ] **H-73 through H-76** · Edit repositories, tags and port lists. Check that rejected edits leave the old settings intact and concurrent edits both persist.
 
 ### Generated workflows
 
@@ -119,6 +123,8 @@ Run [the fuzz cluster](tests/test_fuzz.py) with the same seed on both profiles. 
 - [ ] **APP-07** · Deploy two tagged applications together. Check both markers and confirm an untagged application keeps its previous revision.
 - [x] **APP-08** · Set a shared variable for a project and reference it from one environment. Change the value, redeploy and check expansion. Confirm another project's value is unchanged.
 - [x] **APP-09** · Run a scheduled task on demand. Check its execution record, completion state and exactly one observable effect in the test workload.
+- [ ] **APP-10** · Build a non-final Dockerfile stage. Clear the target and redeploy. Verify the HTTP marker for each stage.
+- [ ] **APP-11** · Deploy the local image with tag `0`. Switch to tag `1` and verify the HTTP marker changes.
 
 ### Go workers and persistence
 

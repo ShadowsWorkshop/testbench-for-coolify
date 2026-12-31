@@ -7,7 +7,7 @@ The [first milestone](TEST-PLAN.md#phase-1) uses one GitHub Actions workflow wit
 | Stage | Jobs | Output |
 | --- | --- | --- |
 | Plan | 1 | Immutable image reference, selected cases and expected shards |
-| Test | 4 smoke, 22 standard or full, 37 hunt, 15 hunt only | One result file per shard and diagnostics for failures |
+| Test | 4 smoke, 22 standard or full, 40 hunt, 18 hunt only | One result file per shard and diagnostics for failures |
 | Report | 1 | Actions summary, overall outcome and a record of completed scheduled checks |
 
 Use one workflow concurrency group for scheduled and manual runs. Keep the active run alive. Allow up to 20 concurrent test jobs with `fail-fast: false`. Other workflows and runner availability can affect queue time.
@@ -16,8 +16,8 @@ Use one workflow concurrency group for scheduled and manual runs. Keep the activ
 
 1. Check `ghcr.io/coollabsio/coolify:go` twice daily, at 00:17 and 12:17 UTC (`17 0,12 * * *`).
 2. Resolve the Go tag and PHP `4.8.0-rc.2.20261230.1` once each. Pin every job to the matching digest and record both digests in the report.
-3. Read the most recent completed scheduled check record from this workflow's default-branch artifacts. Compare its digest with the resolved digest. On a match, run the 15 hunt shards with the new run ID as the seed.
-4. If the digest changed or the record is missing or expired, run all 37 jobs in the `hunt` suite. Fail visibly if the registry cannot resolve the image.
+3. Read the most recent completed scheduled check record from this workflow's default-branch artifacts. Compare its digest with the resolved digest. On a match, run the 18 hunt shards with the new run ID as the seed.
+4. If the digest changed or the record is missing or expired, run all 40 jobs in the `hunt` suite. Fail visibly if the registry cannot resolve the image.
 5. Write a new record only when all planned cases have results. A completed run with assertion failures counts as tested and remains red. A cancelled run, setup failure, timeout with missing results or incomplete report must leave the image eligible for another check.
 
 The record contains the digest, testbench revision, run ID and outcome. The planner reads the digest from the artifact name. This design needs no repository writes. After a testbench-only change, use a manual run to test the same image again.
@@ -33,7 +33,7 @@ The default standard and full suites include PHP on PostgreSQL. An exact `H-` ID
 | `smoke` | Startup, sign-in and one working deployment | 3–5 minutes |
 | `standard` | Smoke plus routine regression cases | 10–15 minutes |
 | `full` | Standard with four rounds of generated inputs for variable-length cases | 20–30 minutes |
-| `hunt` | Standard plus 60 generated edit scenarios on three profiles | Under 5 minutes |
+| `hunt` | Standard plus 76 generated scenarios on three profiles | Under 5 minutes |
 
 These are planning targets. Measure before setting time limits.
 
@@ -59,11 +59,11 @@ Smoke selects only Core and Deployment. Each shard runs its cases in sequence. E
 
 The fuzz jobs run bounded stateful scenarios. A case-specific generator uses the workflow seed and the test ID. The report compares the synthetic input traces across all passing profiles for each case. The Go fuzz, Go hunt and PHP jobs set `API_RATE_LIMIT=2000` to accommodate the reads after each edit. All other jobs use Coolify’s default request limit.
 
-Each profile has five hunt shards covering projects, environments, applications, databases and application variables. The report regenerates the inputs and checks action order and completeness. It compares observations across passing profiles and flags the first differing trial and step per comparison. A successful diagnostic replay cannot clear a failed assertion.
+Each profile has six hunt shards covering projects, environments, application edits, Docker application creation, databases and application variables. The report regenerates the inputs and checks action order and completeness. It compares observations across passing profiles and flags the first differing trial and step per comparison. A successful diagnostic replay cannot clear a failed assertion.
 
 The runtime jobs isolate worker changes and the Coolify restart from other clusters. They check concurrent project changes, pause and resume the worker, resize a pool and retry a failed task. Tasks run on demand with automatic scheduling disabled. Each job restarts Coolify last and checks stored projects through the API and dashboard.
 
-The lifecycle jobs use two tags of the fixture image. Only the second adds a prefix to the HTTP response. The test keeps the runtime variable constant so it can detect the image change during rollback and restart. The storage case checks the volume name and destination in Docker, a saved file in a replacement container and the destination shown in the dashboard.
+The lifecycle jobs use fixture tags `0`, `1` and `2` with distinct HTTP responses. The tests keep the runtime variable constant to detect image changes during rollback, restart and tag edits. A separate multistage Dockerfile serves a different prefix for each target. The storage case checks the volume name and destination in Docker, a saved file in a replacement container and the destination shown in the dashboard.
 
 The applications jobs use a single server build slot for the cancellation case and restore the original limit afterwards. The variable case queues a pair of deployments in separate projects and checks each HTTP response.
 

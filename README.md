@@ -34,7 +34,7 @@ Keep the private identity outside the repository and Actions. A fork needs its o
 
 ## GitHub Actions workflow
 
-**Automatic runs** check the `go` tag at 00:17 and 12:17 UTC with a fresh seed. A new digest or a missing check record starts all 37 test jobs. A matching completed digest starts the 15 hunt jobs. A failed assertion counts as a completed check. Missing or blocked cases leave the run incomplete. Check records expire after 30 days.
+**Automatic runs** check the `go` tag at 00:17 and 12:17 UTC with a fresh seed. A new digest or a missing check record starts all 40 test jobs. A matching completed digest starts the 18 hunt jobs. A failed assertion counts as a completed check. Missing or blocked cases leave the run incomplete. Check records expire after 30 days.
 
 **Manual runs** start from **Actions → Functional tests → Run workflow**. The [workflow](.github/workflows/test.yml) always runs the selected checks, even for an unchanged image. Run titles show the suite or case ID, any selected cluster, the database selection and the run number.
 
@@ -51,9 +51,11 @@ For example, to reproduce a failed deployment on SQLite, select its recorded ima
 
 ## Hunt
 
-Select suite `hunt` and leave cluster set to `all` for 286 checks in 37 test jobs, with up to 20 running at once. Select cluster `hunt` alone to run the 180 generated checks in 15 jobs.
+Select suite `hunt` and leave cluster set to `all` for 338 checks in 40 test jobs, with up to 20 running at once. Select cluster `hunt` alone to run the 228 generated checks in 18 jobs.
 
-The [60 cases](ci/hunt.py) edit projects, environments, Docker image apps, application variables and PostgreSQL settings. Go on PostgreSQL, Go on SQLite and PHP on PostgreSQL receive the same inputs. Each case plans six trials with four actions on a fresh resource, for 4,320 actions across all profiles. A case stops at its first failure. The report counts attempted actions separately from diagnostic replays and flags differences in saved values, field types and validation results.
+The [76 cases](ci/hunt.py) cover projects, environments, Docker images, inline Dockerfiles, application variables and PostgreSQL settings. Go on PostgreSQL, Go on SQLite and PHP on PostgreSQL receive the same inputs. Each case plans six trials with four actions per trial, for 5,472 actions across all profiles. A case stops at its first failure. The report counts attempted actions separately from diagnostic replays and flags differences in saved values, field types and validation results.
+
+H-61 through H-72 create stopped applications. They check image references, tag lengths, port lists, Dockerfile encoding, build targets and port inference. H-73 through H-76 edit existing image applications. For live tests on both Go databases, select `lifecycle`. APP-10 switches Dockerfile stages and APP-11 switches image tags from `0` to `1`. Both check the HTTP response after each deployment.
 
 H-57 reports how often a valid first edit persisted when a second edit failed validation. It checks the rejected item, compares results across profiles and verifies the corrected retry. Variable diagnostics include generated comments and flags only.
 
@@ -63,7 +65,7 @@ Open the matching artifact, such as `results-sqlite-hunt-environment` or `result
 
 ## First run
 
-Select `smoke` and leave the other inputs at their defaults. This runs sign-in, the project round trip and one deployment on both databases. Select `standard` for 106 checks. Both Go profiles run 48 shared cases. SQLite also runs two recovery cases. PHP repeats six API cases, a project edit and a deployment on PostgreSQL. The `full` suite uses the same case IDs and increases the number of generated edits.
+Select `smoke` and leave the other inputs at their defaults. This runs sign-in, the project round trip and one deployment on both databases. Select `standard` for 110 checks. Both Go profiles run 50 shared cases. SQLite also runs two recovery cases. PHP repeats six API cases, a project edit and a deployment on PostgreSQL. The `full` suite uses the same case IDs and increases the number of generated edits.
 
 Smoke uses four Go jobs. Standard and full use 22 test jobs with up to 20 running at once. Each runner installs tools, starts a fresh production instance and prepares fixtures in parallel. The setup log shows the time for each task.
 
