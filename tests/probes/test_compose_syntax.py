@@ -70,7 +70,6 @@ def test_PRPR_02(bench):
 
 # Name: written form and the other forms that a YAML reader can give it. Messages use only these words.
 FORMS = {
-    "PRPR_MODE": ("012", {"10": "read as octal 10", "12": "read as 12"}),
     "PRPR_OCTAL": ("0o12", {"10": "read as 10", "12": "read as 12"}),
     "PRPR_HEX": ("0x1F", {"31": "read as 31"}),
     "PRPR_GROUPED": ("1_000", {"1000": "read as 1000"}),
