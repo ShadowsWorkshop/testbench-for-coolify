@@ -400,21 +400,20 @@ volumes:
         docker("stop", container)
         protected.append((kind, container, volume, network, mount, marker))
 
-    bench.step = "Create unused containers, a volume and a network as controls"
+    bench.step = "Create unused containers and a volume as controls"
     external, disposable = "prup-external-" + name(), "prup-disposable-" + name()
     docker("create", "--name", external, IMAGE)
     docker("create", "--name", disposable, "--label", "coolify.managed=true", IMAGE)
-    unused_volume, unused_network = "prup-unused-" + name(), "prup-unused-" + name()
+    unused_volume = "prup-unused-" + name()
     docker("volume", "create", unused_volume)
-    docker("network", "create", unused_network)
     original = bench.api("GET", cleanup)
     bench.api("PATCH", cleanup, 200, {"disable_application_image_retention": False})
     try:
-        _cleanup(bench, cleanup, delete_unused_volumes=True, delete_unused_networks=True)
+        # Docker counts the network of a stopped container as unused. PRUP-09 covers that option.
+        _cleanup(bench, cleanup, delete_unused_volumes=True, delete_unused_networks=False)
         bench.step = "Compare the successful execution with actual removals"
         check(inspect(disposable) is None, "The unused managed container survived cleanup")
         check(not _exists("volume", unused_volume), "The unused named volume survived cleanup")
-        check(not _exists("network", unused_network), "The unused network survived cleanup")
         check(inspect(external) is not None, "Cleanup removed a container Coolify did not create")
         check(_exists("image", rollback), "Cleanup removed the retained rollback image")
 
