@@ -68,32 +68,43 @@ def evaluate(matrix, shards, digest):
         label = f"{cluster}-{job['shard']}" if "shard" in job else cluster
         folder = shards / f"results-{db}-{label}"
         expected.add(folder.name)
+        # A single downloaded artifact can be unpacked directly into the target.
+        if len(matrix["include"]) == 1 and not folder.exists() and (shards / "job.json").is_file():
+            folder = shards
         cases = job["cases"]
+        problem = "missing or unreadable job.json"
         try:
             meta = json.loads((folder / "job.json").read_text())
+            problem = "invalid job identity or timing"
             image = job["php_digest"] if cluster == "php" else digest
             if (meta["database"], meta["cluster"], meta["digest"]) != (db, cluster, image):
                 raise ValueError("Shard identity mismatch")
             notes.append(f"- {db} / {label} took {int(meta['elapsed'])}s")
+            problem = "missing or unreadable cases.json"
             records = json.loads((folder / "cases.json").read_text())
-            if sorted(r["id"] for r in records) != sorted(cases):
-                raise ValueError("Missing, duplicate or unexpected IDs")
-            for record in records:
+            problem = "duplicate or unexpected case IDs"
+            by_id = {r["id"]: r for r in records}
+            if len(by_id) != len(records) or not by_id.keys() <= set(cases):
+                raise ValueError(problem)
+        except (OSError, KeyError, ValueError, TypeError):
+            issues.append(f"{db}/{label} {problem}")
+            by_id = {}
+        for case in cases:
+            try:
+                record = by_id[case]
                 if record["status"] not in ("passed", "failed", "blocked"):
                     raise ValueError("Bad result")
                 float(record["seconds"])
-                if record["id"].startswith("FZ-") and record["status"] == "passed":
-                    case = record["id"]
+            except (KeyError, ValueError, TypeError):
+                record = dict(status="blocked", seconds=0, detail="Missing or invalid results")
+            if case.startswith("FZ-") and record["status"] == "passed":
+                try:
                     trace = (folder / f"{case}.jsonl").read_bytes()
-                    if not trace or traces.setdefault(case, trace) != trace:
-                        issues.append(f"{case} has empty or different inputs across profiles")
-                        complete = passed = False
-        except (OSError, KeyError, ValueError, TypeError):
-            notes.append(f"- **{db} / {label}** has missing or invalid results")
-            records = [dict(id=case, status="blocked", seconds=0, detail="Missing or invalid results")
-                       for case in cases]
-        for record in records:
-            case = record["id"]
+                except OSError:
+                    trace = b""
+                if not trace or traces.setdefault(case, trace) != trace:
+                    issues.append(f"{case} has empty or different inputs across profiles")
+                    complete = passed = False
             status = record["status"]
             counts[status] += 1
             complete &= status != "blocked"

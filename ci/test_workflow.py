@@ -198,9 +198,30 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(log.getvalue().splitlines(), [
                 "SUMMARY: 0 passed, 1 failed, 1 blocked",
                 "SUMMARY: FAILED DEP-02 sqlite/deployment: expected 200, got 502",
+                "SUMMARY: INCOMPLETE postgres/deployment missing or unreadable job.json",
                 "SUMMARY: BLOCKED DEP-02 postgres/deployment: Missing or invalid results",
             ])
             self.assertFalse(Path("checked.json").exists())
+
+    def test_single_flat_artifact(self):
+        matrix = select(dict(cluster="php", test_id="UI-08"))
+        job, = matrix["include"]
+        job["php_digest"] = PHP_DIGEST
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "job.json").write_text(json.dumps(dict(job, digest=PHP_DIGEST, elapsed=1)))
+            row = dict(id="UI-08", status="failed", seconds=1, detail="Reset failed")
+            (root / "cases.json").write_text(json.dumps([row]))
+            complete, passed, _, summary = evaluate(matrix, root, PHP_DIGEST)
+            self.assertTrue(complete)
+            self.assertFalse(passed)
+            self.assertIn("FAILED UI-08 postgres/php: Reset failed", summary)
+            job["cases"].append("DEP-01")
+            complete, passed, _, summary = evaluate(matrix, root, PHP_DIGEST)
+            self.assertFalse(complete or passed)
+            self.assertEqual(summary[0], "0 passed, 1 failed, 1 blocked")
+            job["php_digest"] = DIGEST
+            self.assertEqual(evaluate(matrix, root, PHP_DIGEST)[3][0], "0 passed, 0 failed, 2 blocked")
 
     def test_failed_case_and_incomplete_shard(self):
         matrix = select({})
