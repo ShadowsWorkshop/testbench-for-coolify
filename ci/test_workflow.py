@@ -270,6 +270,39 @@ class WorkflowTests(unittest.TestCase):
             observed.write_text(json.dumps(seen[:-1]))
             self.assertEqual(evaluate(matrix, root, DIGEST)[:2], (False, False))
 
+    def test_hunt_summary_groups_only_matching_failures(self):
+        case = "H-49"
+        matrix = select(dict(test_id=case))
+        scripts = [sequence("7", case, i) for i in range(TRIALS)]
+        step = "(trial 1, step 2, seed 7)"
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, FUZZ_SEED="7"):
+            root = Path(tmp)
+            for job in matrix["include"]:
+                path = root / f"results-{job['database']}-{job['cluster']}-project"
+                path.mkdir()
+                error = "HTTP 201"
+                if job["cluster"] == "php":
+                    job["php_digest"] = PHP_DIGEST
+                    error = "HTTP 500"
+                meta = dict(job, digest=job.get("php_digest", DIGEST), elapsed=1)
+                detail = f"call / {DESCRIPTIONS[case]} {step} / {error}"
+                row = dict(id=case, status="failed", seconds=1, detail=detail)
+                (path / "job.json").write_text(json.dumps(meta))
+                (path / "cases.json").write_text(json.dumps([row]))
+                (path / "H-49.json").write_text(json.dumps(scripts))
+                (path / "H-49-observed.json").write_text(json.dumps([[dict(action="patch")] * 2]))
+            complete, passed, table, summary = evaluate(matrix, root, DIGEST)
+            self.assertTrue(complete and not passed)
+            self.assertEqual(summary, [
+                "0 passed, 3 failed, 0 blocked",
+                "Hunt seed 7 · 6/72 generated actions attempted",
+                f"Go {DIGEST}",
+                f"PHP {PHP_VERSION} / PostgreSQL",
+                f"FAILED H-49 postgres, sqlite: {step} / HTTP 201",
+                f"FAILED H-49 php: {step} / HTTP 500",
+            ])
+            self.assertEqual(table.count(f"call / {DESCRIPTIONS[case]}"), 3)
+
     def test_report_summary_and_replay(self):
         for case, rounds, suite in (("FZ-01", "4", "full"), ("FZ-01", "1", "standard"),
                                     ("CORE-01", "1", None)):

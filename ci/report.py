@@ -80,6 +80,11 @@ def hunt_evidence(folder, case, scripts, passed):
     return seen
 
 
+def short_error(detail):
+    # Keep the error at the end of a long step description.
+    return detail if len(detail) <= 160 else "..." + detail[-157:]
+
+
 def evaluate(matrix, shards, digest):
     complete = True
     passed = True
@@ -87,7 +92,7 @@ def evaluate(matrix, shards, digest):
     traces = {}
     notes = []
     counts = {"passed": 0, "failed": 0, "blocked": 0}
-    failures = []
+    failures = {}
     blocked = []
     issues = []
     observations = {}
@@ -171,10 +176,11 @@ def evaluate(matrix, shards, digest):
             if status != "passed":
                 detail = " ".join(str(record.get("detail") or "No details recorded").split())
                 notes.append(f"- **{profile} / {case}** {detail}")
-                # Keep the error at the end of a long step description.
-                short = detail if len(detail) <= 160 else "..." + detail[-157:]
-                target = failures if status == "failed" else blocked
-                target.append(f"{status.upper()} {case} {db}/{label}: {short}")
+                target = f"{db}/{label}"
+                if status == "failed":
+                    failures.setdefault((case, detail), []).append(profile if case in HUNTS else target)
+                else:
+                    blocked.append(f"BLOCKED {case} {target}: {short_error(detail)}")
     if any(p.name not in expected for p in shards.glob("results-*")):
         issues.append("Unexpected shard artifact")
         complete = passed = False
@@ -192,15 +198,28 @@ def evaluate(matrix, shards, digest):
             differences.append(f"DIFF {case}: {comparison}")
     # Put counts and failed assertions first in the watcher's limited log excerpt.
     totals = ", ".join(f"{count} {status}" for status, count in counts.items())
-    summary = [totals, *failures, *differences, *(f"INCOMPLETE {issue}" for issue in issues), *blocked]
+    summary = [totals]
     if planned:
         stats = f"Hunt seed {os.environ['FUZZ_SEED']} · {attempted}/{planned} generated actions attempted"
-        summary.insert(1, stats)
+        summary.append(stats)
         notes.insert(0, stats)
     if bulk_results:
         detail = "H-57 first edit persisted after batch rejection · " + ", ".join(bulk_results)
-        summary.insert(2, detail)
+        summary.append(detail)
         notes.insert(1, detail)
+    if planned and failures:
+        if "postgres" in columns or "sqlite" in columns:
+            summary.append(f"Go {digest}")
+        if "php" in columns:
+            summary.append(f"PHP {PHP_VERSION} / PostgreSQL")
+    # Group exact matches before shortening the error for the watcher.
+    for (case, detail), targets in failures.items():
+        if case in HUNTS:
+            detail = detail.removeprefix(f"call / {DESCRIPTIONS[case]} ")
+        summary.append(f"FAILED {case} {', '.join(targets)}: {short_error(detail)}")
+    summary.extend(differences)
+    summary.extend(f"INCOMPLETE {issue}" for issue in issues)
+    summary.extend(blocked)
     highlights = [f"- {difference}" for difference in differences]
     return complete, passed, "\n".join(highlights + [""] + lines + [""] + notes), summary
 
