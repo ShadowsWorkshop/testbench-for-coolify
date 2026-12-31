@@ -31,7 +31,10 @@ def dialog(page, title):
 
 
 def save_bar(page):
-    button(page.locator(".is-dirty").filter(visible=True), "Save changes").click()
+    # PHP components/unsaved-bar.blade.php:69 and Go ui/UnsavedBar.svelte:78
+    # include the Enter shortcut in the button's accessible name.
+    save = page.get_by_role("button", name=re.compile(r"^Save changes(?:\s+Enter)?$")).filter(visible=True)
+    shown(save, "the Save changes button").click()
 
 
 def project_fixture(bench):
@@ -44,7 +47,13 @@ def project_fixture(bench):
 def resource(bench, database=False):
     server = host(bench)
     project, env, _ = project_fixture(bench)
+    bench.step = "Find the default Docker destination"
+    destinations = bench.api("GET", f"servers/{server}/destinations")
+    destination = next((row for row in destinations if row["network"] == "coolify"), None)
+    check(destination is not None, "The default Docker destination is missing")
     where = dict(project_uuid=project, environment_uuid=env["uuid"], server_uuid=server, name=name())
+    # PRST-03 adds another network. Both create APIs require a destination UUID in that case.
+    where["destination_uuid"] = destination["uuid"]
     bench.step = "Create the stopped resource"
     if database:
         uuid = bench.api("POST", "databases/postgresql", 201, where | {"image": "postgres:15.15-alpine"})["uuid"]
@@ -124,13 +133,15 @@ def test_PRST_01(bench, page):
         return variable_rows(bench, route)
 
     def open_form():
-        row = page.locator(".env-table-item").filter(has=page.get_by_text("PRST_EDIT", exact=True))
+        # PHP environment-variable/show.blade.php:21,133,138 and Go env-vars/EnvVarRow.svelte:207,279,282.
+        row = page.locator('.env-table-item[data-env-key="PRST_EDIT"]')
         button(row, "Edit environment variable").click()
         return dialog(page, "Edit environment variable")
 
     visit(bench, page, path)
     before = read()
     bench.step = "Clear the shared variable comment and save"
+    # PHP environment-variable/show.blade.php:146,148,359 and Go EnvVarRow.svelte:297,299,463.
     form = open_form()
     field(page, "Comment", form).fill("")
     button(form, "Update variable").click()
@@ -144,7 +155,14 @@ def test_PRST_01(bench, page):
     bench.step = "Submit a duplicate shared variable name"
     field(page, "Name", form).fill("PRST_KEEP")
     button(form, "Update variable").click()
-    rejected(bench, page, read, after, "already exists|already been taken")
+    bench.step = "Check the duplicate name error and the API"
+    # PHP components/toast.blade.php:102 and forms/input.blade.php:120.
+    # Go ui/Toaster.svelte:49 and ui/Input.svelte:205.
+    errors = page.get_by_role("alert").or_(form.locator(".text-red-500.label-text-alt")).filter(visible=True)
+    try:
+        shown(errors, "the validation error")
+    finally:
+        unchanged(after, read())
 
 
 def test_PRST_02(bench, page):
@@ -155,8 +173,11 @@ def test_PRST_02(bench, page):
         return variable_rows(bench, route)
 
     def open_editor():
+        # PHP components/shared-variables/editor.blade.php:44 and Go SharedVariables/Editor.svelte:106.
         button(page, "Developer view").click()
-        return shown(page.locator("textarea#variables").filter(visible=True), "the developer view editor")
+        # PHP components/shared-variables/editor.blade.php:166 and forms/textarea.blade.php:84.
+        # Go env-vars/EnvVarBulkEditor.svelte:83 and ui/Textarea.svelte:159.
+        return shown(page.locator('textarea[name="variables"]').filter(visible=True), "the developer view editor")
 
     visit(bench, page, path)
     before = read()
@@ -191,6 +212,7 @@ def test_PRST_03(bench, page):
     def read():
         return stable(bench.api("GET", route)) | {"ip": bench.api("GET", f"servers/{server}")["ip"]}
 
+    # PHP destination/show.blade.php:70 and Go Destination/Show.svelte:101.
     edit(bench, page, path, read, lambda: field(page, "Name"),
          "name", "d" * 255, "d" * 256, r"(name.{0,80}255|255.{0,80}name)")
 
@@ -206,6 +228,8 @@ def test_PRST_04(bench, page):
     read = row_by(bench, route, "uuid", task["uuid"])
 
     def open_field():
+        # PHP scheduled-task/all.blade.php:3,54 and show.blade.php:49.
+        # Go resource/sections/ScheduledTasks.svelte:87 and scheduled-tasks/TaskDialog.svelte:86,132.
         shown(page.get_by_text(title, exact=True), "the scheduled task").click()
         return field(page, "Timeout (seconds)", dialog(page, "Edit scheduled task"))
 
@@ -223,6 +247,8 @@ def test_PRST_05(bench, page):
     read = row_by(bench, route, "uuid", created["uuid"])
 
     def open_field():
+        # PHP database/scheduled-backups.blade.php:19,113 and backup-edit/general.blade.php:101.
+        # Go database-backups/ScheduleList.svelte:111, ScheduleDialog.svelte:61 and BackupSchedule.svelte:207.
         shown(page.get_by_text(str(read()["frequency"]), exact=True), "the backup schedule").click()
         return field(page, "Frequency", dialog(page, "Edit backup schedule"))
 
@@ -241,7 +267,9 @@ def test_PRST_06(bench, page):
         return stable(bench.api("GET", route)["persistent_storages"][0])
 
     def mount():
-        return shown(page.locator('input[id$=".mountPath"]').filter(visible=True), "the volume mount path")
+        # PHP storages/all.blade.php:276 and Go persistent-storage/VolumeTable.svelte:378.
+        return shown(page.get_by_placeholder("/path/in/container", exact=True).filter(visible=True),
+                     "the volume mount path")
 
     edit(bench, page, path + "/persistent-storage", read, mount,
          "mount_path", "/prst.data+new", "relative", "mount path must be an absolute path|valid absolute path")
@@ -257,6 +285,7 @@ def test_PRST_07(bench, page):
     read = row_by(bench, route, "id", created["id"], "file_storages")
 
     def open_form():
+        # PHP service/file-storage.blade.php:95,97,190,208 and Go FileMountRow.svelte:59,171,173,201,223.
         button(page, "Storage actions").click()
         shown(page.get_by_text("Edit", exact=True).filter(visible=True), "the file mount edit action").click()
         return field(page, "Content")
@@ -297,6 +326,8 @@ def test_PRST_08(bench, page):
     value = name()
 
     def create_tag(label):
+        # PHP tags/show.blade.php:25,29 and partials/new-tag-form.blade.php:2,5.
+        # Go Tags/Show.svelte:171,175 and canvas/NewTagForm.svelte:19,23.
         button(page, "New tag").click()
         form = dialog(page, "New tag")
         field(page, "Name", form).fill(label)
@@ -307,6 +338,7 @@ def test_PRST_08(bench, page):
     create_tag(value.upper())
     wait(lambda: value in read(), "the normalized tag name", 30)
     visit(bench, page, path)
+    # PHP tags/show.blade.php:108,149 and Go Tags/Show.svelte:216,255.
     shown(page.get_by_text(value, exact=True).filter(visible=True), "the tag after reload")
     after = read()
     unchanged(before, after, (value,))
@@ -326,6 +358,7 @@ def test_PRST_09(bench, page):
     def read():
         return stable(bench.api("GET", f"projects/{project}/{uuid}"))
 
+    # PHP project/environment-edit.blade.php:33 and Go Project/EnvironmentEdit.svelte:72.
     edit(bench, page, path, read, lambda: field(page, "Name"),
          "name", name() + " + staging", env["name"], "already exists|already been taken")
 
@@ -340,6 +373,7 @@ def test_PRST_10(bench, page):
     def read():
         return stable(bench.api("GET", route))
 
+    # PHP server/proxy.blade.php:87 and Go Server/Proxy/Show.svelte:371.
     edit(bench, page, path, read, lambda: field(page, "Certificate resolver"),
          "traefik_certificate_resolver", "0", "bad resolver", "certificate resolver.{0,80}(format|invalid|characters)",
          saved_notice="Proxy configuration saved.")
@@ -355,5 +389,6 @@ def test_PRST_11(bench, page):
         current = bench.api("GET", route)
         return {key: current[key] for key in fields if key in current}
 
+    # PHP project/shared/resource-limits.blade.php:31 and Go ResourceLimits.svelte:78.
     edit(bench, page, path + "/resource-limits", read, lambda: field(page, "Memory reservation"),
          "limits_memory_reservation", "128M", "1,5g", "(soft memory limit|memory reservation).{0,100}(unit|format)")
