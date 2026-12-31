@@ -38,7 +38,7 @@ Use a tiny HTTP application from a pinned fixture image. The response must inclu
 
 ### Prove the workflow
 
-- [ ] The first scheduled run starts 21 Go jobs and one PHP job. A second check of the same completed Go digest skips the matrix. A new Go digest starts all 22 jobs.
+- [ ] The first scheduled run starts 34 test jobs. An unchanged completed digest starts 12 hunt jobs with a new seed. A changed digest starts all 34 again.
 - [ ] Manually select `DEP-01` and SQLite on an unchanged digest. Only the SQLite deployment job runs. An unknown ID fails during planning.
 - [ ] In a disposable workflow test, simulate an assertion failure in one shard. The other three finish, the summary names the failed step and the overall run fails.
 - [ ] Simulate a missing result file. The summary identifies the missing shard and the next scheduled check can retry that digest.
@@ -48,6 +48,15 @@ Use a tiny HTTP application from a pinned fixture image. The response must inclu
 ## Phase 2
 
 The standard suite adds [Compose](tests/test_compose.py), [databases](tests/test_databases.py), [services](tests/test_services.py), [applications](tests/test_applications.py) and [lifecycle](tests/test_lifecycle.py). The core cluster also runs [dashboard cases](tests/test_dashboard.py). The [runtime cluster](tests/test_runtime.py) checks concurrent writes, [worker controls](tests/test_workers.py) and restart persistence. These clusters run once per profile. [Recovery](tests/test_recovery.py) runs on SQLite only.
+
+### Seeded API hunts
+
+Run the [case catalog](ci/hunt.py) through the [hunt runner](tests/test_hunt.py) on both Go databases and PHP on PostgreSQL. Compare observations after each mutation and retain a replay for any failure.
+
+- [ ] **H-01 through H-09** · Round-trip project names and descriptions, reject invalid lengths and preserve concurrent edits.
+- [ ] **H-10 through H-18** · Check normalized environment names, duplicate handling, delete and recreate, and concurrent edits.
+- [ ] **H-19 through H-27** · Change image tags, ports, health checks, restart counts and resource limits.
+- [ ] **H-28 through H-36** · Edit PostgreSQL settings before first start. Check partial changes, rejected values and concurrent edits.
 
 ### Generated workflows
 
@@ -63,13 +72,13 @@ Run [the fuzz cluster](tests/test_fuzz.py) with the same seed on both profiles. 
 - [x] **FZ-08** · Deploy a missing tag over a healthy release. Require the original container and response after failure, then correct the tag and verify the new marker.
 - [x] **FZ-09** · Apply partial edits to health check settings in a generated order. Reject invalid HTTP status codes and confirm that the companion path change is discarded.
 - [x] **FZ-10** · Deploy two sets of CPU and memory limits. Verify the API values, the running container's limits, container replacement and the served response.
-- [ ] **FZ-11** · Read generated descriptions, restart counts and health check intervals back from the application API. Check the values and their types.
-- [ ] **FZ-12** · Clear a description with an empty string and null. Save zero and false over nonzero and true settings.
-- [ ] **FZ-13** · Use two API clients for the seeded owner to edit different application fields at the same time. Verify both edits survive.
-- [ ] **FZ-14** · Open an editor, delete the application in a second client, then submit the stale edit. Confirm the application stays deleted.
-- [ ] **FZ-15** · Submit an identical partial update three times. Verify the image tag, exposed port, health check path and restart count remain unchanged.
-- [ ] **FZ-16** · Edit PostgreSQL settings before first start. Reject an invalid health check interval and confirm the paired database rename did not persist.
-- [ ] **FZ-17** · Normalize tags with whitespace, duplicates and Unicode. Check repeated and invalid batch requests, then detach the tags.
+- [x] **FZ-11** · Read generated descriptions, restart counts and health check intervals back from the application API. Check the values and their types.
+- [x] **FZ-12** · Clear a description with an empty string and null. Save zero and false over nonzero and true settings.
+- [x] **FZ-13** · Use two API clients for the seeded owner to edit different application fields at the same time. Verify both edits survive.
+- [x] **FZ-14** · Open an editor, delete the application in a second client, then submit the stale edit. Confirm the application stays deleted.
+- [x] **FZ-15** · Submit an identical partial update three times. Verify the image tag, exposed port, health check path and restart count remain unchanged.
+- [x] **FZ-16** · Edit PostgreSQL settings before first start. Reject an invalid health check interval and confirm the paired database rename did not persist.
+- [x] **FZ-17** · Normalize tags with whitespace, duplicates and Unicode. Check repeated and invalid batch requests, then detach the tags.
 
 ### Dashboard and teams
 
@@ -79,12 +88,12 @@ Run [the fuzz cluster](tests/test_fuzz.py) with the same seed on both profiles. 
 - [ ] **UI-04** · Change a member's role and verify the permitted dashboard actions and API responses for that role. Remove the member and confirm the team list updates.
 - [ ] **UI-05** · Test registration on a separate unseeded instance. Complete first-run setup. Exercise password reset through the local mail service and sign in with the new password.
 - [ ] **UI-06** · Create and revoke a token on the API tokens page. Verify the token works before revocation and fails afterwards. Keep token values out of recordings.
-- [ ] **UI-07** · Navigate between two deployments in the resource history. Verify the URL, selected row and log content change together. Reload a direct link to the older deployment.
+- [x] **UI-07** · Navigate between two deployments in the resource history. Verify the URL, selected row and log content change together. Reload a direct link to the older deployment.
 - [x] **UI-08** · Change a setting, discard it and reload. Repeat with Save. Verify only the saved value persists. Repeat in a narrow browser viewport.
 
 ### Applications and deployment queue
 
-- [ ] **APP-01** · Create an application through the Docker image form. Paste a full reference, check the parsed fields and verify that a tag and digest cannot both be submitted.
+- [x] **APP-01** · Create an application through the Docker image form. Paste a full reference, check the parsed fields and verify that a tag and digest cannot both be submitted.
 - [x] **APP-02** · Deploy a two-container Compose fixture. Request the gateway and check that it returns the unique marker from the origin. DEP-03 covers an inline Dockerfile.
 - [ ] **APP-03** · Build a small repository from a local Git fixture with Railpack and, where supported, Nixpacks. Verify the served commit marker after a second push.
 - [ ] **APP-04** · Upload a static site archive, replace it and check that new files appear and removed files no longer resolve.
@@ -92,7 +101,7 @@ Run [the fuzz cluster](tests/test_fuzz.py) with the same seed on both profiles. 
 - [x] **APP-06** · Queue two deployments with one available slot. Cancel the waiting deployment with `POST /deployments/{uuid}/cancel`. Verify it never replaces the running revision and the next deployment can proceed.
 - [ ] **APP-07** · Deploy two tagged applications together. Check both markers and confirm an untagged application keeps its previous revision.
 - [x] **APP-08** · Set a shared variable for a project and reference it from one environment. Change the value, redeploy and check expansion. Confirm another project's value is unchanged.
-- [ ] **APP-09** · Run a scheduled task on demand. Check its execution record, completion state and exactly one observable effect in the test workload.
+- [x] **APP-09** · Run a scheduled task on demand. Check its execution record, completion state and exactly one observable effect in the test workload.
 
 ### Go workers and persistence
 
@@ -130,7 +139,7 @@ Keep the one-click selection small. Add a template only when it exercises behavi
 ## Phase 3
 
 - [x] Verify PHP `4.7.13` on PostgreSQL with CORE-03, CORE-05, GO-07 and FZ-01 through FZ-03. Compare the generated inputs with both Go profiles.
-- [ ] Verify UI-08 and DEP-01 on PHP. Reset and save a project name in Livewire at both viewport widths. Check the deployment status and logs, the HTTP marker and cleanup.
+- [x] Verify UI-08 and DEP-01 on PHP. Reset and save a project name in Livewire at both viewport widths. Check the deployment status and logs, the HTTP marker and cleanup.
 - [ ] **REF-01** · Run shared project, environment and deployment cases against PHP `4.7.13` and Go on PostgreSQL. Compare user-visible outcomes. Normalize generated IDs, timestamps and hostnames. Record intentional differences, including Go-only worker controls.
 - [ ] **REF-02** · When the upgrade path is supported, populate PHP with projects, variables, a team and a running fixture. Upgrade a disposable copy to Go on PostgreSQL. Confirm sign-in, record counts, variable expansion and a new deployment.
 - [ ] **REF-03** · For each confirmed regression, retain the smallest reproducing case, its affected image digest and expected behavior. Verify it on the fixed image and keep it in the appropriate suite.

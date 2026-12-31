@@ -2,7 +2,7 @@
 
 Testbench checks Coolify images from a user's point of view. It signs in through Chromium, uses the public API, deploys real workloads and checks what those workloads serve.
 
-**Status** · [78 Go and six PHP checks passed](https://github.com/ShadowsWorkshop/testbench-for-coolify/actions/runs/52916745438). The expanded suite includes 98 Go checks and eight PHP checks. All checks run on disposable GitHub-hosted runners. No local Python, Docker or Coolify setup is required.
+**Status** · [All 106 standard checks passed](https://github.com/ShadowsWorkshop/testbench-for-coolify/actions/runs/52920181062) across Go and PHP. All checks run on disposable GitHub-hosted runners. No local Python, Docker or Coolify setup is required.
 
 ## What we want to catch
 
@@ -18,7 +18,7 @@ The database in this table stores Coolify's own data. Either Go installation can
 
 ## GitHub Actions workflow
 
-**Automatic runs** check the `go` tag at 00:17 and 12:17 UTC. A new image starts the standard suite. An unchanged image skips the test jobs if the last completed scheduled check used that digest. A failed assertion counts as a completed check. Missing or blocked cases leave the run incomplete. Check records expire after 30 days.
+**Automatic runs** check the `go` tag at 00:17 and 12:17 UTC with a fresh seed. A new digest or a missing check record starts all 34 test jobs. A matching completed digest starts the 12 hunt jobs. A failed assertion counts as a completed check. Missing or blocked cases leave the run incomplete. Check records expire after 30 days.
 
 **Manual runs** start from **Actions → Test Coolify → Run workflow** once the [workflow](.github/workflows/test.yml) is on the default branch. They always run the selected checks, even for an unchanged image.
 
@@ -26,12 +26,22 @@ The database in this table stores Coolify's own data. Either Go installation can
 | --- | --- | --- |
 | Image | `go` | Use `go`, a `go-<commit>` tag or the `sha256:…` digest from a previous report |
 | Database | `both` | Select `postgres`, `sqlite` or both |
-| Suite | `standard` | Select `smoke`, `standard` or `full` |
-| Cluster | `all` | Select `core`, `deployment`, `compose`, `databases`, `services`, `runtime`, `applications`, `lifecycle`, `fuzz`, `recovery` or `php` |
+| Suite | `standard` | Select `smoke`, `standard`, `full` or `hunt` |
+| Cluster | `all` | Select `core`, `deployment`, `compose`, `databases`, `services`, `runtime`, `applications`, `lifecycle`, `fuzz`, `recovery`, `php` or `hunt` |
 | Test ID | Empty | Run one case from the [test plan](TEST-PLAN.md) |
 | Fuzz seed | Run ID | Enter up to 20 decimal digits to repeat generated inputs |
 
 For example, to reproduce a failed deployment on SQLite, select its recorded image digest, choose `sqlite` and enter `DEP-01`. To compare the two databases, keep `both`.
+
+## Hunt
+
+Select suite `hunt` and leave cluster set to `all` for 214 checks in 34 test jobs, with up to 20 running at once. Select cluster `hunt` alone to run the 108 generated checks in 12 jobs.
+
+The [36 cases](ci/hunt.py) edit projects, environments, Docker image apps and PostgreSQL settings. Go on PostgreSQL, Go on SQLite and PHP on PostgreSQL receive the same inputs. Each case plans six trials with four actions on a fresh resource, for 2,592 actions across all profiles. A case stops at its first failure. The report counts attempted actions separately from diagnostic replays and flags differences in saved values, field types and validation results.
+
+To compare one case, set Test ID to `H-14`, cluster to `all` and database to `both`. Use the seed, testbench revision and Go digest from the report. For a single profile, use the inputs in `H-14-replay.json`.
+
+Open the matching artifact, such as `results-sqlite-hunt-environment` or `results-postgres-php-environment`. It includes the inputs and observations. On an assertion failure, the runner tries up to eight ordered subsequences on fresh resources, keeping the last action. The draft in `H-14-issue.md` shows the shortest sequence that reproduced the assertion or marks the original as unconfirmed. Review the draft before filing an issue. The workflow publishes no issues.
 
 ## First run
 
@@ -57,7 +67,7 @@ Select `databases` to run two shards per Go profile. The `mysql` shard runs DB-0
 
 Select `recovery` with `both` or `sqlite` to run only the SQLite job.
 
-Select `php` with `both` or `postgres` to run only PHP 4.7.13. Optionally enter `CORE-03`, `CORE-05`, `GO-07`, `FZ-01`, `FZ-02`, `FZ-03`, `UI-08` or `DEP-01`. With `all`, a single test ID selects Go only. The image input applies to Go.
+Select `php` with `both` or `postgres` to run only PHP 4.7.13. Optionally enter `CORE-03`, `CORE-05`, `GO-07`, `FZ-01`, `FZ-02`, `FZ-03`, `UI-08` or `DEP-01`. With `all`, a single standard case ID selects Go only. The image input applies to Go.
 
 The Actions summary compares the selected Go and PHP profiles by test ID. Open the matching `results-<database>-<cluster>` artifact for timings, selected startup events and failure evidence. A browser failure can include a response timeline and a masked screenshot of the dashboard or project list. The workflow omits raw browser traces, credentials and complete container logs.
 
