@@ -92,11 +92,22 @@ def refused_fields(response, data):
     return f" for {', '.join(names)}" if names else ""
 
 
+class _Client(httpx.Client):
+    def send(self, request, **options):
+        """Wait and repeat a request that the rate limit of the Coolify API refused."""
+        response = super().send(request, **options)
+        delay = response.headers.get("retry-after", "")
+        if response.status_code == 429 and response.headers.get("x-ratelimit-remaining") == "0" and delay.isdigit():
+            time.sleep(min(int(delay) + 1, 65))
+            response = super().send(request, **options)
+        return response
+
+
 class Bench:
     def __init__(self):
         self.step = "Check production startup"
         self.php = os.environ["CLUSTER"] == "php"
-        self.http = httpx.Client(base_url=BASE + "/api/v1/", timeout=20, trust_env=False)
+        self.http = _Client(base_url=BASE + "/api/v1/", timeout=20, trust_env=False)
         self.server = None
 
     def start(self):
