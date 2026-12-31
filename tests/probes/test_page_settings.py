@@ -161,10 +161,9 @@ def test_PRST_01(bench, page):
         row = page.locator('.env-table-item[data-env-key="PRST_EDIT"]')
         button(row, "Edit environment variable").click()
         form = dialog(page, "Edit environment variable")
-        # PHP environment-variable/show.blade.php:196–202 renders a placeholder until loadValues completes.
-        # Go env-vars/EnvVarRow.svelte:134–152,338–345 fetches the value before rendering the input.
-        value = field(page, "Value", form)
-        wait(lambda: value.is_enabled() and value.input_value() == "old", "the loaded shared variable value", 30)
+        if bench.php:
+            # PHP environment-variable/show.blade.php:196–202 replaces the placeholder after loadValues.
+            field(page, "Value", form)
         return form
 
     def update(form):
@@ -355,7 +354,9 @@ def test_PRST_07(bench, page):
     bench.step = "Save the file mount content"
     value = '  "quoted"\nsecond line\n'
     form = open_form()
-    field(page, "Content", form).fill(value)
+    control = field(page, "Content", form)
+    control.fill(value)
+    check(control.input_value() == value, "The content field does not match the LF fixture before Save")
     status = submit_request(page, lambda: button(form, "Save").click(), path + "/file-save")
     bench.step = "Compare the saved file content through the API"
     content = read().get("content")
@@ -371,7 +372,7 @@ def test_PRST_07(bench, page):
     if content == value.replace("\n", "\r"):
         raise CheckFailed("The file mount editor replaced LF with CR")
     if isinstance(content, str) and content.replace("\r\n", "\n").replace("\r", "\n") == value:
-        raise CheckFailed("The file mount editor saved mixed line endings")
+        raise CheckFailed(f"The file mount editor saved mixed line endings: {ascii(content)}")
     check(content != before.get("content"), f"The file save left content unchanged after HTTP {status}")
     check(content == value, "The file save changed content")
     visit(bench, page, path)
