@@ -7,7 +7,7 @@ The [first milestone](TEST-PLAN.md#phase-1) uses one GitHub Actions workflow wit
 | Stage | Jobs | Output |
 | --- | --- | --- |
 | Plan | 1 | Immutable image reference, selected cases and expected shards, or a reason to skip |
-| Test | 4 smoke or 17 standard | One result file per shard and diagnostics for failures |
+| Test | 4 smoke or 19 standard | One result file per shard and diagnostics for failures |
 | Report | 1 | Actions summary, overall outcome and a record of completed scheduled checks |
 
 Use one workflow concurrency group for scheduled and manual runs. Keep the active run alive. Limit the test matrix to 16 concurrent jobs with `fail-fast: false`. This leaves four of the requested 20 slots available to other work when the matrix is full. Other workflows can still affect queue time.
@@ -32,7 +32,7 @@ Select the suite and cluster, then split the matching cases across the selected 
 | --- | --- | --- |
 | `smoke` | Startup, sign-in and one working deployment | 3–5 minutes |
 | `standard` | Smoke plus routine regression cases | 10–15 minutes |
-| `full` | Standard plus slow, disruptive and recovery cases | 20–30 minutes |
+| `full` | Standard with four rounds of generated inputs for variable-length cases | 20–30 minutes |
 
 These are planning targets. Measure before setting time limits. All three suites can share the same cases until the larger sets exist.
 
@@ -50,9 +50,12 @@ A **cluster** groups related scenarios. A **shard** runs a subset of one cluster
 | Runtime | 1 of 1 | 1 of 1 |
 | Applications | 1 of 1 | 1 of 1 |
 | Lifecycle | 1 of 1 | 1 of 1 |
+| Fuzz | 1 of 1 | 1 of 1 |
 | Recovery | — | 1 of 1 |
 
 Smoke selects only Core and Deployment. Each shard runs its cases in sequence. Each case creates its own data and must work alone. A single-case run must include its setup and cleanup.
+
+The fuzz jobs run bounded stateful scenarios. A case-specific generator uses the workflow seed and the test ID. The report compares the synthetic input traces for passing pairs. Only these disposable instances set `API_RATE_LIMIT=2000` to accommodate the reads after each edit. All other jobs use Coolify’s default request limit.
 
 The runtime jobs isolate worker changes and the Coolify restart from other clusters. They check concurrent project changes, pause and resume the worker, resize a pool and retry a failed task. Tasks run on demand with automatic scheduling disabled. Each job restarts Coolify last and checks stored projects through the API and dashboard.
 

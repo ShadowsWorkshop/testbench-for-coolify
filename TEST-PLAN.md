@@ -37,7 +37,7 @@ Use a tiny HTTP application from a pinned fixture image. The response must inclu
 
 ### Prove the workflow
 
-- [ ] The first scheduled run starts 17 standard jobs on one digest. A second check of the same completed digest skips the matrix. A new digest starts all 17 jobs.
+- [ ] The first scheduled run starts 19 standard jobs on one digest. A second check of the same completed digest skips the matrix. A new digest starts all 19 jobs.
 - [ ] Manually select `DEP-01` and SQLite on an unchanged digest. Only the SQLite deployment job runs. An unknown ID fails during planning.
 - [ ] In a disposable workflow test, simulate an assertion failure in one shard. The other three finish, the summary names the failed step and the overall run fails.
 - [ ] Simulate a missing result file. The summary identifies the missing shard and the next scheduled check can retry that digest.
@@ -47,6 +47,19 @@ Use a tiny HTTP application from a pinned fixture image. The response must inclu
 ## Phase 2
 
 The standard suite adds [Compose](tests/test_compose.py), [databases](tests/test_databases.py), [services](tests/test_services.py), [applications](tests/test_applications.py) and [lifecycle](tests/test_lifecycle.py). The core cluster also runs [dashboard cases](tests/test_dashboard.py). The [runtime cluster](tests/test_runtime.py) checks concurrent writes, [worker controls](tests/test_workers.py) and restart persistence. These clusters run once per profile. [Recovery](tests/test_recovery.py) runs on SQLite only.
+
+### Generated workflows
+
+Run [the fuzz cluster](tests/test_fuzz.py) with the same seed on both profiles. Check each saved result against the requested change. Treat a matching failure on both databases as a failure.
+
+- [ ] **FZ-01** · Check project details and list after partial updates, clearing descriptions, Unicode and 255-character values.
+- [ ] **FZ-02** · Reject invalid lengths on create and update. Verify that a valid companion field does not change either.
+- [ ] **FZ-03** · Save the name and description of the same project concurrently. Require both changes.
+- [ ] **FZ-04** · Generate add, rename and delete operations. Compare the environment list and lookups with the expected state after every edit.
+- [ ] **FZ-05** · Check duplicate names after normalization, reuse after deletion and isolation between projects.
+- [ ] **FZ-06** · Compare literal values with quotes, dollar signs, newlines and Unicode at the API and inside a running container.
+- [ ] **FZ-07** · Save multilingual names at mobile and desktop widths. Reload and search for each name.
+- [ ] **FZ-08** · Deploy a missing tag over a healthy release. Require the original container and response after failure, then correct the tag and verify the new marker.
 
 ### Dashboard and teams
 
@@ -65,7 +78,7 @@ The standard suite adds [Compose](tests/test_compose.py), [databases](tests/test
 - [x] **APP-02** · Deploy a two-container Compose fixture. Request the gateway and check that it returns the unique marker from the origin. DEP-03 covers an inline Dockerfile.
 - [ ] **APP-03** · Build a small repository from a local Git fixture with Railpack and, where supported, Nixpacks. Verify the served commit marker after a second push.
 - [ ] **APP-04** · Upload a static site archive, replace it and check that new files appear and removed files no longer resolve.
-- [ ] **APP-05** · Deploy two revisions, roll back to the earlier image and check its marker. Restart and check that the earlier image still serves requests. Stop the application, confirm its endpoint disappears and start it with the configured tag.
+- [x] **APP-05** · Deploy two revisions, roll back to the earlier image and check its marker. Restart and check that the earlier image still serves requests. Stop the application, confirm its endpoint disappears and start it with the configured tag.
 - [x] **APP-06** · Queue two deployments with one available slot. Cancel the waiting deployment with `POST /deployments/{uuid}/cancel`. Verify it never replaces the running revision and the next deployment can proceed.
 - [ ] **APP-07** · Deploy two tagged applications together. Check both markers and confirm an untagged application keeps its previous revision.
 - [x] **APP-08** · Set a shared variable for a project and reference it from one environment. Change the value, redeploy and check expansion. Confirm another project's value is unchanged.
@@ -73,13 +86,13 @@ The standard suite adds [Compose](tests/test_compose.py), [databases](tests/test
 
 ### Go workers and persistence
 
-- [ ] **GO-01** · Compare Settings → Workers with `GET /workers`. Pause and resume a worker in an isolated job. Confirm queued work waits and then completes once.
-- [ ] **GO-02** · Change worker slots and check the reported capacity. Induce a controlled failed job, inspect its entry and retry it after removing the cause.
+- [x] **GO-01** · Compare Settings → Workers with `GET /workers`. Pause and resume a worker in an isolated job. Confirm queued work waits and then completes once.
+- [x] **GO-02** · Change worker slots and check the reported capacity. Induce a controlled failed job, inspect its entry and retry it after removing the cause.
 - [x] **GO-03** · Create projects with mixed case, punctuation and Unicode. Verify filtered lists, ordering and stored values after restarting Coolify. Compare the two database profiles by logical record.
 - [x] **GO-04** · Submit independent project changes while a deployment runs. Check all writes and the deployment result after completion. Report database lock errors separately.
 - [x] **GO-05** · On SQLite, take a consistent backup with `coolify db:dump`. Change a project, restore with `coolify db:restore` and restart. Check the earlier value, then run a fresh deployment. Do not expect queued jobs or cached entries in the backup.
 - [x] **GO-06** · On SQLite, attempt to restore a damaged fixture backup. Confirm the command refuses it and the original project data remains readable.
-- [ ] **GO-07** · Give an older environment the UUID of a newer one as its name. Verify the UUID takes precedence for lookup, rename and deletion. After deletion the same key must resolve by name.
+- [x] **GO-07** · Give an older environment the UUID of a newer one as its name. Verify the UUID takes precedence for lookup, rename and deletion. After deletion the same key must resolve by name.
 
 ### Databases and one-click services
 
@@ -97,7 +110,7 @@ Keep the one-click selection small. Add a template only when it exercises behavi
 
 - [ ] **INF-01** · Add a second disposable SSH target. Validate it, create a destination and deploy to it. Check that the workload runs only on the selected target.
 - [ ] **INF-02** · Route two test hostnames through the proxy using runner-local name resolution. Restart the proxy, verify each marker and remove one route without affecting the other.
-- [ ] **INF-03** · Attach a persistent volume, write a marker and redeploy. Check the marker and the configured storage path in the UI.
+- [x] **INF-03** · Attach a persistent volume, write a marker and redeploy. Check the marker and the configured storage path in the UI.
 - [ ] **INT-01** · Point email notifications at a local SMTP sink. Trigger a deployment failure and check the captured recipient, resource and outcome. No email leaves the runner.
 - [ ] **INT-02** · Simulate a Git provider push for a tracked branch and an unrelated branch. Confirm only the tracked branch deploys. Use fixture repositories and identities.
 - [ ] **INT-03** · Make the local storage service temporarily unavailable. Verify the backup reports failure. Restore the service and confirm a new backup succeeds.

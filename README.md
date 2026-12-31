@@ -2,7 +2,7 @@
 
 Testbench checks Coolify images from a user's point of view. It signs in through Chromium, uses the public API, deploys real workloads and checks what those workloads serve.
 
-**Status** · [The first 42 checks passed](https://github.com/ShadowsWorkshop/testbench-for-coolify/actions/runs/52902254433). The standard suite now also covers worker controls, rollback, volume persistence and environment lookup. All checks run on disposable GitHub-hosted runners. No local Python, Docker or Coolify setup is required.
+**Status** · [The first 52 checks passed](https://github.com/ShadowsWorkshop/testbench-for-coolify/actions/runs/52908406688). The standard suite now includes eight generated scenarios on both databases. All checks run on disposable GitHub-hosted runners. No local Python, Docker or Coolify setup is required.
 
 ## What we want to catch
 
@@ -27,16 +27,17 @@ The database in this table stores Coolify's own data. Either Go installation can
 | Image | `go` | Use `go`, a `go-<commit>` tag or the `sha256:…` digest from a previous report |
 | Database | `both` | Select `postgres`, `sqlite` or both |
 | Suite | `standard` | Select `smoke`, `standard` or `full` |
-| Cluster | `all` | Select `core`, `deployment`, `compose`, `databases`, `services`, `runtime`, `applications`, `lifecycle` or `recovery` |
+| Cluster | `all` | Select `core`, `deployment`, `compose`, `databases`, `services`, `runtime`, `applications`, `lifecycle`, `fuzz` or `recovery` |
 | Test ID | Empty | Run one case from the [test plan](TEST-PLAN.md) |
+| Fuzz seed | Run ID | Enter up to 20 decimal digits to repeat generated inputs |
 
 For example, to reproduce a failed deployment on SQLite, select its recorded image digest, choose `sqlite` and enter `DEP-01`. To compare the two databases, keep `both`.
 
 ## First run
 
-Select `smoke` and leave the other inputs at their defaults. This runs sign-in, the project round trip and one deployment on both databases. Select `standard` for 52 checks across both profiles. Each runs 25 shared cases. SQLite also runs two recovery cases. The `full` suite currently has the same coverage.
+Select `smoke` and leave the other inputs at their defaults. This runs sign-in, the project round trip and one deployment on both databases. Select `standard` for 68 checks. Both profiles run 33 shared cases. SQLite also runs two recovery cases. The `full` suite uses the same case IDs and increases the number of generated edits.
 
-Smoke uses four parallel test jobs. Standard uses 17 jobs with up to 16 running at once. Each gets its own seeded production instance.
+Smoke uses four parallel test jobs. Standard uses 19 jobs with up to 16 running at once. Each gets its own seeded production instance.
 
 | Cluster | PostgreSQL | SQLite | What proves it works |
 | --- | --- | --- | --- |
@@ -48,11 +49,20 @@ Smoke uses four parallel test jobs. Standard uses 17 jobs with up to 16 running 
 | Runtime | 1 job | 1 job | Workers pause, resume, resize and retry failed tasks. Concurrent writes persist and project data survives a Coolify restart. |
 | Applications | 1 job | 1 job | Cancelling a queued revision preserves the live container. Two projects resolve the same variable key independently after redeployment. |
 | Lifecycle | 1 job | 1 job | Rollback serves the earlier image, restart keeps it, and a named volume retains data across container replacement. |
+| Fuzz | 1 job | 1 job | Check generated edits, simultaneous saves, variable values in a real container, dashboard search and a bad release over a healthy app. |
 | Recovery | — | 1 job | Coolify rejects a damaged SQLite backup, restores a valid snapshot and completes a fresh deployment. |
 
 Select `recovery` with `both` or `sqlite` to run only the SQLite job. The dash in the PostgreSQL column means the case does not apply.
 
 The Actions summary compares both databases by test ID. Open the matching `results-<database>-<cluster>` artifact for timings, selected startup events and failure evidence. A browser failure can include a response timeline and a masked screenshot of the dashboard or project list. The workflow omits raw browser traces, credentials and complete container logs.
+
+## Replay a generated case
+
+Select `fuzz` to run only the [eight generated scenarios](tests/test_fuzz.py). A fresh run uses its run ID as the seed. Both profiles use the same generated inputs. Each case has its own random sequence, so running one case alone preserves its inputs. The report compares the recorded steps when both profiles pass.
+
+To reproduce a failure, use the same testbench revision, image digest, suite, seed and test ID from the summary. The matching `results-<database>-fuzz` artifact contains a file such as `FZ-02.jsonl` with the generated input for each step. Timing and Docker-generated IDs can differ. Repeat a concurrent failure if necessary.
+
+The standard run includes 24 environment operations and eight pairs of concurrent edits per profile. Full runs use 96 and 32 respectively. Fixed boundary cases still run with every seed. Each scenario counts once per profile, regardless of the number of inputs.
 
 ## Roadmap
 
