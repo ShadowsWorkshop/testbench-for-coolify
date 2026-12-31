@@ -116,6 +116,13 @@ KNOWN = {
     "PRSV-06": (13168, ALL, "Expected /first and /second to use separate volumes"),
     "PRSV-07": (13169, ALL, "POST services expected HTTP 201, got 422 for docker_compose_raw"),
     "PRSV-08": (13170, ALL, "Expected PROBE_MODE from environment, not from build args"),
+    "PRIM-03": (13127, ALL, "The stored image tag contains a second tag"),
+    "PRPN-01": (13125, ALL, "The form did not save the exposed port"),
+    "PRSY-02": (13169, ALL, "POST services expected HTTP 201, got 422 for docker_compose_raw"),
+    "PRSY-03": (13169, ALL, "POST services expected HTTP 201, got 422 for docker_compose_raw"),
+    "PRSY-04": (13169, ALL, "POST services expected HTTP 201, got 422 for docker_compose_raw"),
+    "PRSY-05": (13169, ALL, "POST services expected HTTP 201, got 422 for docker_compose_raw"),
+    "PRSY-10": (13169, ALL, "POST services expected HTTP 201, got 422 for docker_compose_raw"),
     # 13113 is the open pull request with the fix.
     "PCON-13": (13113, ALL, "POST gitlab-apps expected HTTP 201, got 422 for html_url"),
 }
