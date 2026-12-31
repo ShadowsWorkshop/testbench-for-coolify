@@ -1,4 +1,4 @@
-"""Select one immutable image and a small matrix on the Actions planner."""
+"""Pin the Go and PHP images and select the Actions matrix."""
 import json
 import os
 import re
@@ -17,11 +17,12 @@ CASES = {
     "lifecycle": ["APP-05", "INF-03"],
     "fuzz": ["FZ-01", "FZ-02", "FZ-03", "FZ-04", "FZ-05", "FZ-06", "FZ-07", "FZ-08",
              "FZ-09", "FZ-10"],
-    # Leave shorter jobs for the second wave when all 16 slots are occupied.
     "core": ["CORE-01", "CORE-02", "CORE-03", "CORE-04", "CORE-05", "UI-01", "UI-08", "GO-07"],
     "recovery": ["GO-06", "GO-05"],  # Check rejection before the actual restore.
 }
 SMOKE = {"CORE-01", "CORE-02", "DEP-01"}
+PHP_VERSION = "4.7.13"
+PHP_CASES = ["CORE-03", "CORE-05", "GO-07", "FZ-01", "FZ-02", "FZ-03"]
 BROWSER = {"CORE-01", "CORE-02", "CORE-04", "UI-01", "UI-08",
            "DEP-01", "DEP-02", "DEP-03", "SVC-01", "GO-01", "GO-03", "INF-03", "FZ-07"}
 DIGEST = r"sha256:[a-f0-9]{64}"
@@ -49,16 +50,25 @@ def select(inputs):
             if selected and database in ("both", db):
                 jobs.append(dict(database=db, cluster=group, cases=selected,
                                  browser=not BROWSER.isdisjoint(selected)))
+    # Keep an explicit Go case selection isolated. Use the php cluster for a PHP replay.
+    compare = cluster == "all" and not case and suite != "smoke"
+    if database != "sqlite" and (cluster == "php" or compare):
+        shared = [key for key in PHP_CASES if not case or key == case]
+        if shared:
+            jobs.append(dict(database="postgres", cluster="php", cases=shared, browser=False))
     if not jobs:
         raise ValueError("No matching case. Check the test ID and cluster.")
     return {"include": jobs}
 
 
-def resolve(tag):
-    if re.fullmatch(DIGEST, tag):
+def resolve(tag, *, php=False):
+    if php:
+        if tag != PHP_VERSION:
+            raise ValueError("Unknown PHP release")
+    elif re.fullmatch(DIGEST, tag):
         return tag
-    if not re.fullmatch(r"go(?:-[a-zA-Z0-9_.-]{1,125})?", tag):
-        raise ValueError("Use go, a go- tag or a sha256 digest. PHP is not supported yet.")
+    elif not re.fullmatch(r"go(?:-[a-zA-Z0-9_.-]{1,125})?", tag):
+        raise ValueError("Use go, a go- tag or a sha256 digest. Choose the php cluster for PHP.")
     manifest = subprocess.check_output(
         ["docker", "buildx", "imagetools", "inspect", f"{IMAGE}:{tag}"], text=True, timeout=90
     )
@@ -93,13 +103,22 @@ def main():
     scheduled = os.environ["GITHUB_EVENT_NAME"] == "schedule"
     inputs = {} if scheduled else json.loads(os.environ["INPUTS"])
     matrix = select(inputs)
-    digest = resolve(inputs.get("image", "go"))
+    php_only = inputs.get("cluster") == "php"
+    digest = resolve(PHP_VERSION, php=True) if php_only else resolve(inputs.get("image", "go"))
     skip = scheduled and previous_digest() == digest
+    images = [digest]
+    if not skip:
+        for job in matrix["include"]:
+            if job["cluster"] == "php":
+                if not php_only:
+                    images.append(resolve(PHP_VERSION, php=True))
+                job["php_digest"] = images[-1]
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
         print(f"digest={digest}", f"skip={str(skip).lower()}", f"matrix={json.dumps(matrix)}",
               sep="\n", file=out)
     reason = "Unchanged image. Skipping completed checks." if skip else "Running selected checks."
-    Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(f"{reason} `{IMAGE}@{digest}`\n")
+    refs = "".join(f"- `{IMAGE}@{value}`\n" for value in images)
+    Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(f"{reason}\n\n{refs}")
 
 
 if __name__ == "__main__":

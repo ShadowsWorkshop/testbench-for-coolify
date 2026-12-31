@@ -9,10 +9,11 @@ from contextlib import chdir, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from plan import main, previous_digest, resolve, select
+from plan import BROWSER, PHP_CASES, PHP_VERSION, main, previous_digest, resolve, select
 from report import DESCRIPTIONS, evaluate, main as report_main
 
 DIGEST = "sha256:" + "a" * 64
+PHP_DIGEST = "sha256:" + "b" * 64
 
 
 class WorkflowTests(unittest.TestCase):
@@ -30,8 +31,8 @@ class WorkflowTests(unittest.TestCase):
 
     def test_matrix(self):
         jobs = select({})["include"]
-        self.assertEqual(len(jobs), 19)
-        self.assertEqual(sum(len(j["cases"]) for j in jobs), 78)
+        self.assertEqual(len(jobs), 20)
+        self.assertEqual(sum(len(j["cases"]) for j in jobs), 84)
         for cluster in ("compose", "databases", "services", "runtime", "applications", "lifecycle", "fuzz"):
             group = select({"cluster": cluster})["include"]
             self.assertEqual([j["database"] for j in group], ["postgres", "sqlite"])
@@ -52,6 +53,34 @@ class WorkflowTests(unittest.TestCase):
             select(dict(test_id="unknown"))
         with self.assertRaises(ValueError):
             resolve("other/repository:go")
+
+    def test_php_comparison(self):
+        php = select({"cluster": "php"})["include"]
+        self.assertEqual(php, [dict(database="postgres", cluster="php", cases=PHP_CASES, browser=False)])
+        self.assertEqual(len(PHP_CASES), 6)
+        self.assertTrue(BROWSER.isdisjoint(PHP_CASES))
+        self.assertEqual(select({"cluster": "php", "test_id": "CORE-03"})["include"][0]["cases"],
+                         ["CORE-03"])
+        for inputs in (dict(database="sqlite"), dict(test_id="UI-01")):
+            with self.assertRaises(ValueError):
+                select(dict(inputs, cluster="php"))
+        with self.assertRaises(ValueError):
+            resolve(PHP_VERSION)
+        with self.assertRaises(ValueError):
+            resolve("go", php=True)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "GITHUB_OUTPUT": tmp + "/output", "GITHUB_STEP_SUMMARY": tmp + "/summary",
+            "GITHUB_EVENT_NAME": "workflow_dispatch", "INPUTS": json.dumps({"image": DIGEST}),
+        }), patch("plan.subprocess.check_output", return_value=f"Digest: {PHP_DIGEST}") as inspect:
+            main()
+            self.assertEqual(inspect.call_count, 1)
+            self.assertTrue(inspect.call_args.args[0][-1].endswith(":" + PHP_VERSION))
+            outputs = dict(line.split("=", 1) for line in Path(tmp + "/output").read_text().splitlines())
+            jobs = json.loads(outputs["matrix"])["include"]
+            self.assertEqual(outputs["digest"], DIGEST)
+            self.assertEqual([job for job in jobs if "php_digest" in job],
+                             [dict(php[0], php_digest=PHP_DIGEST)])
 
     def test_fuzz_replay(self):
         for seed in ("-1", "1.2", "x", "1" * 21):
@@ -166,30 +195,37 @@ class WorkflowTests(unittest.TestCase):
             for job in matrix["include"]:
                 folder = root / f"results-{job['database']}-{job['cluster']}"
                 folder.mkdir()
-                meta = dict(job, digest=DIGEST, elapsed=1)
+                if job["cluster"] == "php":
+                    job["php_digest"] = PHP_DIGEST
+                meta = dict(job, digest=job.get("php_digest", DIGEST), elapsed=1)
                 (folder / "job.json").write_text(json.dumps(meta))
                 rows = [dict(id=case, status="passed", seconds=1) for case in job["cases"]]
-                if job["cluster"] == "fuzz":
-                    for case in job["cases"]:
+                for case in job["cases"]:
+                    if case.startswith("FZ-"):
                         (folder / f"{case}.jsonl").write_text('{"step":1}\n')
                 path = folder / "cases.json"
                 path.write_text(json.dumps(rows))
             complete, passed, table, summary = evaluate(matrix, root, DIGEST)
             self.assertTrue(complete and passed)
-            self.assertEqual(summary, ["78 passed, 0 failed, 0 blocked"])
-            trace = root / "results-sqlite-fuzz" / "FZ-01.jsonl"
+            self.assertEqual(summary, ["84 passed, 0 failed, 0 blocked"])
+            self.assertIn(f"PHP {PHP_VERSION} / PostgreSQL", table)
+            self.assertIn(f"| core | CORE-03 | {DESCRIPTIONS['CORE-03']} | " + "passed (1.0s) | " * 2
+                          + "passed (1.0s) |", table)
+            trace = root / "results-postgres-php" / "FZ-01.jsonl"
             trace.write_text('{"step":2}\n')
             complete, passed, _, summary = evaluate(matrix, root, DIGEST)
             self.assertFalse(complete or passed)
             self.assertIn("INCOMPLETE FZ-01 has empty or different inputs across profiles", summary)
             trace.write_text('{"step":1}\n')
             self.assertIn(f"| recovery | GO-05 | {DESCRIPTIONS['GO-05']} | — | passed (1.0s) |", table)
+            path = root / "results-sqlite-recovery" / "cases.json"
+            rows = json.loads(path.read_text())
             rows[0].update(status="failed", detail="known failure")
             path.write_text(json.dumps(rows))
             complete, passed, table, summary = evaluate(matrix, root, DIGEST)
             self.assertTrue(complete)
             self.assertFalse(passed)
-            self.assertEqual(summary, ["77 passed, 1 failed, 0 blocked",
+            self.assertEqual(summary, ["83 passed, 1 failed, 0 blocked",
                                        "FAILED GO-06 sqlite/recovery: known failure"])
             self.assertIn("known failure", table)
             for invalid in [rows[:-1], rows + rows[:1], [dict(r, status="blocked") for r in rows]]:

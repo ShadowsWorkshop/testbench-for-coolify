@@ -3,6 +3,10 @@ import json
 import os
 from pathlib import Path
 
+from plan import CASES, PHP_VERSION
+
+GROUP = {case: group for group, cases in CASES.items() for case in cases}
+
 DESCRIPTIONS = {
     "CORE-01": "Sign in, reload the team and sign out",
     "CORE-02": "Create, rename and delete a project across dashboard and API",
@@ -60,12 +64,14 @@ def evaluate(matrix, shards, digest):
     expected = set()
     for job in matrix["include"]:
         db, cluster = job["database"], job["cluster"]
+        profile = "php" if cluster == "php" else db
         folder = shards / f"results-{db}-{cluster}"
         expected.add(folder.name)
         cases = job["cases"]
         try:
             meta = json.loads((folder / "job.json").read_text())
-            if (meta["database"], meta["cluster"], meta["digest"]) != (db, cluster, digest):
+            image = job["php_digest"] if cluster == "php" else digest
+            if (meta["database"], meta["cluster"], meta["digest"]) != (db, cluster, image):
                 raise ValueError("Shard identity mismatch")
             notes.append(f"- {db} / {cluster} took {int(meta['elapsed'])}s")
             records = json.loads((folder / "cases.json").read_text())
@@ -75,7 +81,7 @@ def evaluate(matrix, shards, digest):
                 if record["status"] not in ("passed", "failed", "blocked"):
                     raise ValueError("Bad result")
                 float(record["seconds"])
-                if cluster == "fuzz" and record["status"] == "passed":
+                if record["id"].startswith("FZ-") and record["status"] == "passed":
                     case = record["id"]
                     trace = (folder / f"{case}.jsonl").read_bytes()
                     if not trace or traces.setdefault(case, trace) != trace:
@@ -91,10 +97,10 @@ def evaluate(matrix, shards, digest):
             counts[status] += 1
             complete &= status != "blocked"
             passed &= status == "passed"
-            rows.setdefault((cluster, case), {})[db] = f"{status} ({float(record['seconds']):.1f}s)"
+            rows.setdefault(case, {})[profile] = f"{status} ({float(record['seconds']):.1f}s)"
             if status != "passed":
                 detail = " ".join(str(record.get("detail") or "No details recorded").split())
-                notes.append(f"- **{db} / {case}** {detail}")
+                notes.append(f"- **{profile} / {case}** {detail}")
                 # Keep the error at the end of a long step description.
                 short = detail if len(detail) <= 160 else "..." + detail[-157:]
                 target = failures if status == "failed" else blocked
@@ -103,10 +109,13 @@ def evaluate(matrix, shards, digest):
         issues.append("Unexpected shard artifact")
         complete = passed = False
     notes.extend(f"- {issue}" for issue in issues)
-    lines = ["| Cluster | Case | What we check | PostgreSQL | SQLite |", "| --- | --- | --- | --- | --- |"]
-    for (group, case), states in rows.items():
-        lines.append(f"| {group} | {case} | {DESCRIPTIONS[case]} | "
-                     f"{states.get('postgres', '—')} | {states.get('sqlite', '—')} |")
+    labels = {"postgres": "Go / PostgreSQL", "sqlite": "Go / SQLite", "php": f"PHP {PHP_VERSION} / PostgreSQL"}
+    columns = [key for key in labels if any(key in states for states in rows.values())]
+    header = " | ".join(labels[key] for key in columns)
+    lines = [f"| Cluster | Case | What we check | {header} |", "| " + "--- | " * (3 + len(columns))]
+    for case, states in rows.items():
+        cells = " | ".join(states.get(key, "—") for key in columns)
+        lines.append(f"| {GROUP[case]} | {case} | {DESCRIPTIONS[case]} | {cells} |")
     # Put counts and failed assertions first in the watcher's limited log excerpt.
     totals = ", ".join(f"{count} {status}" for status, count in counts.items())
     summary = [totals, *failures, *(f"INCOMPLETE {issue}" for issue in issues), *blocked]
@@ -124,13 +133,21 @@ def main():
     url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run}"
     revision = os.environ["GITHUB_SHA"]
     replay = ""
-    if any(job["cluster"] == "fuzz" for job in matrix["include"]):
+    images = {}
+    for job in matrix["include"]:
+        if job["cluster"] == "php":
+            images[f"PHP {PHP_VERSION}"] = job["php_digest"]
+        else:
+            images["Go"] = digest
+    refs = "".join(f"{name} image `{value}`  \n" for name, value in images.items())
+    if any(case.startswith("FZ-") for job in matrix["include"] for case in job["cases"]):
         suite = "full" if os.environ["FUZZ_ROUNDS"] == "4" else "standard"
-        replay = (f"Replay with the image digest above, suite `{suite}`, fuzz seed "
+        replay = (f"Replay with suite `{suite}`, fuzz seed "
                   f"`{os.environ['FUZZ_SEED']}` and the case ID. "
-                  "Generated inputs are in the fuzz artifacts, one JSON line per step.\n\n")
+                  "Use the recorded Go digest or select the PHP cluster for PHP. "
+                  "Each shard artifact contains the generated inputs, one JSON line per step.\n\n")
     Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(
-        f"## Coolify Go · {outcome}\n\nImage `{digest}`  \nTestbench `{revision}`\n\n"
+        f"## Coolify · {outcome}\n\n{refs}Testbench `{revision}`\n\n"
         f"{replay}{table}\n\n[Jobs and diagnostics]({url})\n"
     )
     if complete:

@@ -44,6 +44,18 @@ def docker(*args, logs=False):
 
 
 def token(abilities):
+    if os.environ["CLUSTER"] == "php":
+        # PHP seeds the owner during startup. Never substitute a user if seeding fails.
+        grants = {"root": '["read","write","delete"]', "read": '["read"]'}[abilities]
+        script = (
+            r'$user = App\Models\User::findOrFail(0); '
+            r'App\Models\InstanceSettings::findOrFail(0)->update(["is_api_enabled" => true]); '
+            f'echo $user->createToken("testbench", {grants}, null, 0)->plainTextToken, PHP_EOL;'
+        )
+        output = docker("exec", "coolify", "php", "artisan", "tinker", "--execute", script)
+        match = re.search(r"^\d+\|\S+$", output, re.M)
+        check(match, "PHP did not issue an API token for the seeded owner")
+        return match[0]
     output = docker("exec", "coolify", "coolify", "api:token", name(),
                     "--abilities=" + abilities, "--days=1")
     value = output.splitlines()[-1]
@@ -64,13 +76,24 @@ class Bench:
                 check(f"Step {index} of 3 failed" not in logs, f"Go startup step {index} failed")
             return all(f"Step {n} of 3 is complete" in logs for n in (1, 2, 3))
 
-        wait(ready, "three successful Go startup steps", 180)
+        php = os.environ["CLUSTER"] == "php"
+        if php:
+            self.step = "Wait for the PHP production seeder"
+            probe = (r'$user = App\Models\User::find(0); '
+                     r'if ($user && $user->teams()->where("team_id", 0)->exists()) echo "seeded", PHP_EOL;')
+            wait(lambda: "seeded" in docker("exec", "coolify", "php", "artisan", "tinker",
+                                           "--execute", probe).splitlines(), "PHP root team membership", 180)
+        else:
+            wait(ready, "three successful Go startup steps", 180)
         self.step = "Enable API for seeded owner"
         self.http.headers["Authorization"] = "Bearer " + token("root")
-        check(self.api("GET", "version"), "Empty version response")
+        version = self.api("GET", "version")
+        check(version, "Empty version response")
+        if php:
+            check(version == "4.7.13", "Unexpected PHP release")
         self.team = self.api("GET", "teams/current")["name"]
         check(self.team == "Root Team", "Unexpected seed team")
-        if os.environ["CLUSTER"] != "core":
+        if os.environ["CLUSTER"] not in ("core", "php"):
             self.prepare_server()
 
     def prepare_server(self):
