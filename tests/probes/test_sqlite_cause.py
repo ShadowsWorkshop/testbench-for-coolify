@@ -9,9 +9,11 @@ from ..running import host
 def _kinds(since):
     """Return the error texts of the Coolify log without statements, quoted text, numbers and long words."""
     result = subprocess.run(["docker", "logs", "--since", since, "coolify"], capture_output=True, text=True, timeout=30)
+    files = subprocess.run(["docker", "exec", "coolify", "sh", "-c", "tail -qc 30000 storage/logs/*.log 2>/dev/null"],
+                           capture_output=True, text=True, timeout=30)
     kinds = []
-    for line in (result.stdout + result.stderr).splitlines():
-        found = re.search(r'"?(?:error|err|exception)"?\s*[:=]\s*"?(.+)', line)
+    for line in (result.stdout + result.stderr + files.stdout).splitlines():
+        found = re.search(r'(?:"?(?:error|err|exception)"?\s*[:=]\s*"?|\.ERROR: )(.+)', line)
         if not found and "SQLite cannot run" not in line and "panic" not in line:
             continue
         text = (found[1] if found else line).split(" in: ")[0]
