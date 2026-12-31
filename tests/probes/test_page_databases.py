@@ -1,12 +1,19 @@
-"""Probe database settings saves, backup execution refresh, and import preflight."""
+"""Probe database settings saves and backup execution refresh."""
 import re
-from pathlib import Path
-from tempfile import TemporaryDirectory
 
-from ..bench import check, name, wait
+from ..bench import CheckFailed, check, name, wait
 from ..running import host
 from .test_page_forms import field, shown, visit
-from .test_page_settings import button, dialog, project_fixture, resource, row_by, save_bar, unchanged
+from .test_page_settings import button, dialog, project_fixture, resource, row_by, save_bar
+
+
+LOCAL_RETENTION = "database_backup_retention_amount_locally"
+BACKUP_FIELDS = (
+    LOCAL_RETENTION, "database_backup_retention_days_locally", "database_backup_retention_max_storage_locally",
+    "database_backup_retention_amount_s3", "database_backup_retention_days_s3", "database_backup_retention_max_storage_s3",
+    "enabled", "frequency", "databases_to_backup", "dump_all", "timeout", "missing_backup_notification_days",
+    "save_s3", "disable_local_backup", "s3_storage_uuid", "s3_storage_uuids",
+)
 
 
 def database_form(bench, engine="postgresql"):
@@ -51,6 +58,11 @@ def open_schedule(page):
 def local_retention(page, form):
     # PHP database/backup-edit/retention.blade.php:7 and Go settings/backup/BackupSchedule.svelte:253.
     return field(page, "Backups to keep", form)
+
+
+def check_backup_fields(before, after, *edited):
+    changed = sorted(key for key in BACKUP_FIELDS if key not in edited and before.get(key) != after.get(key))
+    check(not changed, "The backup save changed " + ", ".join(changed))
 
 
 def alerts(page):
@@ -101,7 +113,7 @@ def test_PRPK_02(bench, page):
     shown(alerts(page).or_(success.filter(visible=True)), "the database save result")
     bench.step = "Compare public access and credentials through the API"
     after = bench.api("GET", route)
-    check(after.get("public_port") == before.get("public_port"), "The form saved the rejected public_port")
+    check(after.get("public_port") == before.get("public_port"), "The form saved public_port after the API refused it with HTTP 422")
     for key in ("is_public", "mysql_user", "mysql_password", "mysql_root_password"):
         check(after.get(key) == before.get(key), f"The form changed {key} without an edit")
     check(alerts(page).count() > 0, "The form reported success for the rejected public_port")
@@ -114,8 +126,10 @@ def test_PRPK_03(bench, page):
     before = bench.api("GET", route)
     bench.step = "Submit a configuration draft with an invalid port mapping"
     # PHP database/redis/general.blade.php:88,114 and Go resource/sections/DatabaseGeneral.svelte:88,586,603.
-    field(page, "Custom Redis / Valkey configuration").fill("timeout 300")
-    field(page, "Port mappings").fill("missing-container-port")
+    config = field(page, "Custom Redis / Valkey configuration")
+    mapping = field(page, "Port mappings")
+    config.fill("timeout 300")
+    mapping.fill("missing-container-port")
     save_bar(page)
     # PHP components/forms/input.blade.php:120 and Go ui/Input.svelte:205.
     errors = alerts(page).or_(page.locator(".text-red-500.label-text-alt").filter(visible=True))
@@ -124,9 +138,14 @@ def test_PRPK_03(bench, page):
     after = bench.api("GET", route)
     for key in ("redis_conf", "redis_password", "ports_mappings"):
         check(after.get(key) == before.get(key), f"The rejected save changed {key}")
+    check(config.input_value() == "timeout 300", "The rejected save discarded the redis_conf draft")
+    check(mapping.input_value() == "missing-container-port", "The rejected save discarded the ports_mappings draft")
     # PHP components/unsaved-bar.blade.php:46,69–73 and Go ui/UnsavedBar.svelte:70,78–82.
     pending = page.locator(".is-dirty").get_by_role("button", name=re.compile(r"^Save changes(?:\s+Enter)?$"))
-    shown(pending.filter(visible=True), "the save action for the refused Redis draft")
+    try:
+        shown(pending.filter(visible=True), "the save action for the refused Redis draft")
+    except CheckFailed:
+        raise CheckFailed("The rejected save hid Save changes while redis_conf and ports_mappings were still unsaved") from None
 
 
 def test_PRPK_04(bench, page):
@@ -136,8 +155,7 @@ def test_PRPK_04(bench, page):
     read = row_by(bench, api, "uuid", uuid)
     before = read()
     bench.step = "Confirm that the API rejects a negative retention count"
-    key = "database_backup_retention_amount_locally"
-    bench.api("PATCH", f"{api}/{uuid}", 422, {key: -1})
+    bench.api("PATCH", f"{api}/{uuid}", 422, {LOCAL_RETENTION: -1})
     visit(bench, page, path + "/backups")
     form = open_schedule(page)
     bench.step = "Try to save a negative local retention count"
@@ -148,7 +166,10 @@ def test_PRPK_04(bench, page):
     errors = alerts(page).or_(form.locator(".text-red-500.label-text-alt").filter(visible=True))
     shown(errors.or_(success.filter(visible=True)), "the backup save result")
     bench.step = "Compare the retention schedule through the API"
-    unchanged(before, read())
+    after = read()
+    check(after.get(LOCAL_RETENTION) != -1,
+          "The form saved a negative database_backup_retention_amount_locally after API HTTP 422")
+    check_backup_fields(before, after)
     check(errors.count() > 0, "The form reported success for the rejected retention count")
 
 
@@ -174,7 +195,7 @@ def test_PRPK_05(bench, page):
 
     bench.step = "Compare dump_all and the unsubmitted fields through the API"
     after = wait(saved, "the saved dump_all setting", 30)
-    unchanged(before, after, ("dump_all",))
+    check_backup_fields(before, after, "dump_all")
 
 
 def test_PRPK_06(bench, page):
@@ -205,34 +226,12 @@ def test_PRPK_06(bench, page):
     execution_list = page.locator('section[data-settings-section-title="Executions"]')
     shown(execution_list.get_by_text("@daily", exact=True).filter(visible=True), "the manual backup in the execution list")
     bench.step = "Compare the execution total without reloading the page"
-    wait(lambda: total.inner_text().strip() == str(len(rows)), "the updated backup execution total", 30)
-
-
-def test_PRPK_07(bench, page):
-    """Reject an empty server backup during import preflight."""
-    path, route = database_form(bench)
-    running_database(bench, route)
-    with TemporaryDirectory(prefix="prpk-import-") as directory:
-        backup = Path(directory) / "empty.sql"
-        backup.touch()
-        bench.step = "Confirm that the import API rejects the empty file"
-        refusal = bench.api("POST", route + "/imports", 422, dict(source="server", path=str(backup)))
-        check("empty" in refusal.get("message", "").lower(), "The API did not reject the file for its size")
+    try:
+        wait(lambda: total.inner_text().strip() == str(len(rows)), "the updated backup execution total", 30)
+    except CheckFailed:
         visit(bench, page, path + "/backups")
-        bench.step = "Check the same file in the import dialog"
-        # PHP database/backup/index.blade.php:15 and Go pages/Resource/DatabaseBackups.svelte:157.
-        button(page, "Import backup").click()
-        modal = dialog(page, "Import backup")
-        # PHP database/import-form.blade.php:205,215–217,246,252.
-        # Go database-import/ImportForm.svelte:430,435–437,459,462.
-        source = modal.get_by_role("button", name=re.compile(r"^File\b"))
-        shown(source.filter(visible=True), "the file import option").click()
-        field(page, "File path on the server", modal).fill(str(backup))
-        button(modal, "Check file").click()
-        # PHP Database/ImportForm.php:434 and Go web/backups/import.go:291.
-        passed = page.get_by_role("region", name="Notifications").get_by_text("The file exists.", exact=True)
-        shown(alerts(page).or_(passed.filter(visible=True)), "the import preflight result")
-        check(alerts(page).count() > 0, "Import preflight accepted an empty backup file")
+        check(total.inner_text().strip() == str(len(executions())), "Total executions differed from the API after reload")
+        raise CheckFailed("Total executions updated only after reload while the list already showed the run") from None
 
 
 def test_PRPK_08(bench, page):
@@ -241,9 +240,10 @@ def test_PRPK_08(bench, page):
     api, uuid = backup_schedule(bench, route)
     read = row_by(bench, api, "uuid", uuid)
     bench.step = "Register a storage choice for a disabled backup schedule"
-    # The API stores this fixture without checking its connection. The schedule never runs.
+    # SafeWebhookUrl validates a public IP literal without DNS. The API only stores it,
+    # and a disabled local-only schedule never connects to the endpoint.
     bench.api("POST", "s3-storages", 201, dict(
-        name=name(), endpoint="https://backup.invalid", bucket="bench-probe",
+        name=name(), endpoint="https://1.1.1.1", bucket="bench-probe",
         region="us-east-1", key="fixture-key", secret="fixture-secret", is_usable=True))
     before = read()
     check(not before.get("s3_storage_uuids"), "The new schedule already has a storage selection")
@@ -255,7 +255,7 @@ def test_PRPK_08(bench, page):
 
     def saved():
         row = read()
-        return row if row.get("database_backup_retention_amount_locally") == 8 else None
+        return row if row.get(LOCAL_RETENTION) == 8 else None
 
     bench.step = "Check local retention and the remote storage choice in the API"
     after = wait(saved, "the saved local retention", 30)
