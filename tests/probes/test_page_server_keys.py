@@ -4,7 +4,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-from playwright.sync_api import TimeoutError as BrowserTimeout
+from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTimeout
 
 from ..bench import CheckFailed, check, name, open_screen, wait
 from ..deployment import DOCKERFILE, create, deploy, queue, wait_for_deployment
@@ -28,7 +28,33 @@ def _server_key(bench, server):
     return rows[0]
 
 
-def _rotate(bench, page, key):
+def _rotation_state(page, attempt):
+    """Report only fixed labels and flags, including a dialog hidden from accessibility."""
+    labels = ("Rotate key", "Rotate again", "Rotating...", "Delete old key", "Close")
+    ordinal = "second" if attempt == 2 else "first"
+    try:
+        dialogs = page.get_by_role("dialog", name="Rotate key", exact=True, include_hidden=True)
+        visible = [dialog for dialog in dialogs.all() if dialog.is_visible()]
+        if not visible:
+            return f"{ordinal} rotation, no visible rotation dialog"
+        states = []
+        for dialog in visible:
+            hidden = dialog.evaluate("node => node.closest('[aria-hidden=true]') !== null", timeout=1000)
+            buttons = []
+            for label in labels:
+                candidates = dialog.get_by_role("button", name=label, exact=True, include_hidden=True)
+                for button in candidates.all():
+                    if button.is_visible():
+                        disabled = "yes" if button.is_disabled(timeout=1000) else "no"
+                        buttons.append(f"{label} (disabled {disabled})")
+            listing = ", ".join(buttons) or "none"
+            states.append(f"aria-hidden {'yes' if hidden else 'no'}, visible buttons {listing}")
+        return f"{ordinal} rotation, " + " / ".join(states)
+    except BrowserError:
+        return f"{ordinal} rotation, dialog state unavailable"
+
+
+def _rotate(bench, page, key, *, attempt=1):
     """Open the key in the dashboard and start its rotation. Return the rotation dialog."""
     bench.step = "Give the key a unique name"
     title = name()
@@ -41,17 +67,20 @@ def _rotate(bench, page, key):
         missing = "the Rotate key button in the key editor"
         editor = page.get_by_role("dialog", name="Edit Private Key")
         editor.get_by_role("button", name="Rotate key", exact=True).click(timeout=60_000)
-        missing = "the confirm button of the rotation"
-        dialog = page.get_by_role("dialog", name="Rotate key")
-        dialog.get_by_role("button", name=re.compile("^Rotate (key|again)$")).click(timeout=60_000)
     except BrowserTimeout:
         raise CheckFailed("The dashboard does not offer " + missing) from None
+    dialog = page.get_by_role("dialog", name="Rotate key", exact=True)
+    try:
+        dialog.get_by_role("button", name=re.compile("^Rotate (key|again)$")).click(timeout=60_000)
+    except BrowserTimeout:
+        detail = _rotation_state(page, attempt)
+        raise CheckFailed(f"The dashboard does not offer the confirm button of the rotation ({detail})") from None
     return dialog
 
 
-def _move(bench, page, server):
+def _move(bench, page, server, *, attempt=1):
     old = _server_key(bench, server)
-    _rotate(bench, page, old["uuid"])
+    _rotate(bench, page, old["uuid"], attempt=attempt)
     bench.step = "Wait for the server to use the new key"
     wait(lambda: bench.api("GET", "servers/" + server)["private_key_id"] != old["id"],
          "the server on a new key", 180)
@@ -134,7 +163,7 @@ def test_PRKR_03(bench, page):
     """Rotate the new server key a second time and deploy."""
     server = host(bench)
     first, second = _move(bench, page, server)
-    _, third = _move(bench, page, server)
+    _, third = _move(bench, page, server, attempt=2)
     check(len({first["fingerprint"], second["fingerprint"], third["fingerprint"]}) == 3,
           "A rotation reused an earlier key")
     _deploys(bench)
@@ -169,7 +198,7 @@ def test_PRKR_05(bench, page):
     try:
         dialog.get_by_role("button", name="Rotate again", exact=True).wait_for(timeout=180_000)
     except BrowserTimeout:
-        raise CheckFailed("The rotation did not end") from None
+        raise CheckFailed(f"The rotation did not end ({_rotation_state(page, 1)})") from None
     check(bench.api("GET", "servers/" + server)["private_key_id"] == before,
           "The unreachable server moved to a new key")
 
