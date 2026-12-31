@@ -2,6 +2,7 @@ import subprocess
 
 from ..bench import check, docker, name, wait
 from ..deployment import containers, deploy
+from ..running import host
 
 BASE = "localhost:5000/testbench:1"
 
@@ -18,7 +19,7 @@ def _push(repository, tag, prefix=""):
 def _create(bench, image, tag=None, status=201):
     project = bench.project()
     env = bench.api("GET", f"projects/{project}/environments")[0]["uuid"]
-    data = dict(project_uuid=project, environment_uuid=env, server_uuid=bench.server, name=name(),
+    data = dict(project_uuid=project, environment_uuid=env, server_uuid=host(bench), name=name(),
                 autogenerate_domain=False, ports_exposes="8080", docker_registry_image_name=image)
     if tag:
         data["docker_registry_image_tag"] = tag
@@ -88,7 +89,7 @@ def test_PRIM_03(bench):
     env = bench.api("GET", f"projects/{project}/environments")[0]["uuid"]
     bench.step = "Send a tag in the image name and in the tag field"
     reply = bench.http.request("POST", "applications/dockerimage", json=dict(
-        project_uuid=project, environment_uuid=env, server_uuid=bench.server, name=name(),
+        project_uuid=project, environment_uuid=env, server_uuid=host(bench), name=name(),
         autogenerate_domain=False, ports_exposes="8080",
         docker_registry_image_name=BASE, docker_registry_image_tag="1"))
     check(reply.status_code in (201, 422), "The request with two tags has an unexpected status")
