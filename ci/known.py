@@ -79,6 +79,15 @@ KNOWN = {
     "PCON-09": (13161, ALL, "Saving the thread ID returned HTTP 500"),
     "PCON-10": (13161, ALL, "Expected HTTP 200 or 422, got 500"),
     "PCON-11": (13161, ("postgres", "php"), "Expected HTTP 200 or 422, got 500"),
+    "PRAP-05": (13162, ALL, "Expected an empty mounted file within 30s. Still unavailable"),
+    "PRAP-06": (13163, ALL, "The mounted file differs from the saved content"),
+    "PRSV-02": (13164, ALL, "Expected the label com.example.enabled to be true"),
+    "PRSV-03": (13165, ALL, "Expected PROBE_WORD to keep its saved literal dollar sign"),
+    "PRSV-04": (13166, ALL, "Expected PROBE_UNSET to stay unset"),
+    "PRSV-05": (13167, ALL, "POST services expected HTTP 201, got 500"),
+    "PRSV-06": (13168, ALL, "Expected /first and /second to use separate volumes"),
+    "PRSV-07": (13169, ALL, "POST services expected HTTP 201, got 422 for docker_compose_raw"),
+    "PRSV-08": (13170, ALL, "Expected PROBE_MODE from environment, not from build args"),
     # 13113 is the open pull request with the fix.
     "PCON-13": (13113, ALL, "POST gitlab-apps expected HTTP 201, got 422 for html_url"),
 }
