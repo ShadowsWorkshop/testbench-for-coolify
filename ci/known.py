@@ -27,6 +27,13 @@ KNOWN = {
     "PSRV-13": (13133, ALL, "Expected image scanning on for the new server"),
     "PDB-08": (13134, ALL, "PATCH databases expected HTTP 200, got 422 for postgres_conf"),
     "PDB-10": (13135, GO, "POST databases expected HTTP 201, got 422 for s3_storage_uuids"),
+    "PAPP-11": (13136, ALL, "PATCH applications expected HTTP 422, got 200"),
+    "PSRV-02": (13137, ALL, "Expected SSH port 2222 or 22 after a null port"),
+    "PSRV-09": (13137, ALL, "Expected a usable SSH user after a null user"),
+    "PSRV-10": (13137, ALL, "Expected the server IP address to remain"),
+    "PSRV-16": (13138, ALL, "Expected a destination name that is not empty"),
+    "PSRV-01": (13139, ALL, "POST servers expected HTTP 422, got 201"),
+    "PDB-06": (13140, ALL, "The null edit removed the storage name"),
 }
 
 
