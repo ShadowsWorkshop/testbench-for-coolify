@@ -1,5 +1,6 @@
 """Exercise signed application webhooks and preview deployments using local Git refs."""
 from contextlib import contextmanager, suppress
+import errno
 import hmac
 import ipaddress
 import json
@@ -8,6 +9,7 @@ from pathlib import Path
 import secrets
 import subprocess
 from tempfile import TemporaryDirectory
+import time
 from uuid import uuid4
 
 import httpx
@@ -15,15 +17,29 @@ import pytest
 
 from ..bench import BASE, CheckFailed, check, docker as run_docker, name, wait
 from ..deployment import queue
-from ..running import host, inspect, proxy, withdrawn
+from ..running import host, inspect
 
 IMAGE = "python:3.12.11-alpine3.22"
-DOCKERFILE = """FROM alpine:3.22.2
-COPY site/ /site/
-EXPOSE 8080
-CMD ["busybox", "httpd", "-f", "-p", "8080", "-h", "/site"]
+DOCKERFILE = """FROM nginx:1.29.4-alpine
+COPY site/ /usr/share/nginx/html/
+EXPOSE 80
 """
 MAIN = "refs/heads/main"
+SHARD_BUDGET = 300
+
+
+def _time_left(bench):
+    left = bench.preview_deadline - time.monotonic()
+    check(left > 0, "The preview shard ran out of time")
+    return left
+
+
+def _wait(bench, probe, expected, timeout=25):
+    def bounded():
+        _time_left(bench)
+        return probe()
+
+    return wait(bounded, expected, min(timeout, max(1, int(_time_left(bench)))))
 
 
 def _docker(*args):
@@ -103,6 +119,9 @@ class Repository:
 def _repository(bench, *, keep_sqlite=False):
     if _go_sqlite(bench) and not keep_sqlite:
         pytest.skip("Go with SQLite returns HTTP 500 for manual webhooks. PRPV-01 tracks this finding.")
+    if not hasattr(bench, "preview_deadline"):
+        bench.preview_deadline = time.monotonic() + SHARD_BUDGET
+    _time_left(bench)
     host(bench)
     bench.step = "Start the runner Git HTTP fixture"
     with TemporaryDirectory() as temporary:
@@ -122,8 +141,8 @@ def _repository(bench, *, keep_sqlite=False):
             check(port.isdecimal(), "Docker did not publish the Git HTTP fixture port")
             repo.url = f"http://{gateway}:{port}/{repo.full_name}.git"
             bench.step = "Verify that Git serves the main ref from the runner"
-            wait(lambda: bool(_git("ls-remote", repo.url, MAIN, env=repo.env, missing_ok=True)),
-                 "the local Git ref", 45)
+            _wait(bench, lambda: bool(_git("ls-remote", repo.url, MAIN, env=repo.env, missing_ok=True)),
+                  "the local Git ref", 15)
             yield repo
         finally:
             with suppress(CheckFailed):
@@ -131,11 +150,12 @@ def _repository(bench, *, keep_sqlite=False):
 
 
 def _application(bench, repo, provider="github", **settings):
+    _time_left(bench)
     project = bench.project()
     bench.step = "Create a Git application for the local repository"
     app = bench.api("POST", "applications/public", 201, dict(
         name=name(), project_uuid=project, environment_name="production", server_uuid=bench.server,
-        git_repository=repo.url, git_branch="main", build_pack="dockerfile", ports_exposes="8080",
+        git_repository=repo.url, git_branch="main", build_pack="dockerfile", ports_exposes="80",
         autogenerate_domain=False, instant_deploy=False, is_auto_deploy_enabled=True,
         is_preview_deployments_enabled=True,
         # The dumb HTTP fixture cannot serve a shallow clone.
@@ -149,6 +169,7 @@ def _application(bench, repo, provider="github", **settings):
 
 
 def _event(bench, provider, event, secret, payload):
+    timeout = min(10, _time_left(bench))
     body = json.dumps(payload, separators=(",", ":")).encode()
     delivery = str(uuid4())
     headers = {"Content-Type": "application/json"}
@@ -160,7 +181,7 @@ def _event(bench, provider, event, secret, payload):
         headers |= {"X-Gitlab-Event": "Push Hook", "X-Gitlab-Event-UUID": delivery, "X-Gitlab-Token": secret}
     try:
         response = httpx.post(f"{BASE}/webhooks/source/{provider}/events/manual", content=body,
-                              headers=headers, trust_env=False, timeout=20)
+                              headers=headers, trust_env=False, timeout=timeout)
     except httpx.TransportError:
         raise CheckFailed("The manual webhook did not return an HTTP response") from None
     check(response.status_code == 200, f"The manual webhook returned HTTP {response.status_code}")
@@ -213,7 +234,7 @@ def _finished(bench, deployment):
         check(status == "finished", "Coolify did not finish the expected deployment")
         return True
 
-    wait(complete, "the deployment to finish", 150)
+    _wait(bench, complete, "the deployment to finish", 35)
 
 
 def _deployed(bench, route, sha, number=0):
@@ -223,7 +244,7 @@ def _deployed(bench, route, sha, number=0):
         return next((row["deployment_uuid"] for row in _history(bench, route)
                      if row.get("commit") == sha and int(row.get("pull_request_id") or 0) == number), None)
 
-    deployment = wait(queued, "a deployment record for the delivered commit", 60)
+    deployment = _wait(bench, queued, "a deployment record for the delivered commit")
     _finished(bench, deployment)
 
 
@@ -243,75 +264,100 @@ def _containers(route, number, all_states=False):
 
 
 def _container_http(row, path="/"):
-    for network in row["NetworkSettings"]["Networks"].values():
-        try:
-            address = ipaddress.IPv4Address(network.get("IPAddress") or "")
-        except ValueError:
-            continue
-        try:
-            return httpx.get(f"http://{address}:8080{path}", timeout=2, trust_env=False)
-        except httpx.TransportError:
-            continue
-    return None
+    if not row["State"]["Running"]:
+        return None, "The deployment target container is not running"
+    networks = row["NetworkSettings"].get("Networks") or {}
+    network = next(iter(networks.values()), {})
+    try:
+        address = ipaddress.ip_address(network.get("IPAddress") or network.get("GlobalIPv6Address") or "")
+    except ValueError:
+        return None, "The deployment target container has no address on its first network"
+    exposed = row["Config"].get("ExposedPorts") or {}
+    port = next((entry.removesuffix("/tcp") for entry in exposed if entry.endswith("/tcp")), None)
+    if not port:
+        return None, "The deployment target container has no exposed TCP port"
+    hostname = f"[{address}]" if address.version == 6 else str(address)
+    try:
+        return httpx.get(f"http://{hostname}:{port}{path}", timeout=2, trust_env=False), None
+    except httpx.TransportError as error:
+        cause = error
+        while cause is not None:
+            if isinstance(cause, OSError) and cause.errno == errno.ECONNREFUSED:
+                return None, "The deployment target refused the HTTP connection"
+            cause = cause.__cause__
+        return None, "The deployment target did not respond to the HTTP connection"
 
 
 def _container(bench, route, number, marker):
     bench.step = "Wait for the selected container to serve the expected Git marker"
-    saw_container = saw_response = saw_page = False
+    reason = "No running container appeared for the deployment target"
 
     def ready():
-        nonlocal saw_container, saw_response, saw_page
-        for row in _containers(route, number):
-            saw_container = True
-            reply = _container_http(row)
-            if reply is not None:
-                saw_response = True
-                if reply.status_code == 200:
-                    saw_page = True
-                    if reply.text == marker:
-                        return row
+        nonlocal reason
+        rows = _containers(route, number, all_states=True)
+        if not rows:
+            reason = "No container appeared for the deployment target"
+        for row in sorted(rows, key=lambda row: (row["State"]["Running"], row["State"]["StartedAt"]), reverse=True):
+            reply, failure = _container_http(row)
+            if failure:
+                reason = failure
+            elif reply.status_code != 200:
+                reason = "The deployment target returned an unexpected HTTP status code"
+            elif reply.text != marker:
+                reason = "The deployment target served unexpected HTTP content"
+            else:
+                return row
+            if row["State"]["Running"]:
+                break
         return None
 
     try:
-        return wait(ready, "the deployed Git marker over HTTP", 60)
+        return _wait(bench, ready, "the deployed Git marker over HTTP", 20)
     except CheckFailed as error:
         if not str(error).startswith("Expected the deployed Git marker over HTTP"):
             raise
-        if not saw_container:
-            raise CheckFailed("No running container appeared for the deployment target") from None
-        if not saw_response:
-            raise CheckFailed("The running deployment target did not answer HTTP on port 8080") from None
-        if not saw_page:
-            raise CheckFailed("The running deployment target did not return HTTP 200 for its index") from None
-        raise CheckFailed("The running application served the wrong Git marker") from None
+        raise CheckFailed(reason) from None
 
 
-def _http(bench, hostname, marker):
-    bench.step = "Check that the preview responds through the proxy"
+def _http(bench, hostname, marker=None):
+    bench.step = ("Wait for the proxy to withdraw the closed preview domain" if marker is None
+                  else "Check that the preview responds through the proxy")
 
     def answer():
         try:
             reply = httpx.get("http://127.0.0.1/", headers={"Host": hostname}, timeout=3, trust_env=False)
         except httpx.TransportError:
             return False
-        return reply.status_code == 200 and reply.text == marker
+        return reply.status_code in (404, 503) if marker is None else reply.status_code == 200 and reply.text == marker
 
-    wait(answer, "the expected preview response through the proxy", 60)
+    _wait(bench, answer, "the expected preview response through the proxy", 20)
 
 
 def _start_proxy(bench):
+    bench.step = "Start the Coolify proxy through the API"
+    route = f"servers/{bench.server}/proxy"
+
+    def ready():
+        return (row := inspect("coolify-proxy")) and row["State"]["Running"]
+
     try:
-        proxy(bench)
+        if ready():
+            return
+        if (bench.api("GET", route).get("proxy_type") or "").upper() in ("", "NONE"):
+            bench.api("PATCH", route, 200, {"proxy_type": "TRAEFIK"})
+        else:
+            bench.api("POST", route + "/restart", 200, {})
+        _wait(bench, ready, "the proxy container to run")
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
         raise CheckFailed("The preview fixture proxy could not start") from None
 
 
 def _closed(bench, route, number):
     bench.step = "Wait for the closed preview record to disappear"
-    wait(lambda: all(int(row["pull_request_id"]) != number for row in _rows(bench, route)),
-         "removal of the preview record", 60)
+    _wait(bench, lambda: all(int(row["pull_request_id"]) != number for row in _rows(bench, route)),
+          "removal of the preview record", 20)
     bench.step = "Wait for removal of the closed preview containers"
-    wait(lambda: not _containers(route, number, all_states=True), "removal of the preview containers", 60)
+    _wait(bench, lambda: not _containers(route, number, all_states=True), "removal of the preview containers", 20)
 
 
 def _preview(bench, route, number):
@@ -348,8 +394,7 @@ def test_PRPV_01(bench):
         _http(bench, preview_host, "second preview")
         _pr(bench, repo, secret, "closed", second)
         _closed(bench, route, 1)
-        bench.step = "Wait for the proxy to withdraw the closed preview domain"
-        withdrawn(preview_host)
+        _http(bench, preview_host)
 
 
 def test_PRPV_02(bench):
@@ -362,7 +407,7 @@ def test_PRPV_02(bench):
         sha = repo.pull("templated preview")
         _pr(bench, repo, secret, "opened", sha)
         bench.step = "Wait for the preview record with its rendered domain"
-        rows = wait(lambda: _rows(bench, route), "the preview record", 60)
+        rows = _wait(bench, lambda: _rows(bench, route), "the preview record")
         check(len(rows) == 1 and rows[0].get("domains", rows[0].get("fqdn")) == f"http://review-1.{hostname}",
               "The preview domain did not expand the documented placeholders")
         _deployed(bench, route, sha, 1)
@@ -448,7 +493,7 @@ def test_PRPV_04(bench):
         _pr(bench, repo, secret, "closed", sha)
         _closed(bench, route, 1)
         bench.step = "Verify cleanup removed the preview volume and kept the production marker"
-        wait(lambda: not _volume_exists(preview_volume), "removal of the named preview volume", 60)
+        _wait(bench, lambda: not _volume_exists(preview_volume), "removal of the named preview volume", 20)
         check(_docker("exec", production["Id"], "cat", "/probe-data/marker") == "production",
               "Closing the preview changed the production volume")
 
@@ -488,9 +533,9 @@ def test_PRPV_06(bench):
         _deployed(bench, route, removed)
         container = _container(bench, route, 0, "production")
         bench.step = "Check that the deployed tree no longer contains the deleted file"
-        reply = _container_http(container, "/obsolete.txt")
-        check(reply is not None, "The running application did not answer the deleted-file request")
-        check(reply.status_code == 404, "The running application still serves the deleted file")
+        reply, failure = _container_http(container, "/obsolete.txt")
+        check(reply is not None, failure)
+        check(reply.status_code == 404, "The deleted file request returned an unexpected HTTP status code")
         _no_deploy(bench, route, removed)
 
 
@@ -502,6 +547,7 @@ def test_PRPV_07(bench):
         sha = repo.commit(MAIN, {"site/index.html": "watched change"}, parent=repo.base)
         visible = []
         for revision in range(20):
+            _time_left(bench)
             sha = repo.commit(MAIN, {"docs/note.txt": f"revision {revision}"}, parent=sha, message="Update docs")
             visible.append(_commit(sha, "Update docs", modified=["docs/note.txt"]))
         _push(bench, repo, secret, repo.base, sha, visible, provider="gitlab", total=21)
