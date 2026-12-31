@@ -81,7 +81,9 @@ def _schedule(bench, route, **fields):
 
 
 def _executions(bench, schedule):
-    return bench.api("GET", schedule + "/executions")["executions"] or []
+    # The 4.8 release returns a list. The API description on main wraps it in "executions".
+    rows = bench.api("GET", schedule + "/executions")
+    return (rows["executions"] if isinstance(rows, dict) else rows) or []
 
 
 def _successful(bench, schedule, count=1, previous=()):
