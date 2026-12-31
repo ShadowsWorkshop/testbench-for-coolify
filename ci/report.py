@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 from hunt import HUNTS, TRIALS, sequence
+from known import reported
 from plan import CASES, PHP_VERSION
 
 GROUP = {case: group for group, cases in CASES.items() for case in cases}
@@ -93,8 +94,10 @@ def evaluate(matrix, shards, digest):
     rows = {}
     traces = {}
     notes = []
-    counts = {"passed": 0, "failed": 0, "blocked": 0}
+    counts = {"passed": 0, "failed": 0, "blocked": 0, "known": 0}
     failures = {}
+    known = {}
+    fixed = {}
     blocked = []
     issues = []
     observations = {}
@@ -133,7 +136,7 @@ def evaluate(matrix, shards, digest):
         for case in cases:
             try:
                 record = by_id[case]
-                if record["status"] not in ("passed", "failed", "blocked"):
+                if record["status"] not in counts or (record["status"] == "known" and not record.get("issue")):
                     raise ValueError("Bad result")
                 float(record["seconds"])
             except (KeyError, ValueError, TypeError):
@@ -173,13 +176,17 @@ def evaluate(matrix, shards, digest):
                     notes.append(f"- {case} · Check `{folder.name}/{case}-issue.md` for reproduction details.")
             counts[status] += 1
             complete &= status != "blocked"
-            passed &= status == "passed"
+            passed &= status in ("passed", "known")
+            if status == "passed" and reported(case, profile):
+                fixed.setdefault((case, reported(case, profile)), []).append(profile)
             rows.setdefault(case, {})[profile] = (status, float(record["seconds"]))
             if status != "passed":
                 detail = " ".join(str(record.get("detail") or "No details recorded").split())
                 notes.append(f"- **{profile} / {case}** {detail}")
                 target = f"{db}/{label}"
-                if status == "failed":
+                if status == "known":
+                    known.setdefault((case, record["issue"]), []).append(profile)
+                elif status == "failed":
                     failures.setdefault((case, detail), []).append(profile if case in HUNTS else target)
                 else:
                     blocked.append(f"BLOCKED {case} {target}: {short_error(detail)}")
@@ -199,7 +206,8 @@ def evaluate(matrix, shards, digest):
             comparison = ", ".join(f"{labels[key]} {states[key][0]}" for key in columns if key in states)
             differences.append(f"DIFF {case}: {comparison}")
     # Put counts and failed assertions first in the watcher's limited log excerpt.
-    totals = ", ".join(f"{count} {status}" for status, count in counts.items())
+    totals = ", ".join(f"{count} {status}" for status, count in counts.items()
+                       if count or status != "known")
     summary = [totals]
     if planned:
         stats = f"Hunt seed {os.environ['FUZZ_SEED']} · {attempted}/{planned} generated actions attempted"
@@ -220,9 +228,12 @@ def evaluate(matrix, shards, digest):
             detail = detail.removeprefix(f"call / {DESCRIPTIONS[case]} ")
         summary.append(f"FAILED {case} {', '.join(targets)}: {short_error(detail)}")
     summary.extend(differences)
+    summary.extend(f"FIXED {case} {', '.join(targets)}: passes now, verify {issue} and update ci/known.py"
+                   for (case, issue), targets in fixed.items())
+    summary.extend(f"KNOWN {case} {', '.join(targets)}: {issue}" for (case, issue), targets in known.items())
     summary.extend(f"INCOMPLETE {issue}" for issue in issues)
     summary.extend(blocked)
-    highlights = [f"- {difference}" for difference in differences]
+    highlights = [f"- {line}" for line in summary if line.startswith(("DIFF", "FIXED", "KNOWN"))]
     return complete, passed, "\n".join(highlights + [""] + lines + [""] + notes), summary
 
 

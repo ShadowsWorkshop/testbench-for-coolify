@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from hunt import HUNTS, TRIALS, sequence, shortest
+from known import ALL, GO, KNOWN, known_issue
 from plan import BROWSER, PHP_CASES, PHP_VERSION, main, previous_digest, resolve, select
 from report import DESCRIPTIONS, evaluate, main as report_main
 
@@ -332,6 +333,49 @@ class WorkflowTests(unittest.TestCase):
             ])
             self.assertEqual(table.count(f"call / {DESCRIPTIONS[case]}"), 3)
 
+    def test_known_cases_exist(self):
+        self.assertLessEqual(KNOWN.keys(), DESCRIPTIONS.keys())
+
+    @patch.dict("known.KNOWN", {"H-69": (13125, ALL, r"Expected ports \d+, GET returned 80"),
+                                "H-13": (13119, ("php",), "PATCH projects expected HTTP 409, got 500")}, clear=True)
+    def test_known_issue_needs_the_reported_error(self):
+        self.assertEqual(known_issue("H-69", "php", "Expected ports 8723, GET returned 80"),
+                         "coollabsio/coolify#13125")
+        for case, profile, error in (
+            ("H-69", "php", "Expected ports 8723, GET returned 3000"),
+            ("H-69", "php", "POST applications expected HTTP 201, got 500"),
+            ("H-13", "sqlite", "PATCH projects expected HTTP 409, got 500"),
+            ("H-13", "php", "PATCH projects expected HTTP 409, got 500. Found 2 environments named qa-blue"),
+            ("H-01", "php", "Expected ports 8723, GET returned 80"),
+        ):
+            self.assertIsNone(known_issue(case, profile, error))
+
+    @patch.dict("known.KNOWN", {"APP-11": (13124, GO, "Creation lost the zero tag")}, clear=True)
+    def test_known_and_fixed_issues_pass(self):
+        matrix = select(dict(test_id="APP-11"))
+        issue = "coollabsio/coolify#13124"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def report(**results):
+                for job in matrix["include"]:
+                    folder = root / f"results-{job['database']}-{job['cluster']}"
+                    folder.mkdir(exist_ok=True)
+                    (folder / "job.json").write_text(json.dumps(dict(job, digest=DIGEST, elapsed=1)))
+                    row = dict(id="APP-11", seconds=1, detail="Creation lost the zero tag", **results[job["database"]])
+                    (folder / "cases.json").write_text(json.dumps([row]))
+                complete, passed, _, summary = evaluate(matrix, root, DIGEST)
+                return complete, passed, summary
+
+            known = dict(status="known", issue=issue)
+            self.assertEqual(report(postgres=known, sqlite=dict(status="passed")), (True, True, [
+                "1 passed, 0 failed, 0 blocked, 1 known",
+                f"FIXED APP-11 sqlite: passes now, verify {issue} and update ci/known.py",
+                f"KNOWN APP-11 postgres: {issue}",
+            ]))
+            self.assertEqual(report(postgres=known, sqlite=dict(status="failed"))[:2], (True, False))
+            self.assertEqual(report(postgres=known, sqlite=dict(status="known"))[:2], (False, False))
+
     def test_report_summary_and_replay(self):
         for case, rounds, suite in (("FZ-01", "4", "full"), ("FZ-01", "1", "standard"),
                                     ("CORE-01", "1", None)):
@@ -409,6 +453,7 @@ class WorkflowTests(unittest.TestCase):
             job["php_digest"] = DIGEST
             self.assertEqual(evaluate(matrix, root, PHP_DIGEST)[3][0], "0 passed, 0 failed, 2 blocked")
 
+    @patch.dict("known.KNOWN", clear=True)
     def test_failed_case_and_incomplete_shard(self):
         matrix = select({})
         with tempfile.TemporaryDirectory() as tmp:

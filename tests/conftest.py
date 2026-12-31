@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import sync_playwright
 
+from ci.known import known_issue
 from .bench import BASE, EMAIL, Bench, CheckFailed, check, open_screen
 
 OUT = Path("results")
@@ -183,6 +184,13 @@ def pytest_runtest_makereport(item, call):
         failed = report.when == "call" and isinstance(error, AssertionError)
         record.update(status="failed" if failed else "blocked",
                       detail=f"{report.when} / {step} / {detail}")
+        profile = "php" if os.environ["CLUSTER"] == "php" else os.environ["DATABASE"]
+        issue = known_issue(key, profile, detail) if failed else None
+        if issue:
+            record.update(status="known", issue=issue)
+            # Pytest counts this as an expected failure, so the job stays green.
+            report.outcome = "skipped"
+            report.wasxfail = issue
     elif report.when == "call":
         record["status"] = "passed"
     if report.when == "teardown" or report.failed or report.skipped:
