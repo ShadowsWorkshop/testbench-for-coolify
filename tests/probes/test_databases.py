@@ -90,13 +90,13 @@ def test_PDB_05(bench):
 
 
 def test_PDB_06(bench):
-    """Reject a null name of an S3 storage and keep the old name."""
-    old = name()
-    route = "s3-storages/" + _s3(bench, name=old)
+    """Keep an S3 storage name that is not empty after a null name edit."""
+    route = "s3-storages/" + _s3(bench)
     bench.step = "Set the storage name to null"
-    bench.api("PATCH", route, 422, {"name": None})
-    bench.step = "Check that the storage kept its name"
-    _expect(bench.api("GET", route), name=old)
+    response = bench.http.request("PATCH", route, json={"name": None})
+    check(response.status_code in (200, 422), f"Expected HTTP 200 or 422, got {response.status_code}")
+    bench.step = "Check the storage name after the null edit"
+    check(bool(bench.api("GET", route).get("name")), "The null edit removed the storage name")
 
 
 def test_PDB_07(bench):

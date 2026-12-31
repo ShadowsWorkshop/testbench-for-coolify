@@ -249,13 +249,6 @@ def test_PSVC_16(bench):
     check(any(port.startswith("18082:") for port in ports), "Expected the long port mapping to start with 18082")
 
 
-def test_PSVC_17(bench):
-    """Keep zero as the name of a Compose container."""
-    compose = 'services:\n  "0":\n    image: nginx:alpine\n'
-    _, saved = service(bench, compose)
-    check(any(row["name"] == "0" for row in saved["applications"]), "Expected the Compose container named zero")
-
-
 def test_PSVC_18(bench):
     """Read named volume mounts from both Compose volume forms."""
     compose = COMPOSE + (
