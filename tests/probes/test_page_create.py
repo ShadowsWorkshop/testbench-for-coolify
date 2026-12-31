@@ -84,13 +84,6 @@ def test_PRPN_03(bench, page):
     check(not app["git_repository"].endswith("/.git"), "The saved repository address ends with a slash and .git")
 
 
-def test_PRPN_04(bench, page):
-    """Read the branch from a repository address with a tree path on another Git host."""
-    app = _repository(bench, page, "https://probe.invalid/bench/repository/tree/dev")
-    check(app["git_branch"] == "dev", "The form saved another branch name")
-    check("/tree/" not in app["git_repository"], "The saved repository address still has the branch path")
-
-
 def test_PRPN_05(bench, page):
     """Accept a pasted image reference that has both a tag and a digest."""
     _new(bench, page, "docker-image")

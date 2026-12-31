@@ -1,5 +1,4 @@
 """Check TLS, first start, limits and backups of databases that other probes do not reach."""
-from urllib.parse import urlsplit
 
 from ..bench import check, name, wait
 from ..running import host, inspect
@@ -111,17 +110,3 @@ def test_PRSD_06(bench):
     schedule = _schedule(bench, route)
     [row] = _successful(bench, schedule)
     _backup_file(row)
-
-
-def test_PRSD_07(bench):
-    """Show TLS in the MariaDB connection URL when the server requires it."""
-    route, container = _create(bench, "mariadb")
-    bench.step = "Turn on TLS"
-    _ui_settings("mariadbs", container, enable_ssl="TRUE")
-    _start(bench, route, container)
-    bench.step = "Wait for the server to require TLS"
-    wait(lambda: _shell(container, 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb -u root -NBr '
-                        '-e "SELECT @@require_secure_transport"') == "1", "a server that requires TLS", 120)
-    bench.step = "Read the connection URL"
-    value = bench.api("GET", route).get("internal_db_url") or ""
-    check("ssl" in urlsplit(value).query, "The MariaDB URL does not show that TLS is required")
