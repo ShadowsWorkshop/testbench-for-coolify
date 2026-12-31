@@ -127,6 +127,11 @@ KNOWN = {
     # 13178 is the open pull request with the fix.
     "PRDS-05": (13178, ("php",), "Expected the new timeout in the public proxy within 60s. Still unavailable"),
     # 13113 is the open pull request with the fix.
+    "PRVP-09": (13113, ALL, "Expected HTTP 200, got 422"),
+    "PRNF-02": (13113, ("php",), r"An unknown path does not serve index\.html with the setting on"),
+    "PRGS-04": (13113, ALL, "POST gitlab-apps expected HTTP 201, got 422 for html_url"),
+    "PRSD-03": (13113, ALL, "Coolify accepted a limit that the database cannot start with"),
+    "PRPK-02": (13113, ALL, "The form saved public_port after the API refused it with HTTP 422"),
     "PCON-13": (13113, ALL, "POST gitlab-apps expected HTTP 201, got 422 for html_url"),
 }
 
