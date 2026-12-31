@@ -1,10 +1,11 @@
 """Start resources on the disposable Docker host and read what Docker really runs."""
 import json
 import subprocess
+import time
 
 import httpx
 
-from .bench import check, docker, name, token, wait
+from .bench import CheckFailed, check, docker, name, token, wait
 from .deployment import containers, create, deploy, encoded
 
 IMAGE = "localhost:5000/testbench:1"
@@ -94,3 +95,29 @@ def serves(bench, port, text):
         return reply.status_code == 200 and reply.text == text
 
     check(wait(probe, "the marker on the published port", 60), "The published port has no response")
+
+
+def withdrawn(hostname, container):
+    """Wait until the proxy has no route for the host. If it keeps one, name the part that is stale."""
+    def status(seconds):
+        end = time.monotonic() + seconds
+        while True:
+            try:
+                code = httpx.get("http://127.0.0.1/", timeout=3, trust_env=False,
+                                 headers={"Host": hostname}).status_code
+            except httpx.TransportError:
+                code = None
+            if code == 404 or time.monotonic() >= end:
+                return code
+            time.sleep(1)
+
+    code = status(45)
+    if code == 404:
+        return
+    check(not any(hostname in value for value in container["Config"]["Labels"].values()),
+          "The new container still has the old domain in its labels")
+    # The proxy reads the containers again after any container event.
+    docker("run", "--rm", "--entrypoint", "true", IMAGE)
+    if status(15) == 404:
+        raise CheckFailed("The proxy kept the old domain until another container started")
+    raise CheckFailed(f"The proxy still answers HTTP {code} for the old domain")

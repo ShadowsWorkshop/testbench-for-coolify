@@ -8,7 +8,7 @@ import httpx
 
 from ..bench import CheckFailed, check, docker, name, wait
 from ..deployment import containers, create, queue
-from ..running import IMAGE, database, host, inspect, running, serves, service
+from ..running import IMAGE, database, host, inspect, running, serves, service, withdrawn
 
 REGISTRY = "localhost:18500"
 REDIS = "redis:7.4.7-alpine"
@@ -209,18 +209,18 @@ def test_PRUP_07(bench):
 
     bench.step = "Replace the domain and redeploy"
     bench.api("PATCH", route, 200, {"domains": f"http://{new}"})
-    _deploy(bench, route)
+    container = _deploy(bench, route)
     bench.step = "Check the replacement route and require the original route to stop"
     _body(new, marker)
-    _status(old, 404)
+    withdrawn(old, container)
 
     bench.step = "Clear the domain and redeploy"
     bench.api("PATCH", route, 200, {"domains": None})
-    _deploy(bench, route)
+    container = _deploy(bench, route)
     serves(bench, 18501, marker)
     bench.step = "Check that the proxy withdrew the last domain of the running application"
-    _status(new, 404)
-    _status(old, 404)
+    withdrawn(new, container)
+    withdrawn(old, container)
 
 
 def _registry_row(bench, route):

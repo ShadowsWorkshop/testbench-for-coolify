@@ -1,12 +1,11 @@
 import socket
 import subprocess
-import time
 
 import httpx
 
-from ..bench import CheckFailed, check, docker, name, wait
+from ..bench import check, docker, name, wait
 from ..deployment import encoded
-from ..running import IMAGE, application, host, inspect, running, service
+from ..running import IMAGE, application, host, inspect, running, service, withdrawn
 from ..workloads import service_http
 
 REDIS = "redis:7.4.7-alpine"
@@ -113,18 +112,6 @@ def _reply(hostname, path, status, body=None, *, gzip=False):
                 and (not gzip or reply.headers.get("content-encoding") == "gzip"))
 
     wait(matches, f"the expected HTTP {status} response through the proxy", 45)
-
-
-def _withdrawn(hostname, container):
-    """Wait until the proxy has no route for the host. Tell a stale label from a stale proxy."""
-    end = time.monotonic() + 45
-    while (reply := _http(hostname)) is None or reply.status_code != 404:
-        if time.monotonic() >= end:
-            stale = any(hostname in value for value in container["Config"]["Labels"].values())
-            check(not stale, "The new container still has the old domain in its labels")
-            check(reply is not None, "The proxy did not answer")
-            raise CheckFailed(f"The proxy still answers HTTP {reply.status_code} for the old domain")
-        time.sleep(1)
 
 
 def test_PRPT_01(bench):
@@ -282,7 +269,7 @@ def test_PRPT_06(bench):
     check(values.get("SERVICE_FQDN_WEB") == second, "The container has a stale service FQDN")
     check(values.get("SERVICE_URL_WEB") == f"http://{second}", "The container has a stale service URL")
     _reply(second, "/", 200, marker)
-    _withdrawn(first, web)
+    withdrawn(first, web)
 
 
 def test_PRPT_07(bench):
@@ -301,7 +288,7 @@ def test_PRPT_07(bench):
     web, = _restart(bench, route, web)
     bench.step = "Check the cleared domain in the API and through the proxy"
     check(not bench.api("GET", part).get("fqdn"), "The Compose URL variable recreated a cleared domain")
-    _withdrawn(hostname, web)
+    withdrawn(hostname, web)
 
 
 def test_PRPT_08(bench):

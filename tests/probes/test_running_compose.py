@@ -127,8 +127,9 @@ def test_PRCP_07(bench):
     actual = environment(container)
     check(actual.get("PRCP_WITH_DEFAULT") == expected["PRCP_WITH_DEFAULT"], "The reference with a fallback lost it")
     check("PRCP_WITHOUT_DEFAULT" in actual, "The reference without a fallback is missing from the container")
+    check(actual["PRCP_WITHOUT_DEFAULT"] != "fallback", "The reference without a fallback received the other fallback")
     check(actual["PRCP_WITHOUT_DEFAULT"] == expected["PRCP_WITHOUT_DEFAULT"],
-          "The reference without a fallback received a value")
+          "The reference without a fallback received an unknown value")
 
 
 def test_PRCP_08(bench):
