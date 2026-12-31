@@ -1,4 +1,5 @@
 """Run on the planner before launching any Coolify jobs."""
+import ast
 import io
 import json
 import os
@@ -38,13 +39,28 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(smoke), 4)
         self.assertEqual(sum(len(j["cases"]) for j in smoke), 6)
         one = select(dict(database="sqlite", test_id="DEP-01"))
-        self.assertEqual(one["include"], [dict(database="sqlite", cluster="deployment", cases=["DEP-01"])])
+        self.assertEqual(one["include"], [dict(database="sqlite", cluster="deployment",
+                                               cases=["DEP-01"], browser=True)])
         with self.assertRaises(ValueError):
             select(dict(test_id="DEP-01", cluster="core"))
         with self.assertRaises(ValueError):
             select(dict(test_id="unknown"))
         with self.assertRaises(ValueError):
             resolve("other/repository:go")
+
+    def test_browser_selection(self):
+        cases = {}
+        for path in (Path(__file__).resolve().parents[1] / "tests").glob("test_*.py"):
+            for fn in ast.parse(path.read_text()).body:
+                if isinstance(fn, ast.FunctionDef) and fn.name.startswith("test_"):
+                    case = fn.name[5:].replace("_", "-")
+                    self.assertNotIn(case, cases)
+                    cases[case] = any(arg.arg == "page" for arg in fn.args.args)
+        planned = [case for job in select({"database": "sqlite"})["include"] for case in job["cases"]]
+        self.assertCountEqual(planned, list(cases))
+        for case, browser in cases.items():
+            job = select({"test_id": case})["include"][0]
+            self.assertEqual(job["browser"], browser, case)
 
     def test_skip_only_completed_schedule(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {

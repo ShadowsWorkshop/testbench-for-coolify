@@ -86,8 +86,22 @@ jobs:
           echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
           python -m pip install --only-binary=:all: --no-deps -r requirements.txt
           python -m pip check
-          if [[ "$CASES" == *CORE-01* || "$CASES" == *CORE-02* || "$CASES" == *CORE-04* || "$CLUSTER" == deployment || "$CASES" == *SVC-01* ]]; then
+      - name: Prepare Chromium
+        if: matrix.browser
+        run: |
+          # Hosted runners usually have the libraries needed by the headless shell.
+          check_browser() {
+            python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as playwright:
+              playwright.chromium.launch().close()
+          PY
+          }
+          python -m playwright install chromium --only-shell
+          if ! check_browser; then
+            echo "Chromium launch failed. Installing system dependencies."
             python -m playwright install --with-deps chromium --only-shell
+            check_browser
           fi
       - name: Start seeded production instance
         run: bash ci/start.sh

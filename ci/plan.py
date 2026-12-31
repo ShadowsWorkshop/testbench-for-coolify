@@ -15,6 +15,7 @@ CASES = {
     "services": ["SVC-01", "SVC-02"],
 }
 SMOKE = {"CORE-01", "CORE-02", "DEP-01"}
+BROWSER = {"CORE-01", "CORE-02", "CORE-04", "DEP-01", "DEP-02", "DEP-03", "SVC-01"}
 DIGEST = r"sha256:[a-f0-9]{64}"
 
 
@@ -34,7 +35,8 @@ def select(inputs):
         ]
         for db in ("postgres", "sqlite"):
             if selected and database in ("both", db):
-                jobs.append(dict(database=db, cluster=group, cases=selected))
+                jobs.append(dict(database=db, cluster=group, cases=selected,
+                                 browser=not BROWSER.isdisjoint(selected)))
     if not jobs:
         raise ValueError("No matching case. Check the test ID and cluster.")
     return {"include": jobs}
