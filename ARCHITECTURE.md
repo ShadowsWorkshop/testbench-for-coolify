@@ -63,9 +63,13 @@ The lifecycle jobs use two tags of the fixture image. Only the second adds a pre
 
 The applications jobs use a single server build slot for the cancellation case and restore the original limit afterwards. The variable case queues a pair of deployments in separate projects and checks each HTTP response.
 
+The deployment jobs also cancel a replacement while its helper container is running. They check that the helper disappears, the original endpoint still serves the old value and a new deployment can finish. This exercises user cancellation. A worker crash during a build remains a separate scenario.
+
 The recovery job runs only on SQLite. The test process pipes the compressed database through Docker and keeps its copy in memory. Coolify's own temporary files and pre-restore copy stay on the disposable runner. The damaged copy has a valid gzip stream and a broken SQLite header. A successful restore must recover the project under its original UUID and support a new deployment.
 
 The database cases record the container start time before requesting a restart. They wait for a different start time and a healthy container before reading the marker through the native client. The service cases also check Coolify's activity result and make a direct HTTP request on the service network.
+
+For PostgreSQL and MySQL, Coolify writes a one-time backup to the disposable server. The test edits a source row after the backup finishes. It imports the saved file through Coolify into a fresh instance in another project and queries both instances independently. The backup stays on the runner and is excluded from report artifacts.
 
 Record setup, test and cleanup times separately. When a cluster delays the run, split the slowest scenarios across shards. Later, assign the longest measured cases first to the shard with the lowest total time. Use the same assignment for both databases and a stable ID order for ties. Compare time saved with the cost of starting another instance.
 

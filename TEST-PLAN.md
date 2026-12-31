@@ -1,6 +1,6 @@
 # Coolify test plan
 
-Checkboxes track verification. Phase 1 has eight implemented cases in [Core](tests/test_core.py) and [Deployment](tests/test_deployment.py). Check an item only after the case runs in GitHub Actions and the report shows the expected result for each applicable profile. Keep the ID when a test moves to another file or shard.
+Checkboxes track verification. Phase 1 covers [Core](tests/test_core.py) and [Deployment](tests/test_deployment.py). Check an item only after the case runs in GitHub Actions and the report shows the expected result for each applicable profile. Keep the ID when a test moves to another file or shard.
 
 Run shared Go cases on **both PostgreSQL and SQLite**. A profile name always refers to Coolify's own database. Use synthetic data and a clean browser context for each case. Use the API for setup where helpful, but perform the action under test through the specified interface.
 
@@ -34,6 +34,7 @@ Use a tiny HTTP application from a pinned fixture image. The response must inclu
   5. Request the application from the runner. Require HTTP 200 and the exact marker. Delete the application and verify its container and endpoint disappear.
 - [x] **DEP-02 · Standard · Redeploy.** Start a separate application with marker A. Edit its runtime variable through the dashboard and deploy again. Require a new deployment ID and marker B. Restart the application and confirm B remains.
 - [x] **DEP-03 · Standard · Failure recovery.** Deploy a fixture with a deliberate build error. Check the deployment details and dashboard for a failed status and the known error. Fix the fixture, deploy again and verify the worker serves the new marker.
+- [ ] **DEP-04 · Standard · Active cancellation.** Cancel a replacement while the deployment helper is running. Check that the helper disappears and the original container still serves the live response. Deploy again and confirm that the cancelled revision stays cancelled.
 
 ### Prove the workflow
 
@@ -52,14 +53,16 @@ The standard suite adds [Compose](tests/test_compose.py), [databases](tests/test
 
 Run [the fuzz cluster](tests/test_fuzz.py) with the same seed on both profiles. Check each saved result against the requested change. Treat a matching failure on both databases as a failure.
 
-- [ ] **FZ-01** · Check project details and list after partial updates, clearing descriptions, Unicode and 255-character values.
-- [ ] **FZ-02** · Reject invalid lengths on create and update. Verify that a valid companion field does not change either.
-- [ ] **FZ-03** · Save the name and description of the same project concurrently. Require both changes.
-- [ ] **FZ-04** · Generate add, rename and delete operations. Compare the environment list and lookups with the expected state after every edit.
-- [ ] **FZ-05** · Check duplicate names after normalization, reuse after deletion and isolation between projects.
-- [ ] **FZ-06** · Compare literal values with quotes, dollar signs, newlines and Unicode at the API and inside a running container.
-- [ ] **FZ-07** · Save multilingual names at mobile and desktop widths. Reload and search for each name.
-- [ ] **FZ-08** · Deploy a missing tag over a healthy release. Require the original container and response after failure, then correct the tag and verify the new marker.
+- [x] **FZ-01** · Check project details and list after partial updates, clearing descriptions, Unicode and 255-character values.
+- [x] **FZ-02** · Reject invalid lengths on create and update. Verify that a valid companion field does not change either.
+- [x] **FZ-03** · Save the name and description of the same project concurrently. Require both changes.
+- [x] **FZ-04** · Generate add, rename and delete operations. Compare the environment list and lookups with the expected state after every edit.
+- [x] **FZ-05** · Check duplicate names after normalization, reuse after deletion and isolation between projects.
+- [x] **FZ-06** · Compare literal values with quotes, dollar signs, newlines and Unicode at the API and inside a running container.
+- [x] **FZ-07** · Save multilingual names at mobile and desktop widths. Reload and search for each name.
+- [x] **FZ-08** · Deploy a missing tag over a healthy release. Require the original container and response after failure, then correct the tag and verify the new marker.
+- [ ] **FZ-09** · Apply partial edits to health check settings in a generated order. Reject invalid HTTP status codes and confirm that the companion path change is discarded.
+- [ ] **FZ-10** · Deploy two sets of CPU and memory limits. Verify the API values, the running container's limits, container replacement and the served response.
 
 ### Dashboard and teams
 
@@ -101,6 +104,8 @@ Run [the fuzz cluster](tests/test_fuzz.py) with the same seed on both profiles. 
 - [ ] **DB-03** · Test a database import failure with a malformed fixture. Confirm that both the activity record and dashboard report the failure and a valid import can follow.
 - [x] **DB-04** · Deploy MySQL. Write a row with `mysql`, restart through Coolify and verify the row.
 - [x] **DB-05** · Deploy Redis. Use `redis-cli` to set a key, restart through Coolify and verify its value.
+- [ ] **DB-06** · Back up PostgreSQL to the runner, change the source and restore into a fresh PostgreSQL instance. Check the original rows in the target and the edit in the source.
+- [ ] **DB-07** · Repeat the server backup and restore with two MySQL instances. Verify both sets of rows through the MySQL client.
 - [x] **SVC-01** · Pick Umami in the one-click service UI. Check that its own PostgreSQL service becomes healthy and Umami answers `/api/heartbeat`. Repeat with SQLite as Coolify's database.
 - [x] **SVC-02** · Check Umami's application and database entries through `/services/{uuid}/applications` and `/services/{uuid}/databases`. Restart the service and confirm its data persists. Delete it with its disposable storage and verify cleanup.
 
