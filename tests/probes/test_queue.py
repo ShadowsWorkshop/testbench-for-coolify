@@ -151,7 +151,8 @@ def test_PRQU_07(bench):
         newer = _queued(bench, started, second)
         bench.step = "Wait for the newer deployment to start"
         wait(lambda: _status(bench, newer) != "queued", "the start of the newer deployment", 180)
-        check(_status(bench, older) == "finished", "The newer deployment started before the older one ended")
+        state = _status(bench, older)
+        check(state == "finished", f"The newer deployment started while the older one was {state}")
         wait_for_deployment(bench, newer)
 
 

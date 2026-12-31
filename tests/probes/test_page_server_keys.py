@@ -35,14 +35,17 @@ def _rotate(bench, page, key):
     bench.api("PATCH", "security/keys/" + key, 201, {"name": title})
     bench.step = "Start the key rotation in the dashboard"
     open_screen(page, "/security/private-key")
+    missing = "the edit button of the key"
     try:
         page.get_by_role("button", name="Edit " + title, exact=True).click(timeout=60_000)
+        missing = "the Rotate key button in the key editor"
         editor = page.get_by_role("dialog", name="Edit Private Key")
         editor.get_by_role("button", name="Rotate key", exact=True).click(timeout=60_000)
+        missing = "the confirm button of the rotation"
         dialog = page.get_by_role("dialog", name="Rotate key")
         dialog.get_by_role("button", name=re.compile("^Rotate (key|again)$")).click(timeout=60_000)
     except BrowserTimeout:
-        raise CheckFailed("The dashboard does not offer the key rotation") from None
+        raise CheckFailed("The dashboard does not offer " + missing) from None
     return dialog
 
 
