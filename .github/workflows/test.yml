@@ -14,11 +14,11 @@ on:
         default: both
       suite:
         type: choice
-        options: [standard, smoke, full]
+        options: [standard, smoke, full, hunt]
         default: standard
       cluster:
         type: choice
-        options: [all, core, deployment, compose, databases, services, runtime, applications, lifecycle, fuzz, recovery, php]
+        options: [all, core, deployment, compose, databases, services, runtime, applications, lifecycle, fuzz, recovery, php, hunt]
         default: all
       test_id:
         description: Optional case ID (overrides suite)
@@ -47,7 +47,6 @@ jobs:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       digest: ${{ steps.plan.outputs.digest }}
-      skip: ${{ steps.plan.outputs.skip }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -65,7 +64,6 @@ jobs:
 
   test:
     needs: plan
-    if: needs.plan.outputs.skip == 'false'
     name: ${{ matrix.cluster == 'php' && 'PHP' || 'Go' }} / ${{ matrix.database }} / ${{ matrix.cluster }} / ${{ matrix.shard || '1 of 1' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -101,7 +99,7 @@ jobs:
 
   report:
     needs: [plan, test]
-    if: always() && needs.plan.result == 'success' && needs.plan.outputs.skip == 'false'
+    if: always() && needs.plan.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

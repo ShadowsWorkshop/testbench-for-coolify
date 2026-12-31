@@ -3,11 +3,14 @@ import json
 import os
 from pathlib import Path
 
+from hunt import HUNTS, TRIALS, sequence
 from plan import CASES, PHP_VERSION
 
 GROUP = {case: group for group, cases in CASES.items() for case in cases}
+GROUP.update({case: "hunt / " + domain for case, (domain, _) in HUNTS.items()})
 
 DESCRIPTIONS = {
+    **{case: title for case, (_, title) in HUNTS.items()},
     "CORE-01": "Sign in, reload the team and sign out",
     "CORE-02": "Create, rename and delete a project across dashboard and API",
     "CORE-03": "Find, rename and remove staging by name and UUID",
@@ -61,6 +64,22 @@ DESCRIPTIONS = {
 }
 
 
+def hunt_evidence(folder, case, scripts, passed):
+    actual = json.loads((folder / f"{case}.json").read_text())
+    seen = json.loads((folder / f"{case}-observed.json").read_text())
+    if actual != scripts or not isinstance(seen, list) or len(seen) > TRIALS:
+        raise ValueError("Unexpected hunt inputs or trials")
+    if passed and len(seen) != TRIALS:
+        raise ValueError("Missing trials")
+    for steps, events in zip(scripts, seen):
+        actions = [step["action"] for step in steps]
+        if [event["action"] for event in events] != actions[:len(events)]:
+            raise ValueError("Unexpected action sequence")
+        if passed and (len(events) != len(steps) or any("status" not in event for event in events)):
+            raise ValueError("Missing observations")
+    return seen
+
+
 def evaluate(matrix, shards, digest):
     complete = True
     passed = True
@@ -71,6 +90,10 @@ def evaluate(matrix, shards, digest):
     failures = []
     blocked = []
     issues = []
+    observations = {}
+    differences = []
+    attempted = 0
+    planned = 0
     expected = set()
     for job in matrix["include"]:
         db, cluster = job["database"], job["cluster"]
@@ -116,6 +139,25 @@ def evaluate(matrix, shards, digest):
                     issues.append(f"{case} has empty or different inputs across profiles")
                     complete = passed = False
             status = record["status"]
+            if case in HUNTS:
+                scripts = [sequence(os.environ["FUZZ_SEED"], case, i) for i in range(TRIALS)]
+                planned += sum(map(len, scripts))
+                if status != "blocked":
+                    try:
+                        seen = hunt_evidence(folder, case, scripts, status == "passed")
+                        attempted += sum(map(len, seen))
+                        if status == "passed":
+                            other, reference = observations.setdefault(case, (profile, seen))
+                            if reference != seen:
+                                i = next(i for i in range(TRIALS) if seen[i] != reference[i])
+                                j = next(j for j, event in enumerate(seen[i]) if event != reference[i][j])
+                                differences.append(f"DIFF {case} {other} vs {profile} at trial {i+1}, step {j+1}")
+                                passed = False
+                    except (OSError, ValueError, TypeError, KeyError):
+                        issues.append(f"{case} {db}/{label} missing or inconsistent hunt evidence")
+                        complete = passed = False
+                if status == "failed":
+                    notes.append(f"- {case} · Check `{folder.name}/{case}-issue.md` for reproduction details.")
             counts[status] += 1
             complete &= status != "blocked"
             passed &= status == "passed"
@@ -135,7 +177,6 @@ def evaluate(matrix, shards, digest):
     columns = [key for key in labels if any(key in states for states in rows.values())]
     header = " | ".join(labels[key] for key in columns)
     lines = [f"| Cluster | Case | What we check | {header} |", "| " + "--- | " * (3 + len(columns))]
-    differences = []
     for case, states in rows.items():
         cells = " | ".join(f"{states[key][0]} ({states[key][1]:.1f}s)" if key in states else "—"
                            for key in columns)
@@ -146,6 +187,10 @@ def evaluate(matrix, shards, digest):
     # Put counts and failed assertions first in the watcher's limited log excerpt.
     totals = ", ".join(f"{count} {status}" for status, count in counts.items())
     summary = [totals, *failures, *differences, *(f"INCOMPLETE {issue}" for issue in issues), *blocked]
+    if planned:
+        stats = f"Hunt seed {os.environ['FUZZ_SEED']} · {attempted}/{planned} generated actions attempted"
+        summary.insert(1, stats)
+        notes.insert(0, stats)
     highlights = [f"- {difference}" for difference in differences]
     return complete, passed, "\n".join(highlights + [""] + lines + [""] + notes), summary
 
@@ -168,7 +213,10 @@ def main():
         else:
             images["Go"] = digest
     refs = "".join(f"{name} image `{value}`  \n" for name, value in images.items())
-    if any(case.startswith("FZ-") for job in matrix["include"] for case in job["cases"]):
+    if any(case in HUNTS for job in matrix["include"] for case in job["cases"]):
+        replay = (f"Hunt seed `{os.environ['FUZZ_SEED']}`. Use `hunt` and the case ID to replay across profiles. "
+                  "The matching artifact contains generated inputs, observations and issue drafts for failed checks.\n\n")
+    elif any(case.startswith("FZ-") for job in matrix["include"] for case in job["cases"]):
         suite = "full" if os.environ["FUZZ_ROUNDS"] == "4" else "standard"
         replay = (f"Replay with suite `{suite}`, fuzz seed "
                   f"`{os.environ['FUZZ_SEED']}` and the case ID. "

@@ -50,7 +50,7 @@ ROOT_USER_PASSWORD=$password
 AUTOUPDATE=false
 REGISTRY_URL=ghcr.io
 EOF
-if [[ "$CLUSTER" == fuzz || "$CLUSTER" == php ]]; then
+if [[ "$CLUSTER" == fuzz || "$CLUSTER" == php || "$CLUSTER" == hunt ]]; then
   # Generated edits each require multiple read-backs. Keep the budget finite even in full runs.
   echo 'API_RATE_LIMIT=2000' | sudo tee -a "$base/source/.env" >/dev/null
 fi

@@ -13,9 +13,15 @@ records = {}
 started = time.monotonic()
 
 
+def case_id(item):
+    if item.name.startswith("test_hunt["):
+        return item.callspec.params["case"]
+    return item.name.removeprefix("test_").replace("_", "-")
+
+
 def pytest_collection_modifyitems(items):
     wanted = os.environ["CASES"].split()
-    found = {item.name.removeprefix("test_").replace("_", "-"): item for item in items}
+    found = {case_id(item): item for item in items}
     if len(found) != len(items) or not set(wanted) <= found.keys():
         raise pytest.UsageError("Missing or duplicate case IDs")
     items[:] = [found[key] for key in wanted]
@@ -115,6 +121,8 @@ def evidence(item, key):
     inputs = dict(database=os.environ["DATABASE"], cluster=os.environ["CLUSTER"], test_id=key,
                   suite="full" if os.environ["FUZZ_ROUNDS"] == "4" else "standard",
                   fuzz_seed=os.environ["FUZZ_SEED"])
+    if key.startswith("H-"):
+        inputs["suite"] = "hunt"
     if inputs["cluster"] != "php":
         inputs["image"] = os.environ["DIGEST"]
     (OUT / f"{key}-replay.json").write_text(json.dumps(inputs, indent=2))
@@ -135,7 +143,7 @@ def evidence(item, key):
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
     report = (yield).get_result()
-    key = item.name.removeprefix("test_").replace("_", "-")
+    key = case_id(item)
     record = records.setdefault(key, {"id": key, "status": "blocked", "seconds": 0})
     record["seconds"] = round(record["seconds"] + report.duration, 3)
     record[report.when] = round(report.duration, 3)

@@ -9,6 +9,7 @@ from contextlib import chdir, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from hunt import HUNTS, TRIALS, sequence, shortest
 from plan import BROWSER, PHP_CASES, PHP_VERSION, main, previous_digest, resolve, select
 from report import DESCRIPTIONS, evaluate, main as report_main
 
@@ -124,27 +125,89 @@ class WorkflowTests(unittest.TestCase):
         for path in (Path(__file__).resolve().parents[1] / "tests").glob("test_*.py"):
             for fn in ast.parse(path.read_text()).body:
                 if isinstance(fn, ast.FunctionDef) and fn.name.startswith("test_"):
+                    if fn.name == "test_hunt":
+                        self.assertEqual([a.arg for a in fn.args.args], ["bench", "case"])
+                        continue
                     case = fn.name[5:].replace("_", "-")
                     self.assertNotIn(case, cases)
                     cases[case] = any(arg.arg == "page" for arg in fn.args.args)
         planned = [case for job in select({"database": "sqlite"})["include"] for case in job["cases"]]
         self.assertCountEqual(planned, list(cases))
-        self.assertCountEqual(planned, list(DESCRIPTIONS))
+        self.assertCountEqual(planned + list(HUNTS), list(DESCRIPTIONS))
         for case, browser in cases.items():
             job = select({"test_id": case})["include"][0]
             self.assertEqual(job["browser"], browser, case)
 
-    def test_skip_only_completed_schedule(self):
+    def test_schedule_always_hunts(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
             "GITHUB_OUTPUT": tmp + "/output", "GITHUB_STEP_SUMMARY": tmp + "/summary", "INPUTS": "{}",
         }), patch("plan.resolve", return_value=DIGEST), patch("plan.previous_digest") as previous:
-            for event, old, skip in [("schedule", DIGEST, True), ("schedule", None, False),
-                                     ("schedule", "older", False), ("workflow_dispatch", DIGEST, False)]:
+            for event, old, count in [("schedule", DIGEST, 12), ("schedule", None, 34),
+                                      ("schedule", "older", 34), ("workflow_dispatch", DIGEST, 22)]:
                 previous.return_value = old
                 os.environ["GITHUB_EVENT_NAME"] = event
                 Path(tmp + "/output").write_text("")
                 main()
-                self.assertIn("skip=" + str(skip).lower(), Path(tmp + "/output").read_text())
+                outputs = dict(line.split("=", 1) for line in Path(tmp + "/output").read_text().splitlines())
+                jobs = json.loads(outputs["matrix"])["include"]
+                self.assertEqual(len(jobs), count)
+                self.assertEqual(sum("php_digest" in j for j in jobs), {12: 4, 22: 1, 34: 5}[count])
+
+    def test_hunt_matrix_and_generation(self):
+        jobs = select(dict(suite="hunt"))["include"]
+        self.assertEqual(sum(len(j["cases"]) for j in jobs), 214)
+        self.assertEqual(len({(j["database"], j["cluster"], j.get("shard")) for j in jobs}), 34)
+        hunts = select(dict(cluster="hunt"))["include"]
+        for case in HUNTS:
+            selected = select(dict(test_id=case))["include"]
+            self.assertEqual([(j["database"], j["cluster"]) for j in selected],
+                             [("postgres", "hunt"), ("sqlite", "hunt"), ("postgres", "php")])
+            self.assertEqual(sum(case in job["cases"] for job in hunts), 3)
+            for j in selected:
+                replay = select(dict(test_id=case, database=j["database"], cluster=j["cluster"]))["include"]
+                self.assertEqual(replay, [j])
+            self.assertTrue(any(sequence("007", case, i) != sequence("008", case, i) for i in range(TRIALS)))
+            for trial in range(TRIALS):
+                script = sequence("007", case, trial)
+                self.assertEqual(len(script), 4)
+                self.assertEqual(script, sequence("007", case, trial))
+                self.assertEqual(json.loads(json.dumps(script)), script)
+
+    def test_shorten_without_losing_the_trigger(self):
+        steps = sequence("9", "H-08", 0)
+        self.assertEqual(shortest(steps, lambda seq: steps[2] in seq), steps[2:])
+        self.assertIsNone(shortest(steps, lambda seq: False))
+        lifecycle = sequence("9", "H-17", 0)[:3]
+        self.assertEqual(shortest(lifecycle, lambda seq: True), lifecycle[1:])
+
+    def test_hunt_observations(self):
+        matrix = select(dict(test_id="H-01"))
+        case = "H-01"
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, FUZZ_SEED="7"):
+            root = Path(tmp)
+            scripts = [sequence("7", case, i) for i in range(TRIALS)]
+            seen = [[dict(action="patch", status=201) for step in steps] for steps in scripts]
+            for job in matrix["include"]:
+                path = root / f"results-{job['database']}-{job['cluster']}-project"
+                path.mkdir()
+                if job["cluster"] == "php":
+                    job["php_digest"] = PHP_DIGEST
+                meta = dict(job, digest=job.get("php_digest", DIGEST), elapsed=1)
+                (path / "job.json").write_text(json.dumps(meta))
+                (path / "cases.json").write_text(json.dumps([dict(id=case, status="passed", seconds=1)]))
+                (path / "H-01.json").write_text(json.dumps(scripts))
+                observed = path / "H-01-observed.json"
+                observed.write_text(json.dumps(seen))
+            complete, passed, _, summary = evaluate(matrix, root, DIGEST)
+            self.assertTrue(complete and passed)
+            self.assertIn("72/72", summary[1])
+            seen[1][2]["status"] = 200
+            observed.write_text(json.dumps(seen))
+            complete, passed, _, summary = evaluate(matrix, root, DIGEST)
+            self.assertTrue(complete and not passed)
+            self.assertIn("DIFF H-01 postgres vs php at trial 2, step 3", summary)
+            observed.write_text(json.dumps(seen[:-1]))
+            self.assertEqual(evaluate(matrix, root, DIGEST)[:2], (False, False))
 
     def test_report_summary_and_replay(self):
         for case, rounds, suite in (("FZ-01", "4", "full"), ("FZ-01", "1", "standard"),

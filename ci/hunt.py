@@ -1,0 +1,153 @@
+"""Deterministic API edit sequences shared by the planner, runners and report."""
+from itertools import combinations
+from random import Random
+
+HUNTS = {
+    "H-01": ("project", "Rename with composed and decomposed Unicode"),
+    "H-02": ("project", "Keep punctuation and line breaks in descriptions"),
+    "H-03": ("project", "Trim outer whitespace and preserve internal spacing"),
+    "H-04": ("project", "Clear descriptions and reapply the edit"),
+    "H-05": ("project", "Round-trip minimum and maximum length names"),
+    "H-06": ("project", "Reject short and long names atomically"),
+    "H-07": ("project", "Reject oversized descriptions and recover"),
+    "H-08": ("project", "Preserve a newer description when a name is resubmitted"),
+    "H-09": ("project", "Submit name and description changes concurrently"),
+    "H-10": ("environment", "Resolve slashes and mixed case after rename"),
+    "H-11": ("environment", "Resolve multilingual environment names"),
+    "H-12": ("environment", "Reject an exact duplicate environment name"),
+    "H-13": ("environment", "Reject case-only collisions with another environment"),
+    "H-14": ("environment", "Reject a slash alias of an existing hyphenated name"),
+    "H-15": ("environment", "Reject a short rename together with its description"),
+    "H-16": ("environment", "Edit and clear environment descriptions"),
+    "H-17": ("environment", "Delete and recreate a name without reviving its UUID"),
+    "H-18": ("environment", "Submit parallel environment name and description edits"),
+    "H-19": ("application", "Keep registry tags and ports across repeated edits"),
+    "H-20": ("application", "Round-trip health check methods and response codes"),
+    "H-21": ("application", "Reject invalid response codes without saving the path"),
+    "H-22": ("application", "Set, clear and restore the maximum restart count"),
+    "H-23": ("application", "Reject negative restart counts and recover"),
+    "H-24": ("application", "Disable and re-enable a configured health check"),
+    "H-25": ("application", "Keep Docker image settings across description edits"),
+    "H-26": ("application", "Round-trip CPU and memory limits without deploying"),
+    "H-27": ("application", "Change restart policy and description concurrently"),
+    "H-28": ("database", "Rename the PostgreSQL database and user independently"),
+    "H-29": ("database", "Keep the database name after an invalid health interval"),
+    "H-30": ("database", "Clear the health check start delay with zero"),
+    "H-31": ("database", "Keep the health interval when disabling checks"),
+    "H-32": ("database", "Reject a zero retry count without saving the timeout"),
+    "H-33": ("database", "Round-trip Unicode database descriptions"),
+    "H-34": ("database", "Reject a negative start period without renaming the user"),
+    "H-35": ("database", "Preserve the timeout on repeated interval changes"),
+    "H-36": ("database", "Change database and user concurrently"),
+}
+
+TRIALS = 6
+
+
+def sequence(seed, case, trial):
+    """Four actions on a fresh resource. Every value is synthetic."""
+    rng = Random(f"{seed}/{case}/{trial}")
+
+    def text(n=10):
+        return "".join(rng.choices("acbXYé東京ΔЖ한글123", k=n))
+
+    def edit(status=None, **fields):
+        return dict(action="patch", fields=fields, status=status)
+
+    def parallel(left, right):
+        return dict(action="parallel", fields=[left, right])
+
+    def repeat(first, other):
+        return [first, first, other, first]
+
+    def reject(valid, invalid):
+        return [valid, invalid, valid, invalid]
+
+    def number():
+        return rng.randint(2, 30)
+
+    x, y = text(), text()
+    db = f"db_{rng.randrange(1000000)}"
+    user = f"user_{rng.randrange(1000000)}"
+    match case:
+        case "H-01":
+            return [edit(name=prefix + text()) for prefix in ("Café ", "Cafe\u0301 ", "서울 ", "Zürich ")]
+        case "H-02":
+            return [edit(description=txt + x) for txt in ("Team's copy ", 'QA "blue" ', "line\nnext ", "R&D + ")]
+        case "H-03":
+            return [edit(name=f"   {text()}  {text()}   ") for _ in range(4)]
+        case "H-04" | "H-16":
+            return [edit(description=x), edit(description=None), edit(description=y), edit(description="")]
+        case "H-05":
+            return [edit(name=text(n)) for n in (3, 255, 254, 4)]
+        case "H-06":
+            return [edit(422, name=text(n), description=text()) for n in (1, 2, 256, 257)]
+        case "H-07":
+            return reject(edit(description=x), edit(422, name=y, description=text(256)))
+        case "H-08":
+            return repeat(edit(name=x), edit(description=y))
+        case "H-09" | "H-18":
+            return [parallel(dict(name="team-" + text()), dict(description=text())) for _ in range(4)]
+        case "H-10":
+            return [edit(name="QA/Test-" + text()) for _ in range(4)]
+        case "H-11":
+            return [edit(name=p + text()) for p in ("東京", "분기", "ñ", "Été")]
+        case "H-12" | "H-13" | "H-14":
+            alias = {"H-12": "qa-blue", "H-13": "QA-Blue", "H-14": "qa/blue"}[case]
+            return reject(edit(name=x), edit(409, name=alias, description=y))
+        case "H-15":
+            return reject(edit(description=x), edit(422, name=text(2), description=y))
+        case "H-17":
+            return [edit(name=x), dict(action="delete"), dict(action="recreate", name=x), edit(name=y)]
+        case "H-19":
+            return repeat(edit(docker_registry_image_tag=f"v{number()}.0"), edit(ports_exposes=str(8000 + number())))
+        case "H-20":
+            return [edit(health_check_method=m, health_check_return_code=code)
+                    for m, code in zip(("GET", "HEAD", "POST", "OPTIONS"), rng.sample([100, 200, 204, 301, 599], 4))]
+        case "H-21":
+            return [edit(422 if code in (99, 600) else 200, health_check_return_code=code,
+                         health_check_path=f"/ready/{number()}") for code in (200, 99, 204, 600)]
+        case "H-22":
+            return [edit(max_restart_count=n) for n in (number(), 0, number(), 0)]
+        case "H-23":
+            return reject(edit(description=x), edit(422, max_restart_count=-number(), description=y))
+        case "H-24" | "H-31":
+            return [edit(health_check_interval=number()), edit(health_check_enabled=True),
+                    edit(health_check_enabled=False), edit(health_check_enabled=True)]
+        case "H-25":
+            return repeat(edit(description=x), edit(docker_registry_image_tag=f"release-{number()}"))
+        case "H-26":
+            return [edit(limits_cpus=str(n), limits_memory=f"{number() * 32}m") for n in (1, 2, 1, 3)]
+        case "H-27":
+            return [parallel(dict(max_restart_count=number()), dict(description=text())) for _ in range(4)]
+        case "H-28":
+            return [edit(postgres_user=user), edit(postgres_db=db), edit(postgres_user=user+"a"), edit(postgres_db=db+"b")]
+        case "H-29":
+            return reject(edit(postgres_db=db), edit(422, postgres_db=db+"b", health_check_interval=0))
+        case "H-30":
+            return [edit(health_check_start_period=n) for n in (number(), 0, number(), 0)]
+        case "H-32":
+            return reject(edit(health_check_timeout=number()), edit(422, health_check_retries=0, health_check_timeout=90))
+        case "H-33":
+            return [edit(description=text(n)) for n in (3, 128, 255, 10)]
+        case "H-34":
+            return reject(edit(postgres_user=user), edit(422, postgres_user=user+"b", health_check_start_period=-1))
+        case "H-35":
+            return repeat(edit(health_check_interval=number()), edit(health_check_timeout=number()))
+        case "H-36":
+            return [parallel(dict(postgres_db=db+str(i)), dict(postgres_user=user+str(i))) for i in range(4)]
+    raise ValueError("Unknown hunt case")
+
+
+def shortest(steps, reproduces):
+    """Test shorter subsequences first, preserving the failing action and its order."""
+    for size in range(len(steps)):
+        for prefix in combinations(steps[:-1], size):
+            candidate = [*prefix, steps[-1]]
+            # A recreated environment needs a preceding deletion.
+            if any(s["action"] == "recreate" for s in candidate) and not any(
+                    s["action"] == "delete" for s in candidate):
+                continue
+            if reproduces(candidate):
+                return candidate
+    return None

@@ -108,7 +108,7 @@ class Bench:
             check(version == "4.7.13", "Unexpected PHP release")
         self.team = self.api("GET", "teams/current")["name"]
         check(self.team == "Root Team", "Unexpected seed team")
-        if not self.php and os.environ["CLUSTER"] != "core":
+        if not self.php and os.environ["CLUSTER"] not in ("core", "hunt"):
             self.prepare_server()
 
     def prepare_server(self):

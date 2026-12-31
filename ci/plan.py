@@ -6,6 +6,8 @@ import subprocess
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+from hunt import HUNTS
+
 IMAGE = "ghcr.io/coollabsio/coolify"
 DB_SHARDS = {"mysql": ["DB-04", "DB-07"], "postgres-redis": ["DB-01", "DB-05", "DB-06"]}
 CASES = {
@@ -36,7 +38,7 @@ def select(inputs):
     suite = inputs.get("suite", "standard")
     cluster = inputs.get("cluster", "all")
     case = inputs.get("test_id", "").strip().upper()
-    if database not in ("both", "postgres", "sqlite") or suite not in ("smoke", "standard", "full"):
+    if database not in ("both", "postgres", "sqlite") or suite not in ("smoke", "standard", "full", "hunt"):
         raise ValueError("Invalid database or suite")
     jobs = []
     for group, ids in CASES.items():
@@ -66,6 +68,17 @@ def select(inputs):
             # Leave short core and recovery jobs for the next available slots.
             jobs.insert(0, dict(database="postgres", cluster="php", cases=shared,
                                 browser=not BROWSER.isdisjoint(shared)))
+    if cluster in ("all", "hunt", "php") and (case in HUNTS or not case and (suite == "hunt" or cluster == "hunt")):
+        for domain in sorted({value[0] for value in HUNTS.values()}):
+            ids = [key for key, (kind, _) in HUNTS.items() if kind == domain and (not case or case == key)]
+            if not ids:
+                continue
+            if cluster != "php":
+                for db in ("postgres", "sqlite"):
+                    if database in ("both", db):
+                        jobs.append(dict(database=db, cluster="hunt", shard=domain, cases=ids, browser=False))
+            if database != "sqlite" and (not case or cluster == "php" or cluster == "all"):
+                jobs.append(dict(database="postgres", cluster="php", shard=domain, cases=ids, browser=False))
     if not jobs:
         raise ValueError("No matching case. Check the test ID and cluster.")
     return {"include": jobs}
@@ -112,21 +125,22 @@ def previous_digest():
 def main():
     scheduled = os.environ["GITHUB_EVENT_NAME"] == "schedule"
     inputs = {} if scheduled else json.loads(os.environ["INPUTS"])
-    matrix = select(inputs)
     php_only = inputs.get("cluster") == "php"
     digest = resolve(PHP_VERSION, php=True) if php_only else resolve(inputs.get("image", "go"))
-    skip = scheduled and previous_digest() == digest
+    unchanged = scheduled and previous_digest() == digest
+    if scheduled:
+        inputs = dict(suite="hunt", cluster="hunt" if unchanged else "all")
+    matrix = select(inputs)
     images = [digest]
-    if not skip:
+    if any(job["cluster"] == "php" for job in matrix["include"]):
+        if not php_only:
+            images.append(resolve(PHP_VERSION, php=True))
         for job in matrix["include"]:
             if job["cluster"] == "php":
-                if not php_only:
-                    images.append(resolve(PHP_VERSION, php=True))
                 job["php_digest"] = images[-1]
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-        print(f"digest={digest}", f"skip={str(skip).lower()}", f"matrix={json.dumps(matrix)}",
-              sep="\n", file=out)
-    reason = "Unchanged image. Skipping completed checks." if skip else "Running selected checks."
+        print(f"digest={digest}", f"matrix={json.dumps(matrix)}", sep="\n", file=out)
+    reason = "Same Go digest. Running a fresh hunt." if unchanged else "Running selected checks."
     refs = "".join(f"- `{IMAGE}@{value}`\n" for value in images)
     Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(f"{reason}\n\n{refs}")
 

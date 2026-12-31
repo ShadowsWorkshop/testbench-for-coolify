@@ -1,0 +1,196 @@
+"""Small, independent edit histories on a disposable production installation."""
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
+
+import pytest
+
+from ci.hunt import HUNTS, TRIALS, sequence, shortest
+from .bench import CheckFailed, check, name
+
+OUT = Path("results")
+
+
+def create_target(bench, domain):
+    project = bench.project()
+    bench.step = f"Prepare fresh {domain} for edits"
+    root = "projects/" + project
+    if domain == "project":
+        return root, root
+    if domain == "environment":
+        path = root + "/environments"
+        bench.api("POST", path, 201, dict(name="qa-blue"))
+        env = bench.api("POST", path, 201, dict(name="preview"))["uuid"]
+        return path + "/" + env, root + "/" + env
+    if bench.server is None:
+        bench.server = next(s["uuid"] for s in bench.api("GET", "servers") if s["name"] == "localhost")
+    data = dict(name=name(), project_uuid=project, environment_name="production", server_uuid=bench.server)
+    if domain == "database":
+        data.update(image="postgres:15.15-alpine")
+        route = "databases/" + bench.api("POST", "databases/postgresql", 201, data)["uuid"]
+    else:
+        data.update(docker_registry_image_name="localhost:5000/testbench", docker_registry_image_tag="1",
+                    ports_exposes="8080", autogenerate_domain=False)
+        route = "applications/" + bench.api("POST", "applications/dockerimage", 201, data)["uuid"]
+    return route, route
+
+
+def verify(row, expected):
+    for key, value in expected.items():
+        check(key in row, f"Expected {key} after save, field missing")
+        actual = row[key]
+        # Only generated values and field types are publishable, never arbitrary response text.
+        if type(value) is not type(actual):
+            raise CheckFailed(f"Expected {key} type {type(value).__name__}, got {type(actual).__name__}")
+        check(actual == value, f"Expected saved {key} to match edit history, got a different value")
+
+
+def run_trial(bench, domain, steps, results):
+    # Each attempt gets new IDs. Leave teardown to the disposable runner so a cleanup
+    # job cannot race a later attempt or hide the original assertion.
+    write, read = create_target(bench, domain)
+    before = bench.api("GET", read)
+    keys = {key for step in steps for key in fields_in(step)}
+    expected = {key: before[key] for key in keys if key in before}
+    frozen = None
+    for step in steps:
+        action = step["action"]
+        event = {"action": action}
+        results.append(event)
+        if action == "delete":
+            bench.api("DELETE", write)
+            bench.api("GET", read, 404)
+            frozen = read
+            event["status"] = 404
+            continue
+        if action == "recreate":
+            parent = write.rsplit("/", 1)[0]
+            root = parent.rsplit("/", 1)[0]
+            uuid = bench.api("POST", parent, 201, dict(name=step["name"]))["uuid"]
+            write, read = parent + "/" + uuid, root + "/" + uuid
+            check(read != frozen, "Recreated environment reused deleted UUID")
+            bench.api("GET", frozen, 404)
+            expected = dict(name=step["name"].lower())
+            event["status"] = 201
+        else:
+            fields = step["fields"]
+            status = step.get("status") or (201 if domain == "project" else 200)
+            if action == "parallel":
+                ready = Barrier(2)
+
+                def send(edit):
+                    ready.wait(timeout=10)
+                    bench.api("PATCH", write, status, edit)
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    list(pool.map(send, fields))
+                fields = fields[0] | fields[1]
+            else:
+                try:
+                    answer = bench.api("PATCH", write, status, fields)
+                except CheckFailed as error:
+                    if domain == "environment" and status == 409:
+                        # Distinguish an unexpected status from a persisted duplicate.
+                        envs = bench.api("GET", write.rsplit("/", 1)[0])
+                        count = sum(e["name"] == "qa-blue" for e in envs)
+                        event["qa_blue_count"] = count
+                        if count > 1:
+                            raise CheckFailed(f"{error}. Found {count} environments named qa-blue") from error
+                    raise
+                if status == 422:
+                    errors = answer.get("errors") or {}
+                    event["invalid"] = sorted(k for k in fields if k in errors)
+                    check(event["invalid"], "Expected field errors for the rejected edit, got none")
+            event["status"] = status
+            if status < 300:
+                for key, value in fields.items():
+                    if isinstance(value, str):
+                        value = value.strip() or None
+                    if domain == "environment" and key == "name":
+                        value = value.lower().replace("/", "-")
+                    expected[key] = value
+
+        row = bench.api("GET", read)
+        check(row.get("uuid") == read.rsplit("/", 1)[1], "Read returned a different resource")
+        verify(row, expected)
+        if domain == "environment":
+            names = [e["name"] for e in bench.api("GET", write.rsplit("/", 1)[0])]
+            check(len(names) == len(set(names)), "Expected unique environment names, found duplicates")
+            check(names.count(row["name"]) == 1, "Environment list disagrees with detail")
+        # Record only field types and values known to equal generated inputs.
+        event["types"] = {key: type(row[key]).__name__ for key in fields_in(step) if key in row}
+        if event["status"] < 300:
+            event["saved"] = {key: row[key] for key in fields_in(step)}
+
+
+def fields_in(step):
+    fields = step.get("fields", {})
+    if isinstance(fields, list):
+        return fields[0] | fields[1]
+    return fields
+
+
+def write_issue(case, seed, trial, steps, error, reduced):
+    domain, title = HUNTS[case]
+    setup = {
+        "project": "Edit the new project by UUID.",
+        "environment": "Add `qa-blue` and `preview`. Edit `preview` by UUID.",
+        "application": "Create a Docker image app using `localhost:5000/testbench:1` on port 8080. Leave it stopped.",
+        "database": "Create a PostgreSQL database using `postgres:15.15-alpine`. Leave it stopped.",
+    }[domain]
+    profile = "PHP 4.7.13" if os.environ["CLUSTER"] == "php" else "Go"
+    label = "Shortest reproduced subsequence" if reduced else "Original failing prefix (replay unconfirmed)"
+    example = json.dumps(reduced or steps, ensure_ascii=False, indent=2)
+    (OUT / f"{case}-issue.md").write_text(
+        f"## {case} · {title}\n\n{profile} / {os.environ['DATABASE']} / `{os.environ['DIGEST']}`\n\n"
+        f"Testbench `{os.environ['GITHUB_SHA']}`, seed `{seed}`, trial {trial + 1}.\n\n"
+        f"1. Start a fresh seeded instance and create a project. {setup}\n"
+        f"2. Apply these actions in order. Read the resource after each edit.\n"
+        f"3. Alternatively dispatch the workflow with `{case}-replay.json` from this artifact.\n\n"
+        f"### {label}\n\n~~~json\n{example}\n~~~\n\n"
+        "### Expected\n\nSuccessful edits persist exactly, omitted fields stay unchanged and rejected edits "
+        "leave the previous state intact. A null status uses the default successful PATCH code "
+        "(201 for projects, 200 otherwise).\n\n"
+        f"### Observed\n\n{error}\n"
+    )
+
+
+@pytest.mark.parametrize("case", list(HUNTS))
+def test_hunt(bench, case):
+    seed = os.environ["FUZZ_SEED"]
+    domain, title = HUNTS[case]
+    trials = [sequence(seed, case, i) for i in range(TRIALS)]
+    (OUT / f"{case}.json").write_text(json.dumps(trials))
+    observations = []
+    try:
+        for i, steps in enumerate(trials):
+            bench.step = f"{title} (trial {i+1}, seed {seed})"
+            results = []
+            observations.append(results)
+            try:
+                run_trial(bench, domain, steps, results)
+            except CheckFailed as error:
+                prefix = steps[:len(results)]
+
+                def reproduces(candidate):
+                    replay = []
+                    try:
+                        run_trial(bench, domain, candidate, replay)
+                    except CheckFailed as other:
+                        return len(replay) == len(candidate) and str(error) == str(other)
+                    return False
+
+                reduced = None
+                if prefix:
+                    try:
+                        reduced = shortest(prefix, reproduces)
+                    except Exception:
+                        # A failed diagnostic must never replace the original failure.
+                        reduced = None
+                write_issue(case, seed, i, prefix, error, reduced)
+                bench.step = f"{title} (trial {i+1}, step {len(results)}, seed {seed})"
+                raise
+    finally:
+        (OUT / f"{case}-observed.json").write_text(json.dumps(observations, sort_keys=True))
