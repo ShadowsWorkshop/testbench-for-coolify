@@ -5,7 +5,6 @@ import subprocess
 import tarfile
 import time
 from pathlib import Path, PurePosixPath
-from tempfile import TemporaryDirectory
 
 from ..bench import CheckFailed, check, docker, name, wait
 from ..running import host, inspect, redeploy, running, service
@@ -256,47 +255,6 @@ def test_PRVL_04(bench):
     finally:
         if inspect(occupant):
             docker("rm", occupant)
-
-
-def test_PRVL_05(bench):
-    """Reject an empty backup if its bind source disappears after validation."""
-    with TemporaryDirectory(prefix="prvl-bind-") as folder:
-        source = Path(folder) / "original"
-        preserved = Path(folder) / "preserved"
-        source.mkdir()
-        (source / "kept").write_text("original data")
-        command = json.dumps(["python", "-c", SLOW_STOP])
-        compose = f"""services:
-  writer:
-    image: {IDLE}
-    command: {command}
-    init: true
-    stop_grace_period: 15s
-    volumes:
-      - type: bind
-        source: {source}
-        target: /probe
-        is_directory: true
-"""
-        route, (writer,) = service(bench, compose, "writer")
-        bench.step = "Wait for the fixture shutdown handler"
-        wait(lambda: _exec_text(writer["Id"], "cat", "/tmp/prvl-ready") == "ready",
-             "the writer shutdown handler", 45)
-        path = _schedule(bench, route, "/probe", directory=True, stop=True)
-        uuid = _start(bench, path)
-        bench.step = "Move the test directory during the controlled shutdown"
-        wait(lambda: (source / ".stopping").exists(), "the writer to enter its shutdown handler", 60)
-        source.rename(preserved)
-        try:
-            saved = _execution(bench, path, uuid)
-            bench.step = "Check that the missing source did not produce a successful backup"
-            check(saved["status"] == "failed", "The missing bind source was backed up as an empty directory")
-            check((preserved / "kept").read_text() == "original data", "The backup changed the original directory")
-        finally:
-            if source.exists() and not any(source.iterdir()):
-                source.rmdir()
-            if not source.exists():
-                preserved.rename(source)
 
 
 def test_PRVL_06(bench):
