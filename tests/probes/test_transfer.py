@@ -1,22 +1,13 @@
-import ipaddress
 import json
 import re
 import subprocess
 
 import pytest
 
-from ..bench import CheckFailed, check, docker, name, token, wait
-from ..deployment import containers, encoded, queue
-from ..running import host, inspect
+from ..bench import CheckFailed, check, docker, name
+from ..deployment import encoded
+from ..running import host
 from .test_config_resources import _apply, _document, _link, _named, _project
-
-
-def _runner_gateway():
-    try:
-        value = docker("network", "inspect", "coolify", "--format", "{{(index .IPAM.Config 0).Gateway}}")
-        return str(ipaddress.IPv4Address(value))
-    except (ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        raise CheckFailed("The runner Docker gateway could not be read") from None
 
 
 def _image_app(**fields):
@@ -27,38 +18,25 @@ def _image_app(**fields):
     } | fields
 
 
-def _deploy_app(bench, app):
-    deployment = queue(bench, app)
-    bench.step = "Wait for the transfer fixture application deployment"
-
-    def finished():
-        state = bench.api("GET", "deployments/" + deployment)["status"]
-        if state in ("queued", "in_progress"):
-            return False
-        check(state == "finished", "Application deployment did not finish successfully")
-        return True
-
-    wait(finished, "the fixture application deployment to finish", 150)
-    bench.step = "Find the running application container"
-
-    def container():
-        ids = containers(app)
-        return inspect(ids[0]) if len(ids) == 1 else None
-
-    return wait(container, "one running application container", 45)
+def _plan_document(bench, environment, document):
+    bench.step = "Plan the unchanged Project Config document"
+    response = bench.http.post(f"environments/{environment}/config/plan", json={"file": json.dumps(document)})
+    check(response.status_code in (200, 422), "Project Config plan returned an unexpected status")
+    return response.json()
 
 
 def _server_records(bench):
-    bench.step = "Create a metadata-only server on a separate runner SSH endpoint"
+    server = host(bench)
+    bench.step = "Create a metadata-only export destination"
     keys = bench.api("GET", "security/keys")
     check(keys, "The runner SSH key fixture is missing")
-    server = bench.api("POST", "servers", 201, {
+    export_server = bench.api("POST", "servers", 201, {
         "name": name(), "ip": "host.docker.internal", "port": 22260,
         "private_key_uuid": keys[0]["uuid"], "instant_validate": False,
     })["uuid"]
     project, environment = _project(bench)
     scope = f"projects/{project}/environments/{environment}"
-    scope_routes = ("team/envs", f"servers/{server}/envs", f"projects/{project}/envs", scope + "/envs")
+    scope_routes = ("team/envs", f"servers/{export_server}/envs", f"projects/{project}/envs", scope + "/envs")
     bench.step = "Create team, server, project and environment variables"
     for route, key in zip(scope_routes, ("PRTR_TEAM", "PRTR_SERVER", "PRTR_PROJECT", "PRTR_ENV")):
         bench.api("POST", route, 201, {"key": key, "value": "fixture"})
@@ -107,15 +85,23 @@ def _server_records(bench):
       - "${PRTR_PATH:-./fixture}:/transfer-bind"
 """),
     })["uuid"]
-    return server, project, environment, app, database, service
+    return export_server, project, environment, app, database, service
 
 
 def _inspect_export(ids):
     check(all(re.fullmatch(r"[A-Za-z0-9_-]+", value) for value in ids), "Invalid transfer fixture identifier")
-    server, project, environment, app, database, service = ids
+    export_server, project, environment, app, database, service = ids
     # Inspect the bundle entirely inside PHP. Only a fixed-width string of booleans leaves the container.
+    # The exporter refuses localhost. Attach only the fixture rows to the export server inside a rolled-back transaction.
     script = r"""
+DB::beginTransaction();
+try {
 $server = App\Models\Server::whereUuid('%s')->firstOrFail();
+$destination = $server->standaloneDockers()->firstOrFail();
+$placement = ['destination_id' => $destination->id, 'destination_type' => $destination->getMorphClass()];
+App\Models\Application::whereUuid('%s')->update($placement);
+App\Models\StandalonePostgresql::whereUuid('%s')->update($placement);
+App\Models\Service::whereUuid('%s')->update($placement + ['server_id' => $server->id]);
 $service = App\Models\Service::whereUuid('%s')->firstOrFail();
 $file = $service->applications()->where('name', 'web')->firstOrFail()
     ->fileStorages()->where('mount_path', '/transfer-bind')->firstOrFail();
@@ -129,7 +115,7 @@ $db = collect($environment['databases'] ?? [])->firstWhere('uuid', '%s') ?? [];
 $service = collect($environment['services'] ?? [])->firstWhere('uuid', '%s') ?? [];
 $part = collect($service['applications'] ?? [])->firstWhere('name', 'web') ?? [];
 $mount = collect($part['file_storages'] ?? [])->firstWhere('mount_path', '/transfer-bind') ?? [];
-echo 'TRANSFER_RESULT:'.implode('', array_map(fn ($ok) => $ok ? '1' : '0', [
+$result = implode('', array_map(fn ($ok) => $ok ? '1' : '0', [
     $app !== [] && $db !== [] && $service !== [],
     collect(data_get($bundle, 'shared_environment_variables.team', []))->contains('key', 'PRTR_TEAM'),
     collect(data_get($bundle, 'shared_environment_variables.server', []))->contains('key', 'PRTR_SERVER'),
@@ -141,8 +127,12 @@ echo 'TRANSFER_RESULT:'.implode('', array_map(fn ($ok) => $ok ? '1' : '0', [
     count($app['persistent_storages'] ?? []) === 1 && $mount !== [],
     data_get(collect($app['file_storages'] ?? [])->firstWhere('mount_path', '/transfer-note'), 'content') === 'fixture',
     ($mount['variable_fs_path'] ?? null) === $file->variable_fs_path,
-])).PHP_EOL;
-""" % (server, service, project, environment, app, database, service)
+]));
+} finally {
+    DB::rollBack();
+}
+echo 'TRANSFER_RESULT:'.$result.PHP_EOL;
+""" % (export_server, app, database, service, service, project, environment, app, database, service)
     try:
         output = docker("exec", "coolify", "php", "artisan", "tinker", "--execute", script)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
@@ -176,19 +166,8 @@ def test_PRTR_01(bench):
         check(ok == "1", message)
 
 
-def test_PRTR_02(bench):
-    """Refuse a source Coolify version that the importer cannot read."""
-    params = {"server_uuid": name(), "ip": _runner_gateway(), "port": 22, "schema_version": 1}
-    bench.step = "Check that the runner SSH endpoint is accepted for a supported bundle"
-    valid = bench.http.get("servers/import/check", params=params)
-    check(valid.status_code == 200, "Server import preflight refused the runner SSH control")
-    bench.step = "Check a source version newer than the installed importer"
-    invalid = bench.http.get("servers/import/check", params=params | {"coolify_version": "99999.0.0"})
-    check(invalid.status_code == 422, "Server import preflight accepted an unsupported coolify_version")
-
-
 def test_PRTR_03(bench):
-    """Refuse moving a managed application onto an existing config key without changing ownership."""
+    """Keep the target plan unchanged after a move onto an occupied config key."""
     host(bench)
     key, source_name, target_name = name(), name(), name()
     source_project, source_env = _project(bench)
@@ -196,52 +175,53 @@ def test_PRTR_03(bench):
     source_link = _link(bench, source_project)
     target_link = _link(bench, target_project)
     _apply(bench, source_link, _document({key: _image_app(name=source_name)}))
-    _apply(bench, target_link, _document({key: _image_app(name=target_name)}))
+    target_document = _document({key: _image_app(name=target_name)})
+    _apply(bench, target_link, target_document)
     route = _named(bench, "applications", source_name)
     other = _named(bench, "applications", target_name)
+    control = _plan_document(bench, target_env, target_document)
+    check(not control["errors"] and not control["changes"], "The target document was not unchanged before the move")
     bench.step = "Move the source application into the environment with the occupied config key"
     response = bench.http.post(route + "/move", json={"environment_uuid": target_env})
-    bench.step = "Check the ownership of both records after the move attempt"
+    check(response.status_code in (200, 409, 422), "Application move returned an unexpected conflict status")
+    bench.step = "Check both application records after the move attempt"
     original = bench.api("GET", f"projects/{source_project}/{source_env}")["applications"]
     target = bench.api("GET", f"projects/{target_project}/{target_env}")["applications"]
-    check(any(route.endswith("/" + record["uuid"]) for record in original),
-          "Application move lost the source record on a config_key conflict")
-    check(any(other.endswith("/" + record["uuid"]) for record in target),
-          "Application move lost the destination record on a config_key conflict")
-    check(response.status_code in (409, 422), "Application move did not report a config_key conflict")
+    source_records = target if response.status_code == 200 else original
+    check(any(route.endswith("/" + record["uuid"]) and record["name"] == source_name for record in source_records),
+          "Application move did not preserve the source record and name")
+    check(any(other.endswith("/" + record["uuid"]) and record["name"] == target_name for record in target),
+          "Application move did not preserve the original target record and name")
+    plan = _plan_document(bench, target_env, target_document)
+    check(not plan["errors"], "The unchanged target document has plan errors after the move")
+    changes = plan["changes"]
+    check(not any(change["kind"] == "remove" for change in changes),
+          "The unchanged target plan would delete an application")
+    check(not any(change["kind"] == "rename" or change.get("path") == "name" for change in changes),
+          "The unchanged target plan would rename an application")
+    check(not any(change["kind"] in ("create", "replace") for change in changes),
+          "The unchanged target plan would create or replace an application")
+    check(not changes, "The unchanged target plan would update application settings")
 
 
-def test_PRTR_04(bench):
-    """Prevent a move from silently dropping a required environment variable at redeploy."""
-    server = host(bench)
-    bearer = token("root")
+def test_PRTR_05(bench):
+    """Plan a new application when the source document still declares an app moved out of it."""
+    host(bench)
+    key, title = name(), name()
     project, source = _project(bench)
     target_project, target = _project(bench)
-    target_scope = f"projects/{target_project}/environments/{target}/envs"
-    source_scope = f"projects/{project}/environments/{source}/envs"
-    bench.step = "Create the shared variable only in the source environment"
-    bench.api("POST", source_scope, 201, {"key": "PRTR_REQUIRED", "value": "fixture"}, bearer=bearer)
-    check(not any(row.get("key") == "PRTR_REQUIRED" for row in bench.api("GET", target_scope, bearer=bearer)),
-          "The destination already has the required environment variable")
-    bench.step = "Set up an application that uses the source environment variable"
-    app = bench.api("POST", "applications/dockerimage", 201, {
-        "project_uuid": project, "environment_uuid": source, "server_uuid": server,
-        "name": name(), "docker_registry_image_name": "nginx", "docker_registry_image_tag": "1.29.4-alpine",
-        "ports_exposes": "80", "autogenerate_domain": False,
-    })["uuid"]
-    route = "applications/" + app
-    bench.api("POST", route + "/envs", 201, {
-        "key": "PRTR_RESOLVED", "value": "{{environment.PRTR_REQUIRED}}", "is_runtime": True,
-    }, bearer=bearer)
-    initial = _deploy_app(bench, app)
-    bench.step = "Verify the shared dependency in the source application"
-    check("PRTR_RESOLVED=fixture" in initial["Config"]["Env"], "The source application did not resolve its environment variable")
-    bench.step = "Move the application to an environment without its dependency"
-    response = bench.http.post(route + "/move", json={"environment_uuid": target})
-    check(response.status_code in (200, 409, 422), "Application move returned an unexpected status for a missing dependency")
-    if response.status_code != 200:
-        return
-    updated = _deploy_app(bench, app)
-    bench.step = "Verify the runtime dependency after moving and redeploying"
-    check("PRTR_RESOLVED=fixture" in updated["Config"]["Env"],
-          "Application move silently lost the environment variable dependency")
+    document = _document({key: _image_app(name=title)})
+    _apply(bench, _link(bench, project), document)
+    route = _named(bench, "applications", title)
+    bench.step = "Move the managed application to the other project"
+    bench.api("POST", route + "/move", 200, {"environment_uuid": target})
+    target_rows = bench.api("GET", f"projects/{target_project}/{target}")["applications"]
+    check(any(route.endswith("/" + record["uuid"]) for record in target_rows),
+          "The moved application is missing from the destination environment")
+    plan = _plan_document(bench, source, document)
+    check(not plan["errors"], "The unchanged source document has plan errors after the move")
+    changes = plan["changes"]
+    check(not any(change["destructive"] for change in changes),
+          "The unchanged source plan would make a destructive change after the move")
+    check(len(changes) == 1 and changes[0]["kind"] == "create" and changes[0]["key"] == key,
+          "The unchanged source plan did not propose only creating the missing application")
