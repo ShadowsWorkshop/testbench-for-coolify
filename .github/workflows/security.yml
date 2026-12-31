@@ -1,0 +1,102 @@
+name: Coolify security regressions
+on:
+  schedule:
+    - cron: '47 0,12 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coolify-private-checks
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      go: ${{ steps.pin.outputs.go }}
+      php: ${{ steps.pin.outputs.php }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - id: pin
+        name: Pin both images
+        working-directory: ci
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          from plan import PHP_VERSION, resolve
+          print("go=" + resolve("go"))
+          print("php=" + resolve(PHP_VERSION, php=True))
+          PY
+
+  check:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {profile: go_pg, cluster: core, db: postgres}
+          - {profile: go_sqlite, cluster: core, db: sqlite}
+          - {profile: php_pg, cluster: php, db: postgres}
+    outputs:
+      go_pg: ${{ steps.run.outputs.go_pg }}
+      go_sqlite: ${{ steps.run.outputs.go_sqlite }}
+      php_pg: ${{ steps.run.outputs.php_pg }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify report encryption
+        run: |
+          GOBIN="$RUNNER_TEMP" go install filippo.io/age/cmd/age@v1.2.1
+          export PATH="$RUNNER_TEMP:$PATH"
+          age --help >/dev/null
+          python3 -m unittest ci.private_checks
+      - name: Run private checks and encrypt results
+        id: run
+        env:
+          PROFILE: ${{ matrix.profile }}
+          CLUSTER: ${{ matrix.cluster }}
+          DATABASE: ${{ matrix.db }}
+          DIGEST: ${{ matrix.cluster == 'php' && needs.plan.outputs.php || needs.plan.outputs.go }}
+          PRIVATE_CHECKS: 'true'
+          BROWSER: 'false'
+          CASES: private
+        run: |
+          exec >/dev/null 2>&1
+          umask 077
+          export PATH="$RUNNER_TEMP:$PATH"
+          export GITHUB_ENV=/dev/null GITHUB_PATH=/dev/null GITHUB_STEP_SUMMARY=/dev/null
+          if GITHUB_OUTPUT=/dev/null bash ci/prepare.sh; then
+            PREPARED=yes "$RUNNER_TEMP/bench/bin/python" -m ci.security
+          else
+            PREPARED=no python3 -m ci.security
+          fi
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: private-${{ matrix.profile }}
+          path: ${{ runner.temp }}/${{ matrix.profile }}.age
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  report:
+    if: always()
+    needs: [plan, check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Publish overall status
+        env:
+          COMPLETE: ${{ needs.check.result == 'success' && needs.check.outputs.go_pg == 'ok' && needs.check.outputs.go_sqlite == 'ok' && needs.check.outputs.php_pg == 'ok' }}
+        run: |
+          status="Private review required"
+          if [[ "$COMPLETE" == true ]]; then status="Private checks passed"; fi
+          echo "SUMMARY: $status"
+          echo "$status" >> "$GITHUB_STEP_SUMMARY"
+          [[ "$COMPLETE" == true ]]

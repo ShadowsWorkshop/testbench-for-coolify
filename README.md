@@ -16,6 +16,22 @@ The first target is the Go rewrite with the Svelte dashboard. We run the same sc
 
 The database in this table stores Coolify's own data. Either Go installation can deploy a separate database for an application.
 
+## Private security regressions
+
+Run **Actions → Coolify security regressions → Run workflow**. This [separate workflow](.github/workflows/security.yml) also runs at 00:47 and 12:47 UTC. Each of the three profiles uses a fresh production installation and the same [policy checks](ci/security.py).
+
+The checks cover the seeded registration setting, API enablement, saved read permission, one audit event for a project rename, and session cookie attributes including a 17-minute expiry. They check settings, permissions and the audit record again after restart and backup recovery. They also check the runner package pins and look for the synthetic read token in Coolify container logs. The expiry check reads the cookie metadata. It does not wait for a session to expire.
+
+The public summary says **Private checks passed** or **Private review required**. A setup failure also requires review. Job names, timing and artifact metadata remain public. Each runner suppresses setup and scenario output, then encrypts a small JSON report to the dedicated public recipient in `ci/reports.pub` with age v1.2.1. The workflow never uploads the backup, raw logs or plaintext report. If encryption fails, the job fails without a report.
+
+Download the `private-go_pg`, `private-go_sqlite` and `private-php_pg` artifacts within seven days. Extract them locally. To read one report in a private terminal, run the following command with the matching local identity.
+
+```sh
+age -d -i ~/.ssh/coolify-testbench-reports go_sqlite.age
+```
+
+Keep the private identity outside the repository and Actions. A fork needs its own dedicated recipient. Share reviewed findings privately. The regular functional workflow still produces public reports.
+
 ## GitHub Actions workflow
 
 **Automatic runs** check the `go` tag at 00:17 and 12:17 UTC with a fresh seed. A new digest or a missing check record starts all 34 test jobs. A matching completed digest starts the 12 hunt jobs. A failed assertion counts as a completed check. Missing or blocked cases leave the run incomplete. Check records expire after 30 days.
