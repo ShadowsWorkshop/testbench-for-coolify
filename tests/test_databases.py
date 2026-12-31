@@ -1,11 +1,29 @@
-from .bench import check, docker, name
+import re
+import subprocess
+
+from .bench import CheckFailed, check, docker, name, wait
 from .workloads import healthy, postgres, remove
 
 
 def mysql(container, sql):
-    return docker("exec", container, "sh", "-ec",
-                  'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -h 127.0.0.1 -u root '
-                  '--batch --skip-column-names "$MYSQL_DATABASE" -e "$1"', "mysql", sql)
+    try:
+        return docker("exec", container, "sh", "-ec",
+                      'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -h 127.0.0.1 -u root '
+                      '--connect-timeout=3 --batch --skip-column-names "$MYSQL_DATABASE" -e "$1"',
+                      "mysql", sql, logs=True)
+    except subprocess.CalledProcessError as error:
+        # Publish only the client error number. Never retry a write.
+        match = re.search(r"ERROR ([0-9]+)", error.output)
+        if not match:
+            raise
+        if sql == "SELECT 1" and match[1] in ("2003", "2006", "2013"):
+            return None
+        raise CheckFailed(f"MySQL error {match[1]}") from None
+
+
+def mysql_ready(container):
+    # Coolify's localhost ping can reach the temporary socket-only initialization server.
+    wait(lambda: mysql(container, "SELECT 1") == "1", "MySQL to accept TCP queries", 60)
 
 
 def redis(container, *args):
@@ -22,6 +40,10 @@ def persistence(bench, engine, image, client):
     route = "databases/" + uuid
     bench.api("POST", route + "/start", 200, {})
     started = healthy(uuid)
+    # Docker can be healthy while Coolify's start worker still holds its lock.
+    wait(lambda: bench.api("GET", route)["started_at"], f"Coolify to record {engine} startup")
+    if engine == "mysql":
+        mysql_ready(uuid)
 
     marker = name()
     bench.step = f"Write and verify {engine} marker"
@@ -37,6 +59,8 @@ def persistence(bench, engine, image, client):
     bench.step = f"Restart {engine} and verify the original marker"
     bench.api("POST", route + "/restart", 200, {})
     healthy(uuid, previous=started)
+    if engine == "mysql":
+        mysql_ready(uuid)
     check(client(uuid, *query) == marker, f"{engine} marker lost on restart")
     remove(bench, project, route, [uuid])
 

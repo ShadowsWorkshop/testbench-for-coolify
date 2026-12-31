@@ -4,22 +4,35 @@ import subprocess
 
 import httpx
 
-from .bench import check, docker, wait
+from .bench import CheckFailed, check, docker, wait
 
 
 def healthy(container, previous=None):
+    last = "container unavailable"
+
     def probe():
+        nonlocal last
         try:
             state = docker("container", "inspect", "-f",
-                           "{{.State.StartedAt}} {{.State.Health.Status}}", container)
+                           "{{.State.StartedAt}} {{.State.Status}} "
+                           "{{if .State.Health}}{{.State.Health.Status}}{{else}}unchecked{{end}}",
+                           container)
         except subprocess.CalledProcessError:
+            last = "container unavailable"
             return None  # The worker may still be pulling or replacing the container.
-        started, health = state.split()
-        if started != previous and health == "healthy":
+        started, status, health = state.split()
+        last = f"{status}, {health}"
+        if started == previous:
+            last += ", start time unchanged"
+        elif status == "running" and health == "healthy":
             return started
         return None
 
-    return wait(probe, f"a new healthy instance of {container}", 180)
+    phase = "restart" if previous else "startup"
+    try:
+        return wait(probe, f"healthy container after {phase}", 180)
+    except CheckFailed as error:
+        raise CheckFailed(f"{error}. Last Docker state was {last}") from None
 
 
 def postgres(container, sql):
