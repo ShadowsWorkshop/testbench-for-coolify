@@ -34,11 +34,11 @@ Use a tiny HTTP application from a pinned fixture image. The response must inclu
   5. Request the application from the runner. Require HTTP 200 and the exact marker. Delete the application and verify its container and endpoint disappear.
 - [x] **DEP-02 · Standard · Redeploy.** Start a separate application with marker A. Edit its runtime variable through the dashboard and deploy again. Require a new deployment ID and marker B. Restart the application and confirm B remains.
 - [x] **DEP-03 · Standard · Failure recovery.** Deploy a fixture with a deliberate build error. Check the deployment details and dashboard for a failed status and the known error. Fix the fixture, deploy again and verify the worker serves the new marker.
-- [ ] **DEP-04 · Standard · Active cancellation.** Cancel a replacement while the deployment helper is running. Check that the helper disappears and the original container still serves the live response. Deploy again and confirm that the cancelled revision stays cancelled.
+- [x] **DEP-04 · Standard · Active cancellation.** Cancel a replacement while the deployment helper is running. Check that the helper disappears and the original container still serves the live response. Deploy again and confirm that the cancelled revision stays cancelled.
 
 ### Prove the workflow
 
-- [ ] The first scheduled run starts 19 standard jobs on one digest. A second check of the same completed digest skips the matrix. A new digest starts all 19 jobs.
+- [ ] The first scheduled run starts 19 Go jobs and one PHP job. A second check of the same completed Go digest skips the matrix. A new Go digest starts all 20 jobs.
 - [ ] Manually select `DEP-01` and SQLite on an unchanged digest. Only the SQLite deployment job runs. An unknown ID fails during planning.
 - [ ] In a disposable workflow test, simulate an assertion failure in one shard. The other three finish, the summary names the failed step and the overall run fails.
 - [ ] Simulate a missing result file. The summary identifies the missing shard and the next scheduled check can retry that digest.
@@ -61,8 +61,8 @@ Run [the fuzz cluster](tests/test_fuzz.py) with the same seed on both profiles. 
 - [x] **FZ-06** · Compare literal values with quotes, dollar signs, newlines and Unicode at the API and inside a running container.
 - [x] **FZ-07** · Save multilingual names at mobile and desktop widths. Reload and search for each name.
 - [x] **FZ-08** · Deploy a missing tag over a healthy release. Require the original container and response after failure, then correct the tag and verify the new marker.
-- [ ] **FZ-09** · Apply partial edits to health check settings in a generated order. Reject invalid HTTP status codes and confirm that the companion path change is discarded.
-- [ ] **FZ-10** · Deploy two sets of CPU and memory limits. Verify the API values, the running container's limits, container replacement and the served response.
+- [x] **FZ-09** · Apply partial edits to health check settings in a generated order. Reject invalid HTTP status codes and confirm that the companion path change is discarded.
+- [x] **FZ-10** · Deploy two sets of CPU and memory limits. Verify the API values, the running container's limits, container replacement and the served response.
 
 ### Dashboard and teams
 
@@ -104,8 +104,8 @@ Run [the fuzz cluster](tests/test_fuzz.py) with the same seed on both profiles. 
 - [ ] **DB-03** · Test a database import failure with a malformed fixture. Confirm that both the activity record and dashboard report the failure and a valid import can follow.
 - [x] **DB-04** · Deploy MySQL. Write a row with `mysql`, restart through Coolify and verify the row.
 - [x] **DB-05** · Deploy Redis. Use `redis-cli` to set a key, restart through Coolify and verify its value.
-- [ ] **DB-06** · Back up PostgreSQL to the runner, change the source and restore into a fresh PostgreSQL instance. Check the original rows in the target and the edit in the source.
-- [ ] **DB-07** · Repeat the server backup and restore with two MySQL instances. Verify both sets of rows through the MySQL client.
+- [x] **DB-06** · Back up PostgreSQL to the runner, change the source and restore into a fresh PostgreSQL instance. Check the original rows in the target and the edit in the source.
+- [x] **DB-07** · Repeat the server backup and restore with two MySQL instances. Verify both sets of rows through the MySQL client.
 - [x] **SVC-01** · Pick Umami in the one-click service UI. Check that its own PostgreSQL service becomes healthy and Umami answers `/api/heartbeat`. Repeat with SQLite as Coolify's database.
 - [x] **SVC-02** · Check Umami's application and database entries through `/services/{uuid}/applications` and `/services/{uuid}/databases`. Restart the service and confirm its data persists. Delete it with its disposable storage and verify cleanup.
 
@@ -122,6 +122,7 @@ Keep the one-click selection small. Add a template only when it exercises behavi
 
 ## Phase 3
 
+- [ ] Verify PHP `4.7.13` on PostgreSQL with CORE-03, CORE-05, GO-07 and FZ-01 through FZ-03. Compare the generated inputs with both Go profiles.
 - [ ] **REF-01** · Run shared project, environment and deployment cases against PHP `4.7.13` and Go on PostgreSQL. Compare user-visible outcomes. Normalize generated IDs, timestamps and hostnames. Record intentional differences, including Go-only worker controls.
 - [ ] **REF-02** · When the upgrade path is supported, populate PHP with projects, variables, a team and a running fixture. Upgrade a disposable copy to Go on PostgreSQL. Confirm sign-in, record counts, variable expansion and a new deployment.
 - [ ] **REF-03** · For each confirmed regression, retain the smallest reproducing case, its affected image digest and expected behavior. Verify it on the fixed image and keep it in the appropriate suite.

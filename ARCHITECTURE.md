@@ -7,15 +7,15 @@ The [first milestone](TEST-PLAN.md#phase-1) uses one GitHub Actions workflow wit
 | Stage | Jobs | Output |
 | --- | --- | --- |
 | Plan | 1 | Immutable image reference, selected cases and expected shards, or a reason to skip |
-| Test | 4 smoke or 19 standard | One result file per shard and diagnostics for failures |
+| Test | 4 smoke or 20 standard or full | One result file per shard and diagnostics for failures |
 | Report | 1 | Actions summary, overall outcome and a record of completed scheduled checks |
 
-Use one workflow concurrency group for scheduled and manual runs. Keep the active run alive. Limit the test matrix to 16 concurrent jobs with `fail-fast: false`. This leaves four of the requested 20 slots available to other work when the matrix is full. Other workflows can still affect queue time.
+Use one workflow concurrency group for scheduled and manual runs. Keep the active run alive. Allow up to 20 concurrent test jobs with `fail-fast: false`. Other workflows and runner availability can affect queue time.
 
 ### Scheduled runs
 
 1. Check `ghcr.io/coollabsio/coolify:go` twice daily, at 00:17 and 12:17 UTC (`17 0,12 * * *`).
-2. Resolve the tag once. Pass the same `ghcr.io/coollabsio/coolify@sha256:…` reference to every shard. Record the source revision when available. The Go publisher also produces `go-<commit>` tags.
+2. Resolve the Go tag once. All Go jobs use the same digest. When the matrix runs, resolve PHP `4.7.13` separately and pass its digest to the PHP job. Record both digests in the report.
 3. Read the most recent completed scheduled check record from this workflow's default-branch artifacts. Compare its digest with the resolved digest. On a match, write the skip reason and start no runners for tests.
 4. If the digest changed or the record is missing or expired, run `standard` on both databases. Fail visibly if the registry cannot resolve the image.
 5. Write a new record only when all planned cases have results. A completed run with assertion failures counts as tested and remains red. A cancelled run, setup failure, timeout with missing results or incomplete report must leave the image eligible for another check.
@@ -26,7 +26,7 @@ The record contains the digest, testbench revision, run ID and outcome. The plan
 
 Accept only a tag or SHA-256 digest in the fixed Coolify image repository. Validate each input before building the matrix. Do not interpolate input into shell commands. Manual runs bypass the digest check and never update the scheduled record.
 
-Select the suite and cluster, then split the matching cases across the selected databases. An exact test ID overrides the suite and selects its own cluster. Reject unknown IDs, conflicting filters and empty selections. Phase 1 supports Go images. Add PHP with its own startup procedure in phase 3 and reject PHP with SQLite.
+The default standard and full suites include PHP on PostgreSQL. An exact case ID selects Go unless the cluster is `php`. The PHP cluster runs the shared API cases and ignores the Go image input. Reject unknown IDs, conflicting filters and empty selections, including PHP with SQLite.
 
 | Suite | Selection | Initial wall-clock goal |
 | --- | --- | --- |
@@ -52,10 +52,11 @@ A **cluster** groups related scenarios. A **shard** runs a subset of one cluster
 | Lifecycle | 1 of 1 | 1 of 1 |
 | Fuzz | 1 of 1 | 1 of 1 |
 | Recovery | — | 1 of 1 |
+| PHP 4.7.13 | 1 of 1 | — |
 
 Smoke selects only Core and Deployment. Each shard runs its cases in sequence. Each case creates its own data and must work alone. A single-case run must include its setup and cleanup.
 
-The fuzz jobs run bounded stateful scenarios. A case-specific generator uses the workflow seed and the test ID. The report compares the synthetic input traces for passing pairs. Only these disposable instances set `API_RATE_LIMIT=2000` to accommodate the reads after each edit. All other jobs use Coolify’s default request limit.
+The fuzz jobs run bounded stateful scenarios. A case-specific generator uses the workflow seed and the test ID. The report compares the synthetic input traces across all passing profiles for each case. Only the Go fuzz and PHP jobs set `API_RATE_LIMIT=2000` to accommodate the reads after each edit. All other jobs use Coolify’s default request limit.
 
 The runtime jobs isolate worker changes and the Coolify restart from other clusters. They check concurrent project changes, pause and resume the worker, resize a pool and retry a failed task. Tasks run on demand with automatic scheduling disabled. Each job restarts Coolify last and checks stored projects through the API and dashboard.
 
@@ -75,10 +76,10 @@ Record setup, test and cleanup times separately. When a cluster delays the run, 
 
 ## Inside one test job
 
-1. **Prepare the runner.** Use a fresh GitHub-hosted Linux runner. Install pinned Python test dependencies there. Browser jobs install Playwright's Chromium headless shell and check that it launches. Only a failed launch triggers system package installation and a second launch check. Start only the local service fixtures this shard needs.
-2. **Start Coolify.** Use a reviewed production Compose configuration with the resolved image digest. Generate fresh credentials and storage per job. Disable automatic updates. Keep the dashboard, API and test workloads on the runner's private network.
-3. **Seed the instance.** Set `ROOT_USERNAME`, `ROOT_USER_EMAIL` and `ROOT_USER_PASSWORD` before startup. Let Go run its production migrations, seeder and initialization. Use `coolify api:token` with explicit abilities for cases that need the API. This command also enables the API.
-4. **Check readiness.** Wait for `/api/health`, inspect migration, seeder and initialization logs for failures, then verify authenticated `GET /api/v1/version` and the seeded team. Check worker readiness before deploying. The server can accept requests while initialization is incomplete.
+1. **Prepare the runner.** Use a fresh GitHub-hosted Linux runner. Install pinned Python dependencies while Coolify and fixtures start. Record the duration of each task and require all three to succeed before running pytest. Browser jobs install Playwright's Chromium headless shell and check that it launches. Only a failed launch triggers system package installation and a second launch check. Start only the local service fixtures this shard needs.
+2. **Start Coolify.** Use a reviewed production Compose configuration with the resolved image digest. Generate fresh credentials and storage per job. Disable automatic updates. Keep the dashboard, API and test workloads on the runner's private network. On PostgreSQL runners, pull the Coolify image while PostgreSQL and Redis start. Wait for both services before starting Coolify.
+3. **Seed the instance.** Set `ROOT_USERNAME`, `ROOT_USER_EMAIL` and `ROOT_USER_PASSWORD` before startup. Let Go run its production migrations, seeder and initialization. Use `coolify api:token` with explicit abilities for cases that need the API. This command also enables the API. For PHP, wait for the seeded user to join the root team. Use Artisan Tinker to enable the API and create scoped tokens.
+4. **Check readiness.** Wait for `/api/health`, inspect Go migration, seeder and initialization logs for failures, then verify authenticated `GET /api/v1/version` and the seeded team. Check worker readiness before deploying. The server can accept requests while initialization is incomplete.
 5. **Prepare deployment jobs.** The seeded localhost server uses an ephemeral SSH key restricted to the runner's Coolify bridge network. Check the server and destination through Coolify. Build the marker application and push it to a registry bound to the runner's loopback interface. Read the deployed container's address from Docker and check its HTTP response from the runner.
 6. **Run and observe.** Use bounded waits for specific states. Stop polling on a terminal failure and retain the last observed state. Never rerun a failed assertion automatically.
 7. **Finish.** Collect safe evidence before cleanup. Remove only resources owned by the case. Save results even when a test fails. The runner and all remaining containers are disposable.
@@ -90,7 +91,7 @@ Record setup, test and cleanup times separately. When a cluster delays the run, 
 | PostgreSQL | `DB_CONNECTION=pgsql` with PostgreSQL and Redis | Both services are ready and Coolify can persist and read a project. |
 | SQLite | `DB_CONNECTION=sqlite` with the production SQLite Compose override | Coolify uses its mounted SQLite directory. No PostgreSQL or Redis service backs Coolify. |
 
-SQLite stores application data, the queue and the cache in separate files. A successful project write proves little about job execution. Each profile must also complete a deployment. A workload such as Umami can have its own PostgreSQL container in either profile.
+SQLite stores application data, the queue and the cache in separate files. A successful project write proves little about job execution. Each Go profile must also complete a deployment. A workload such as Umami can have its own PostgreSQL container in either profile.
 
 ## Test code
 
