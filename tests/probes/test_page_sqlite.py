@@ -143,3 +143,13 @@ def test_PRSQ_10(bench, page):
     """List the resources and destinations of a server."""
     server = _fixture(bench)["server"]
     _open(bench, page, [("server resources", server + "/resources"), ("server destinations", server + "/destinations")])
+
+
+def test_PRSQ_11(bench, page):
+    """List the resources of an environment that has a service."""
+    _open(bench, page, [("environment resources", _fixture(bench)["environment"])])
+
+
+def test_PRSQ_12(bench, page):
+    """Show the catalog of new resources with its service templates."""
+    _open(bench, page, [("new resource", _fixture(bench)["environment"] + "/new")])
