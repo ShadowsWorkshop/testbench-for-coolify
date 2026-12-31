@@ -5,6 +5,7 @@ from ..bench import CheckFailed, check, name, wait
 from ..running import host
 from .test_page_forms import field, shown, visit
 from .test_page_settings import button, dialog, project_fixture, resource, row_by, save_bar
+from .test_storage_backups import _valid_storage
 
 
 LOCAL_RETENTION = "database_backup_retention_amount_locally"
@@ -239,12 +240,8 @@ def test_PRPK_08(bench, page):
     path, route = database_form(bench)
     api, uuid = backup_schedule(bench, route)
     read = row_by(bench, api, "uuid", uuid)
-    bench.step = "Register a storage choice for a disabled backup schedule"
-    # SafeWebhookUrl validates a public IP literal without DNS. The API only stores it,
-    # and a disabled local-only schedule never connects to the endpoint.
-    bench.api("POST", "s3-storages", 201, dict(
-        name=name(), endpoint="https://1.1.1.1", bucket="bench-probe",
-        region="us-east-1", key="fixture-key", secret="fixture-secret", is_usable=True))
+    # BackupEdit.php:375 and backupschedules/schedule.go:65 require an unused choice to be usable.
+    _valid_storage(bench)
     before = read()
     check(not before.get("s3_storage_uuids"), "The new schedule already has a storage selection")
     visit(bench, page, path + "/backups")
