@@ -8,6 +8,7 @@ import time
 import uuid
 
 import httpx
+import pytest
 
 from ci.security import postgres_query
 
@@ -42,15 +43,24 @@ def _upload(bench, files, application=None):
     return reply.json()
 
 
-def _site(bench, files):
-    """Create a static site from an archive and wait for its first deployment."""
+def _site(bench, files, must_store=False):
+    """Create a static site from an archive and wait for its first deployment.
+
+    When Go cannot store the upload, only PRNF-11 fails. The other cases are skipped, so they count as blocked.
+    """
     server = host(bench)
     project = bench.project()
     upload = _upload(bench, files)
     bench.step = "Create a site from the archive"
-    row = bench.api("POST", "applications/archive", 201, dict(
+    reply = bench.http.post("applications/archive", json=dict(
         project_uuid=project, environment_name="production", server_uuid=server, name=name(),
         autogenerate_domain=False, upload_id=upload["upload_id"]))
+    unstored = reply.status_code == 422 and reply.json().get("message", "").startswith("The upload cannot be stored.")
+    if unstored and not bench.php and not must_store:
+        pytest.skip("Coolify could not store the uploaded archive; see PRNF-11")
+    check(not unstored, "Coolify accepted the upload but could not store it for the new site")
+    check(reply.status_code == 201, f"Creating the site expected HTTP 201, got {reply.status_code}")
+    row = reply.json()
     check(row.get("deployment_uuid"), "The new site has no deployment")
     wait_for_deployment(bench, row["deployment_uuid"])
     return row["uuid"], upload["sha"]
@@ -92,7 +102,7 @@ def _serves(bench, app, path, text, message):
 def test_PRNF_01(bench):
     """Serve a site at the root when its archive has macOS metadata next to the folder."""
     app, _ = _site(bench, {"._site": "metadata", "site/": "", "site/._index.html": "metadata",
-                           "site/index.html": "home"})
+                         "site/index.html": "home"})
     _serves(bench, app, "/", "home", "The home page of the archived folder is not at the root of the site")
 
 
@@ -133,7 +143,7 @@ def test_PRNF_04(bench):
 
 
 def _terminal(bench, route, command, **fields):
-    """Run a command with a token that has the terminal ability. None means the API cannot be enabled."""
+    """Run a command with a token that has the terminal ability."""
     php = os.environ["CLUSTER"] == "php"
     bench.step = "Create a token with the terminal ability"
     if php:
@@ -151,6 +161,8 @@ def _terminal(bench, route, command, **fields):
         except subprocess.CalledProcessError:
             bearer = token("root")
     headers = {"Authorization": "Bearer " + bearer}
+    bench.step = "Turn on terminal access for the server"
+    bench.api("PATCH", "servers/" + bench.server, 201, {"is_terminal_enabled": True})
     data = dict(command=command, **fields)
     bench.step = "Run a command in the application container"
     reply = bench.http.post(route + "/exec", json=data, headers=headers)
@@ -165,7 +177,7 @@ def _terminal(bench, route, command, **fields):
             postgres_query("UPDATE instance_settings SET is_terminal_api_enabled = true", "coolify")
             postgres_query("UPDATE teams SET is_terminal_api_enabled = true WHERE id = 0", "coolify")
         else:
-            return None
+            pytest.skip("The terminal API cannot be turned on in this install")
         bench.step = "Run a command in the application container"
         reply = bench.http.post(route + "/exec", json=data, headers=headers)
     check(reply.status_code == 200, f"The command expected HTTP 200, got {reply.status_code}")
@@ -176,8 +188,6 @@ def test_PRNF_05(bench):
     """Return the real exit code of a command that exits with 143."""
     route, _, _ = application(bench)
     result = _terminal(bench, route, "echo done; exit 143")
-    if result is None:
-        return  # SQLite on Go has no way to turn the API on. This case then checks nothing.
     check(result["exit_code"] == 143, "The command API changed exit code 143 although nothing timed out")
 
 
@@ -185,8 +195,6 @@ def test_PRNF_06(bench):
     """Stop the whole command in the container when it reaches its timeout."""
     route, _, container = application(bench)
     result = _terminal(bench, route, "sh -c 'sleep 6; touch /tmp/late' >/dev/null 2>&1; true", timeout=2)
-    if result is None:
-        return  # SQLite on Go has no way to turn the API on. This case then checks nothing.
     check(result["exit_code"] == 124, "The command did not report a timeout")
     bench.step = "Check that the timed out command did not continue"
     time.sleep(8)
@@ -219,6 +227,11 @@ def _signs_in(key, user, password):
 def test_PRNF_07(bench):
     """Refuse a new InfluxDB admin token after the first start."""
     route, _, _ = _influx(bench)
+    bench.step = "Wait for the recorded first start"
+    # Go records the first start after the running status. PHP never records it.
+    end = time.monotonic() + 30
+    while not bench.api("GET", route).get("started_at") and time.monotonic() < end:
+        time.sleep(2)
     bench.step = "Change the admin token of the started database"
     reply = bench.http.patch(route, json={"influxdb_admin_token": "Replacement1234567890"})
     check(reply.status_code == 422,
@@ -290,3 +303,9 @@ def test_PRNF_10(bench):
     bench.step = "Read the point after the restart"
     rows = influx("query", 'from(bucket: "probe_bucket") |> range(start: -1h)')
     check(rows is not None and "probe" in rows.replace("probe_bucket", ""), "The point is gone after the restart")
+
+
+def test_PRNF_11(bench):
+    """Create and deploy a static site from an uploaded archive."""
+    site = _site(bench, {"index.html": "home"}, must_store=True)
+    _serves(bench, site[0], "/", "home", "The new site is not served")
