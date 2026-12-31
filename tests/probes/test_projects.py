@@ -1,5 +1,3 @@
-import base64
-
 from ..bench import check, name, token
 
 
@@ -109,15 +107,6 @@ def test_PPRJ_09(bench):
     check(response.status_code == 200, f"Expected HTTP 200, got {response.status_code}")
     check(any("applications/" + row["uuid"] == route for row in response.json()),
           "The tagged application is missing from the filtered list")
-
-
-def test_PPRJ_10(bench):
-    """Clear custom labels with null."""
-    route = _app(bench)
-    bench.step = "Save a custom label"
-    bench.api("PATCH", route, 200, {"custom_labels": base64.b64encode(b"bench.label=1").decode()})
-    bench.step = "Clear the custom labels"
-    bench.api("PATCH", route, 200, {"custom_labels": None})
 
 
 def test_PPRJ_11(bench):

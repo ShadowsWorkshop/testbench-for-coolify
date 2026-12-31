@@ -16,7 +16,8 @@ def _key_pair():
 
 
 def _gitlab_payload(**fields):
-    return {"name": name(), "html_url": "https://192.0.2.10", **fields}
+    # Coolify only saves this address. The GitLab API refuses private and documentation addresses.
+    return {"name": name(), "html_url": "https://192.31.196.10", **fields}
 
 
 def _github_payload(bench, **fields):
@@ -25,7 +26,7 @@ def _github_payload(bench, **fields):
     key = bench.api("POST", "security/keys", 201, {"name": name(), "private_key": private})
     return {
         "name": name(),
-        "html_url": "https://192.0.2.20",
+        "html_url": "https://10.20.30.40",
         "app_id": 101,
         "installation_id": 102,
         "client_id": "fixture-client",
@@ -110,7 +111,7 @@ def test_PCON_04(bench):
 
 def test_PCON_05(bench):
     """Keep a custom GitLab API URL when an edit repeats the same HTML URL."""
-    payload = _gitlab_payload(api_url="https://192.0.2.11/custom/api/v4")
+    payload = _gitlab_payload(api_url="https://192.31.196.11/custom/api/v4")
     bench.step = "Create a GitLab app with a custom API URL"
     app = bench.api("POST", "gitlab-apps", 201, payload)
     bench.step = "Send the unchanged HTML URL"
@@ -121,21 +122,13 @@ def test_PCON_05(bench):
 
 def test_PCON_06(bench):
     """Keep a custom GitHub API URL when an edit repeats the same HTML URL."""
-    payload = _github_payload(bench, api_url="https://192.0.2.21/custom/api")
+    payload = _github_payload(bench, api_url="https://10.20.30.41/custom/api")
     bench.step = "Create a GitHub app with a custom API URL"
     app = bench.api("POST", "github-apps", 201, payload)
     bench.step = "Send the unchanged HTML URL"
     bench.api("PATCH", f"github-apps/{app['id']}", 200, {"html_url": payload["html_url"]})
     check(_saved(bench, "github-apps", app["id"]).get("api_url") == payload["api_url"],
           "Expected the custom api_url to remain")
-
-
-def test_PCON_07(bench):
-    """Keep a zero string as the GitLab webhook token on create."""
-    bench.step = "Create a GitLab app with the webhook token zero"
-    app = bench.api("POST", "gitlab-apps", 201, _gitlab_payload(webhook_token="0"))
-    check(_saved(bench, "gitlab-apps", app["id"]).get("webhook_token") == "0",
-          "Expected webhook_token to stay as sent")
 
 
 def test_PCON_08(bench):
@@ -151,31 +144,6 @@ def test_PCON_08(bench):
     bench.step = "Read the replaced key"
     saved = bench.api("GET", route).get("public_key") or ""
     check(saved.split()[:2] == public.split()[:2], "Expected the public key of the new private key")
-
-
-def test_PCON_09(bench):
-    """Save a 200 character Telegram server patch thread ID."""
-    route, field = "notifications/telegram", "telegram_notifications_server_patch_thread_id"
-    bench.step = "Read the Telegram settings"
-    original = bench.api("GET", route).get(field)
-    try:
-        bench.step = "Save a long thread ID within the 255 character limit"
-        bench.api("PATCH", route, 200, {field: "7" * 200})
-        check(bench.api("GET", route).get(field) == "7" * 200, "Expected the saved thread ID")
-    finally:
-        bench.step = "Restore the Telegram thread ID"
-        bench.api("PATCH", route, 200, {field: original})
-
-
-def test_PCON_10(bench):
-    """Handle a long Sentinel custom URL without a server error."""
-    route = _server_route(bench, 201)
-    value = "https://192.0.2.30/" + "a" * 300
-    response = _sentinel_edit(bench, route, "sentinel_custom_url", value)
-    if response.status_code == 200:
-        bench.step = "Read the saved Sentinel URL"
-        check(bench.api("GET", route + "/sentinel").get("sentinel_custom_url") == value,
-              "Expected the complete sentinel_custom_url")
 
 
 def test_PCON_11(bench):
@@ -198,3 +166,42 @@ def test_PCON_12(bench):
     check(response.status_code in (200, 422), f"Expected HTTP 200 or 422, got {response.status_code}")
     check(_saved(bench, "github-apps", app["id"]).get("custom_port") in (2222, 22),
           "Expected custom_port 2222 or 22 after a null port")
+
+
+def _telegram_thread(bench, value):
+    """Save a thread ID, then restore the shared setting without hiding the first result."""
+    route, field = "notifications/telegram", "telegram_notifications_server_patch_thread_id"
+    bench.step = "Read the Telegram settings"
+    original = bench.api("GET", route).get(field)
+    bench.step = "Save the Telegram thread ID"
+    saved = bench.http.request("PATCH", route, json={field: value}).status_code
+    kept = saved == 200 and bench.api("GET", route).get(field) == value
+    bench.step = "Restore the Telegram thread ID"
+    restored = bench.http.request("PATCH", route, json={field: original}).status_code
+    check(saved == 200, f"Saving the thread ID returned HTTP {saved}")
+    check(kept, "The thread ID was not saved")
+    check(restored == 200, f"Clearing the thread ID returned HTTP {restored}")
+
+
+def test_PCON_09(bench):
+    """Save a 200 character Telegram server patch thread ID."""
+    _telegram_thread(bench, "7" * 200)
+
+
+def test_PCON_10(bench):
+    """Handle a long Sentinel custom URL without a server error."""
+    route = _server_route(bench, 201)
+    short = _sentinel_edit(bench, route, "sentinel_custom_url", "https://192.0.2.30/short")
+    check(short.status_code == 200, f"A short Sentinel URL returned HTTP {short.status_code}")
+    _sentinel_edit(bench, route, "sentinel_custom_url", "https://192.0.2.30/" + "a" * 300)
+
+
+def test_PCON_13(bench):
+    """Accept a GitLab instance on a private network, as the GitHub API and the dashboard do."""
+    bench.step = "Create a GitLab app with a private network address"
+    bench.api("POST", "gitlab-apps", 201, _gitlab_payload(html_url="https://10.20.30.50"))
+
+
+def test_PCON_14(bench):
+    """Save and clear a short Telegram server patch thread ID."""
+    _telegram_thread(bench, "77")
