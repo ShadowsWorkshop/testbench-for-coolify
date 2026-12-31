@@ -18,15 +18,46 @@ and in the General and Environment Variables forms.
 | 10 | Docker build labels and runtime limit | Job:5591, DockerBuildOptions.php:30 | Build placeholder, quoted label and runtime options | Unsure: frontend must apply buildx image metadata |
 | 11 | Change build pack without changing the commit | Job:2370, ApplicationsController.php:4090 | Saved build pack applies on deploy | Unsure: the same commit also names the cached image |
 
-Port probe checks the documented default from exposed ports. The API does not
-promise to infer and save an exposed port from arbitrary source. Builder
-downloads, cold build duration and runtime results remain unverified. No
-security findings. The runtime tests have not run.
+Runner triage: seven passed and four failed on all three profiles. The revised
+probes have only been checked statically.
+
+PRRP-01, real PHP bug. Set a Railpack build-only literal input to 'demo'
+(including both quotes), write it to a file during the build, and serve the
+file. Expected: both quotes. Observed: served bytes differed on all profiles.
+PHP is expected to serve demo without quotes. Job:3386 trims every outer
+single quote before exporting the build environment. Job:5450 does the same
+for Railpack plan variables. A maintainer could reject the exact byte diagnosis
+if the rerun reports a different payload mismatch. It is not yet confirmed on Go.
+
+PRRP-03, test fault. The probe now selects nginx:alpine, the only value in
+StaticImageTypes.php:7. The rejected version never reached the static build.
+
+PRRP-06, likely fixture fault, not confirmed. Set install to node install.cjs,
+build to node compile.cjs, and start to node launch.cjs. The install script
+writes install-proof.txt, which the build script reads. Expected: the app
+serves install/build/start. Observed: deployment did not finish successfully.
+Job:5488 and Job:5813–5818 delegate install to Railpack. The release source
+does not establish that a root source script is available in its install
+layer or that the build inherits arbitrary install output. A maintainer
+could reject the fixture for that dependency. The refined messages distinguish
+missing script, missing output and other stages when logs identify them.
+
+PRRP-10, likely Railpack integration bug. Build a Node app with
+--label com.example.revision={{SOURCE_COMMIT}} and inspect the image label.
+Expected: the checked-out commit. Observed: the running container's label
+was absent or different. Job:6664–6668 expands the placeholder. Job:5591–5595
+passes the flag to Buildx with the Railpack frontend, which may discard
+image labels. A maintainer could reject that cause if the image label is
+correct and the discrepancy only exists on the container, or if only the
+placeholder substitution fails. The probe now checks those separately.
+
+No security findings.
 """
 
 import ipaddress
 import json
 import os
+import re
 import subprocess
 import tempfile
 from contextlib import contextmanager
@@ -40,7 +71,6 @@ from ..running import host, inspect
 
 
 BASE = "python:3.12.11-alpine3.22"
-NGINX = "nginx:1.28.0-alpine"
 
 NODE_SERVER = """const fs = require('node:fs');
 const http = require('node:http');
@@ -167,7 +197,7 @@ def variable(bench, route, key, value, *, method="POST", **flags):
               dict(key=key, value=value, is_buildtime=True, is_runtime=False) | flags)
 
 
-def deploy(bench, route, *, outcome="finished", previous=None):
+def deploy(bench, route, *, outcome="finished", previous=None, failure=None):
     app = route.split("/")[1]
     uuid = queue(bench, app)
     bench.step = "Wait for the source deployment result"
@@ -177,7 +207,8 @@ def deploy(bench, route, *, outcome="finished", previous=None):
         state = row["status"]
         if state in ("queued", "in_progress"):
             return None
-        check(state == outcome, "The deployment reached a different terminal state")
+        if state != outcome:
+            check(False, failure(row) if failure else "The deployment reached a different terminal state")
         return row
 
     row = wait(ended, "the expected deployment state", 90)
@@ -209,6 +240,7 @@ def reply(bench, container, expected, *, port=8080, path="/", status=200):
     check(response.status_code == status, f"Expected HTTP {status}, got {response.status_code}")
     if expected is not None:
         check(response.text == expected, "The container served the wrong build output")
+    return response.text
 
 
 def node_files(*, build=None, body="node-source"):
@@ -240,7 +272,13 @@ def test_PRRP_01(bench):
         route = application(bench, url, use_build_secrets=True)
         variable(bench, route, "PRRP_INPUT", value, is_literal=True)
         container, _ = deploy(bench, route)
-        reply(bench, container, value)
+        actual = reply(bench, container, None)
+        bench.step = "Compare the bytes of the literal build input"
+        check(actual != value[1:-1], "The literal build input lost both outer single quotes")
+        check(actual.startswith("'"), "The literal build input lost its opening single quote")
+        check(actual.endswith("'"), "The literal build input lost its closing single quote")
+        check("$OTHER" in actual and "${OTHER}" in actual, "The literal build input changed its dollar references")
+        check(actual == value, "The literal build input changed characters between the single quotes")
         bench.step = "Check that the build-only input is absent at runtime"
         check(not any(item.startswith("PRRP_INPUT=") for item in container["Config"]["Env"]),
               "A build-only variable reached the running container")
@@ -272,7 +310,7 @@ fs.writeFileSync('out/site/asset.txt', 'built-static-asset');
     files["index.html"] = "wrong-root-index"
     with repository(bench, files) as (url, _, _):
         route = application(bench, url, port=80, is_static=True,
-                            build_command="node build.cjs", publish_directory="/out/site/", static_image=NGINX)
+                            build_command="node build.cjs", publish_directory="/out/site/", static_image="nginx:alpine")
         container, _ = deploy(bench, route)
         reply(bench, container, "built-static-index", port=80)
         reply(bench, container, "built-static-asset", port=80, path="/asset.txt")
@@ -323,6 +361,33 @@ def test_PRRP_05(bench):
         reply(bench, kept, "still-serving")
 
 
+def override_failure(row):
+    """Classify known fixture failures without including the deployment log."""
+    logs = row.get("logs")
+    if isinstance(logs, str):
+        try:
+            logs = json.loads(logs)
+        except ValueError:
+            pass
+    if isinstance(logs, list):
+        logs = "\n".join(str(entry.get("output") or entry.get("message") or "")
+                         for entry in logs if isinstance(entry, dict))
+    logs = logs if isinstance(logs, str) else ""
+    if re.search(r"Cannot find module[^\n]*install\.cjs", logs):
+        return "The Railpack install override could not find its source script"
+    if re.search(r"ENOENT[^\n]*install-proof\.txt", logs):
+        return "The Railpack build override could not read the install output"
+    if re.search(r"Cannot find module[^\n]*compile\.cjs", logs):
+        return "The Railpack build override could not find its source script"
+    if re.search(r"Cannot find module[^\n]*(?:launch|unused-start)\.cjs", logs):
+        return "The Railpack start step could not find its entry point"
+    if "Building docker image with Railpack" in logs:
+        return "The Railpack override deployment failed after reaching image build"
+    if "Generating Railpack build plan" in logs:
+        return "The Railpack override deployment failed before image build"
+    return "The Railpack override deployment failed without an identifiable stage"
+
+
 def test_PRRP_06(bench):
     """Use Railpack install, build and start overrides in the saved order."""
     files = node_files(build="process.exit(1);\n")
@@ -337,8 +402,12 @@ fs.writeFileSync('release.txt', fs.readFileSync('install-proof.txt', 'utf8') + '
     with repository(bench, files) as (url, _, _):
         route = application(bench, url, install_command="node install.cjs",
                             build_command="node compile.cjs", start_command="node launch.cjs")
-        container, _ = deploy(bench, route)
-        reply(bench, container, "install/build/start")
+        container, _ = deploy(bench, route, failure=override_failure)
+        actual = reply(bench, container, None)
+        bench.step = "Compare the install, build and start output"
+        check(actual.startswith("install/"), "The Railpack response is missing the install override output")
+        check(actual.startswith("install/build/"), "The Railpack response is missing the build override output")
+        check(actual == "install/build/start", "The Railpack response differs from the start override output")
 
 
 def test_PRRP_07(bench):
@@ -396,11 +465,28 @@ def test_PRRP_10(bench):
         save(bench, route,
              custom_docker_build_options='--label "com.example.prrp.revision={{SOURCE_COMMIT}}" --label "com.example.prrp.text=a # b"',
              custom_docker_run_options="--shm-size=96m")
-        container, _ = deploy(bench, route)
-        bench.step = "Read the custom Docker settings on the release container"
+        container, job = deploy(bench, route)
+        bench.step = "Check which revision the deployment reports"
+        check(job.get("commit") == tip, "The Railpack deployment reported the wrong source commit")
+        bench.step = "Read custom build labels from the Railpack image"
+        revision_label = "com.example.prrp.revision"
+        text_label = "com.example.prrp.text"
+        raw = docker_checked("Could not inspect the Railpack image labels", "image", "inspect",
+                             "--format", "{{json .Config.Labels}}", container["Image"])
+        try:
+            image_labels = json.loads(raw) or {}
+        except ValueError:
+            raise CheckFailed("Docker returned an unreadable Railpack image label map") from None
+        check(revision_label in image_labels or text_label in image_labels,
+              "The Railpack image is missing both custom build labels")
+        check(revision_label in image_labels, "The Railpack image is missing the source commit build label")
+        check(image_labels[revision_label] == tip, "The Railpack image source commit label differs from the checked-out commit")
+        check(text_label in image_labels, "The Railpack image is missing the quoted text build label")
+        check(image_labels[text_label] == "a # b", "The Railpack image changed the quoted build label text")
+        bench.step = "Check build labels and shared memory on the running container"
         labels = container["Config"]["Labels"]
-        check(labels.get("com.example.prrp.revision") == tip, "The build label did not use the Git revision")
-        check(labels.get("com.example.prrp.text") == "a # b", "The build label changed its quoted text")
+        check(labels.get(revision_label) == tip, "The container did not inherit the image source commit label")
+        check(labels.get(text_label) == "a # b", "The container did not inherit the image quoted text label")
         check(container["HostConfig"]["ShmSize"] == 96 * 1024 * 1024, "The runtime shared memory limit was not applied")
         reply(bench, container, "node-source")
 
