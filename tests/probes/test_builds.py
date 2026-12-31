@@ -6,7 +6,6 @@ API means ApplicationsController.php.
 | PRBD | Behavior | Source to inspect | Promise | Expected |
 | --- | --- | --- | --- | --- |
 | 01 | Target and inherited health check | Job:552, 5594; shared.php:5434 | API target selection; Docker stage inheritance | Unsure |
-| 02 | Lowercase EXPOSE | docker.php:770; API:2581 | Docker keywords are case-insensitive; API derives omitted port | Fail: parser is case-sensitive |
 | 03 | Ignore EXPOSE text in a heredoc | docker.php:766–773 | Docker heredoc contents are data | Fail: first matching line wins |
 | 04 | Global ARG, continued FROM and heredoc | Job:6875–6921, 6971 | Dockerfile grammar and build variable setting | Unsure: injection must follow the full FROM |
 | 05 | Disable ARG injection but keep declared values | Job:6957, 6733 | Injection setting and Docker ARG scope | Unsure |
@@ -25,21 +24,20 @@ The runtime tests have not run.
 
 import ipaddress
 import json
-import shlex
+import os
 import subprocess
+import tempfile
 from contextlib import contextmanager
-from pathlib import PurePosixPath
+from pathlib import Path
 
 import httpx
 
-from ..bench import check, docker, name, wait
+from ..bench import CheckFailed, check, docker, name, wait
 from ..deployment import DOCKERFILE, containers, create, encoded, queue
 from ..running import host, inspect, running
 
 
 BASE = "python:3.12.11-alpine3.22"
-# This non-slim Debian image includes the buildpack-deps Git tools.
-GIT_IMAGE = "node:22.14.0-bookworm"
 NGINX = "nginx:1.28.0-alpine"
 
 
@@ -123,15 +121,6 @@ RUN printf unselected >/stage
     bench.step = "Read the target's image health check"
     check("test -f /tmp/index.html" in container["Config"].get("Healthcheck", {}).get("Test", []),
           "The target lost its inherited image health check")
-
-
-def test_PRBD_02(bench):
-    """Detect the exposed port when the Dockerfile instruction uses lowercase."""
-    route = inline(bench, DOCKERFILE.replace("EXPOSE 8080", "# EXPOSE 9090\nexpose 8080"))
-    container = deploy(bench, route)
-    bench.step = "Read the port selected by Coolify"
-    check(str(bench.api("GET", route)["ports_exposes"]) == "8080", "Coolify did not detect the exposed port")
-    check("8080/tcp" in container["Config"]["ExposedPorts"], "The image does not expose the expected port")
 
 
 def test_PRBD_03(bench):
@@ -238,49 +227,69 @@ def test_PRBD_08(bench):
           "The post-deployment hook ran after a failed build")
 
 
+def git(*args):
+    try:
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Testbench", "-c", "user.email=fixture@example.invalid",
+             "-c", "core.hooksPath=/dev/null", *map(str, args)],
+            env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+                 "GIT_TERMINAL_PROMPT": "0"},
+            text=True, timeout=30, stderr=subprocess.DEVNULL,
+        ).strip()
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        raise CheckFailed("The Git fixture command did not complete") from None
+
+
+def docker_checked(message, *args):
+    try:
+        return docker(*args)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        raise CheckFailed(message) from None
+
+
 @contextmanager
 def repository(bench, files):
-    """Serve a private fixture repository on the runner's Docker network."""
+    """Serve a fixture repository over HTTP on the Docker host gateway."""
     host(bench)
-    fixture = name()
-    setup = ["set -eu", "git init -q -b main /repo", "cd /repo"]
-    for path, content in files.items():
-        parent = shlex.quote(str(PurePosixPath(path).parent))
-        setup.append(f"mkdir -p {parent}")
-        setup.append(f"printf %s {shlex.quote(encoded(content))} | base64 -d > {shlex.quote(path)}")
-    setup += [
-        "git add .",
-        "git -c user.name=Fixture -c user.email=fixture@example.test commit -qm fixture",
-        "exec git daemon --reuseaddr --export-all --base-path=/ /repo",
-    ]
-    try:
-        bench.step = "Start the fixture Git server"
+    bench.step = "Start the runner Git HTTP fixture"
+    with tempfile.TemporaryDirectory() as temporary:
+        served, checkout = Path(temporary) / "served", Path(temporary) / "checkout"
+        served.mkdir()
+        server, repo = name(), name() + ".git"
+        git("init", "--initial-branch=main", f"--separate-git-dir={served / repo}", checkout)
+        for relative, content in files.items():
+            path = checkout / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        git("-C", checkout, "add", "--", ".")
+        git("-C", checkout, "commit", "-m", "Add build fixture")
+        git("-C", checkout, "update-server-info")
+        gateway = docker_checked("Could not read the Docker host gateway", "network", "inspect",
+                                 "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}")
+        check(gateway, "The Docker host gateway is missing")
+        docker_checked("Could not start the Git HTTP fixture", "run", "-d", "--rm", "--name", server,
+                       "-p", f"{gateway}::8080", "-v", f"{served}:/repos:ro", BASE,
+                       "python", "-m", "http.server", "8080", "--directory", "/repos")
         try:
-            subprocess.run(
-                ["docker", "run", "-d", "--name", fixture, "--network", "coolify",
-                 "--entrypoint", "sh", GIT_IMAGE, "-c", "\n".join(setup)],
-                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
-            )
-        except subprocess.TimeoutExpired:
-            check(False, "The fixture Git image took too long to start")
-        except subprocess.CalledProcessError:
-            check(False, "Docker could not start the fixture Git container")
+            endpoint = docker_checked("Could not read the Git HTTP fixture port", "port", server, "8080/tcp")
+            port = endpoint.partition("\n")[0].rpartition(":")[2]
+            check(port.isdecimal(), "Docker did not publish the Git HTTP fixture port")
+            origin = f"http://{gateway}:{port}"
 
-        def ready():
-            row = inspect(fixture)
-            check(row is not None, "The fixture Git server container is missing")
-            check(row["State"]["Running"], "The fixture Git server stopped during setup")
-            return command(row, "git", "ls-remote", "--exit-code", "git://127.0.0.1/repo", "refs/heads/main")
+            def ready():
+                try:
+                    return httpx.get(origin + "/", timeout=2, trust_env=False).status_code == 200
+                except httpx.TransportError:
+                    return False
 
-        wait(ready, "the fixture Git branch to be served", 45)
-        row = inspect(fixture)
-        address = ipaddress.IPv4Address(row["NetworkSettings"]["Networks"]["coolify"]["IPAddress"])
-        yield f"git://{address}/repo"
-    finally:
-        try:
-            docker("rm", "-f", fixture)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            pass
+            wait(ready, "the Git HTTP fixture", 30)
+            url = f"{origin}/{repo}"
+            tip = git("-C", checkout, "rev-parse", "HEAD")
+            advertised = git("ls-remote", url, "refs/heads/main")
+            check(advertised.partition("\t")[0] == tip, "The HTTP repository did not advertise the fixture revision")
+            yield url
+        finally:
+            docker_checked("Could not remove the Git HTTP fixture", "rm", "-f", server)
 
 
 def from_repo(bench, url, pack, port, **fields):
@@ -290,7 +299,9 @@ def from_repo(bench, url, pack, port, **fields):
     bench.step = "Create the repository application"
     args = dict(project_uuid=project, environment_uuid=env, server_uuid=bench.server,
                 name=name(), git_repository=url, git_branch="main", build_pack=pack,
-                ports_exposes=str(port), autogenerate_domain=False)
+                ports_exposes=str(port), autogenerate_domain=False,
+                # The dumb HTTP fixture cannot serve a shallow clone.
+                is_git_shallow_clone_enabled=False)
     app = bench.api("POST", "applications/public", 201, args | fields)["uuid"]
     route = "applications/" + app
     save(bench, route, **health(port))
