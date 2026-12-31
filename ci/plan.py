@@ -84,10 +84,10 @@ def select(inputs):
                 for db in ("postgres", "sqlite"):
                     if database in ("both", db):
                         jobs.append(dict(database=db, cluster="hunt", shard=domain, cases=ids,
-                                         browser=domain == "probe-pages"))
+                                         browser=domain.startswith("probe-page")))
             if database != "sqlite" and (not case or cluster == "php" or cluster == "all"):
                 jobs.append(dict(database="postgres", cluster="php", shard=domain, cases=ids,
-                                 browser=domain == "probe-pages"))
+                                 browser=domain.startswith("probe-page")))
     if not jobs:
         raise ValueError("No matching case. Check the test ID and cluster.")
     return {"include": jobs}
