@@ -112,9 +112,35 @@ def page(bench, browser, request):
         elif not bench.php:
             tab.wait_for_url(BASE + "/")
         shell.wait_for()
+        if case_id(request.node) == "UI-07":
+            # Keep only event kinds and timing. Error messages and URLs can contain user data.
+            def mark(kind):
+                events.append([round(time.monotonic() - started, 2), kind, None])
+
+            tab.on("pageerror", lambda _: mark("page-error"))
+            tab.on("requestfailed", lambda r: mark("failed-" + r.resource_type))
+            tab.on("crash", lambda _: mark("page-crash"))
         yield tab
     finally:
         context.close()
+
+
+def deployment_view(page):
+    if page.is_closed():
+        return {"closed": True}
+    try:
+        return {
+            "shells": page.locator("main.app-main").count(),
+            "history_rows": page.locator(".deployment-table-row").count(),
+            "active_rows": page.locator(".deployment-table-row.data-table-row-active").count(),
+            "toolbars": page.locator("#screen .logs-viewer-toolbar").count(),
+            "log_containers": page.locator("#logsContainer").count(),
+            "log_regions": page.get_by_role("region", name="Deployment logs").count(),
+            "log_lines": page.locator("#logsContainer [data-log-line]").count(),
+        }
+    except Exception:
+        # The frame can disappear while collecting diagnostics. Preserve the assertion.
+        return {"unavailable": True}
 
 
 def evidence(item, key):
@@ -128,6 +154,8 @@ def evidence(item, key):
     (OUT / f"{key}-replay.json").write_text(json.dumps(inputs, indent=2))
     if not hasattr(item, "page"):
         return
+    if key == "UI-07":
+        (OUT / "UI-07-view.json").write_text(json.dumps(deployment_view(item.page)))
     (OUT / f"{key}-browser.json").write_text(json.dumps(item.events))
     page = item.page
     # Only synthetic project screens. Never capture authentication, logs or variable forms.
