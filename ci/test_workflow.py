@@ -29,9 +29,9 @@ class WorkflowTests(unittest.TestCase):
 
     def test_matrix(self):
         jobs = select({})["include"]
-        self.assertEqual(len(jobs), 12)
-        self.assertEqual(sum(len(j["cases"]) for j in jobs), 36)
-        for cluster in ("compose", "databases", "services", "runtime"):
+        self.assertEqual(len(jobs), 15)
+        self.assertEqual(sum(len(j["cases"]) for j in jobs), 42)
+        for cluster in ("compose", "databases", "services", "runtime", "applications"):
             group = select({"cluster": cluster})["include"]
             self.assertEqual([j["database"] for j in group], ["postgres", "sqlite"])
             self.assertEqual(group[0]["cases"], group[1]["cases"])
@@ -51,6 +51,18 @@ class WorkflowTests(unittest.TestCase):
             select(dict(test_id="unknown"))
         with self.assertRaises(ValueError):
             resolve("other/repository:go")
+
+    def test_sqlite_recovery_only(self):
+        recovery = select({"cluster": "recovery"})["include"]
+        self.assertEqual(recovery, [dict(database="sqlite", cluster="recovery",
+                                         cases=["GO-06", "GO-05"], browser=False)])
+        for case in ("GO-05", "GO-06"):
+            single = select({"test_id": case})["include"]
+            self.assertEqual(single, [dict(recovery[0], cases=[case])])
+            with self.assertRaises(ValueError):
+                select({"test_id": case, "database": "postgres"})
+        self.assertFalse(any(j["cluster"] == "recovery"
+                             for j in select({"database": "postgres"})["include"]))
 
     def test_browser_selection(self):
         cases = {}
@@ -90,7 +102,9 @@ class WorkflowTests(unittest.TestCase):
                 rows = [dict(id=case, status="passed", seconds=1) for case in job["cases"]]
                 path = folder / "cases.json"
                 path.write_text(json.dumps(rows))
-            self.assertEqual(evaluate(matrix, root, DIGEST)[:2], (True, True))
+            complete, passed, table = evaluate(matrix, root, DIGEST)
+            self.assertTrue(complete and passed)
+            self.assertIn("| recovery | GO-05 | — | passed (1.0s) |", table)
             rows[0].update(status="failed", detail="known failure")
             path.write_text(json.dumps(rows))
             complete, passed, table = evaluate(matrix, root, DIGEST)

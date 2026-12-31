@@ -14,6 +14,8 @@ CASES = {
     "databases": ["DB-01", "DB-04", "DB-05"],
     "services": ["SVC-01", "SVC-02"],
     "runtime": ["GO-04", "GO-03"],  # Restart Coolify last.
+    "applications": ["APP-06", "APP-08"],
+    "recovery": ["GO-06", "GO-05"],  # Check rejection before the actual restore.
 }
 SMOKE = {"CORE-01", "CORE-02", "DEP-01"}
 BROWSER = {"CORE-01", "CORE-02", "CORE-04", "UI-01", "UI-08",
@@ -36,6 +38,8 @@ def select(inputs):
             i for i in ids if suite != "smoke" or i in SMOKE
         ]
         for db in ("postgres", "sqlite"):
+            if group == "recovery" and db != "sqlite":
+                continue
             if selected and database in ("both", db):
                 jobs.append(dict(database=db, cluster=group, cases=selected,
                                  browser=not BROWSER.isdisjoint(selected)))
