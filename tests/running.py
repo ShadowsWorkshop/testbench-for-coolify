@@ -1,7 +1,14 @@
 """Start resources on the disposable Docker host and read what Docker really runs."""
+import gzip
 import json
 import os
+import re
+import sqlite3
 import subprocess
+import time
+import zlib
+from contextlib import closing
+from datetime import datetime, timezone
 
 import httpx
 
@@ -114,13 +121,40 @@ def withdrawn(hostname, path="/"):
         raise CheckFailed(f"The address without a route answers HTTP {status()}") from None
 
 
-def _proxy_reason():
-    """Name the known cause in the newest proxy activity. Never return the text of the activity."""
-    sql = "SELECT description FROM activity_log WHERE description LIKE '%coolify-proxy%' OR description LIKE '%Pulling docker image%' ORDER BY id DESC LIMIT 1"
-    rows = sqlite_query(sql) if os.environ["DATABASE"] == "sqlite" else postgres_query(sql, "coolify")
-    if not rows:
-        return "no activity was saved"
-    text = str(rows[0][0]).lower()
+def _proxy_command(*args):
+    try:
+        return subprocess.check_output(args, stderr=subprocess.DEVNULL, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _proxy_activities():
+    sql = (
+        "SELECT description, properties, created_at FROM activity_log "
+        "WHERE description LIKE '%coolify-proxy%' OR description LIKE '%Creating required Docker Compose file.%' "
+        "ORDER BY id DESC LIMIT 2"
+    )
+    try:
+        if os.environ["DATABASE"] == "sqlite":
+            dump = _proxy_command("docker", "exec", "coolify", "coolify", "db:dump")
+            if dump is None:
+                return None
+            with closing(sqlite3.connect(":memory:")) as db:
+                db.deserialize(gzip.decompress(dump))
+                return db.execute(sql).fetchall()
+        query = f"SELECT coalesce(json_agg(activity), '[]') FROM ({sql}) AS activity"
+        output = _proxy_command("docker", "exec", "coolify-db", "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
+                                "-U", "coolify", "-d", "coolify", "-c", query)
+        if output is None:
+            return None
+        return [(row["description"], row["properties"], row["created_at"]) for row in json.loads(output)]
+    except (AttributeError, KeyError, ValueError, TypeError, OSError, EOFError, sqlite3.Error, zlib.error):
+        return None
+
+
+def _proxy_reason(description):
+    """Name a known cause without publishing the activity output."""
+    text = description.lower()
     for label, parts in (("registry limit", ("toomanyrequests", "rate limit")),
                          ("port in use", ("port is already allocated", "address already in use")),
                          ("registry timeout", ("timeout", "deadline exceeded", "connection reset", "eof")),
@@ -132,13 +166,90 @@ def _proxy_reason():
     return "the activity stopped after the pull" if "pulling" in text else "unknown"
 
 
+_PROXY_BIND = re.compile(
+    r"(?:bind(?: for| host port(?: for)?)?|listen(?: (tcp|udp)[46]?)?)\s+"
+    r"(?:\[[^\]\s]+\]:|:::?(?=\d)|[^:\s]+:)(\d{1,5})(?:/(tcp|udp))?(?!\d)", re.I,
+)
+
+
+def _proxy_binding(description):
+    try:
+        entries = json.loads(description)
+    except ValueError:
+        entries = None
+    output = description
+    if isinstance(entries, list):
+        output = "\n".join(str(entry.get("output", "")) for entry in entries if isinstance(entry, dict))
+    for line in output.splitlines():
+        if _proxy_reason(line) != "port in use":
+            continue
+        match = _PROXY_BIND.search(line)
+        if match and 0 < int(match[2]) <= 65535:
+            peer_protocol = re.match(r":[^\s]+/(tcp|udp)\b", line[match.end():], re.I)
+            kind = match[3] or match[1] or (peer_protocol[1] if peer_protocol else "unknown")
+            return str(int(match[2])), kind.lower()
+    return "unknown", "unknown"
+
+
+def _proxy_port_owner(port, protocol):
+    if port == "unknown":
+        return "unknown"
+    containers = _proxy_command("docker", "ps", "--format", "{{.Names}}|{{.Ports}}")
+    sockets = _proxy_command("sudo", "-n", "ss", "-H", "-lntup")
+    owners = set()
+    if containers is not None:
+        for line in containers.decode(errors="replace").splitlines():
+            container, _, bindings = line.partition("|")
+            if any(host == port and protocol in ("unknown", kind)
+                   for host, kind in re.findall(r":(\d+)->\d+/(tcp|udp)\b", bindings)):
+                owners.add("coolify-proxy" if container == "coolify-proxy"
+                           else "docker-proxy of another test container")
+    if sockets is not None:
+        for line in sockets.decode(errors="replace").splitlines():
+            fields = line.split(maxsplit=6)
+            if (len(fields) < 7 or fields[0] not in ("tcp", "udp")
+                    or protocol not in ("unknown", fields[0]) or fields[4].rsplit(":", 1)[-1] != port):
+                continue
+            if 'users:((' in fields[6] and '"docker-proxy"' not in fields[6]:
+                owners.add("runner service")
+    return owners.pop() if len(owners) == 1 else "unknown"
+
+
+def _proxy_activity_trace(rows, requested):
+    states, intervals = [], []
+    for description, properties, created_at in reversed(rows):
+        try:
+            props = json.loads(properties) if isinstance(properties, str) else properties
+            state = props.get("status")
+            state = state if state in ("queued", "in_progress", "finished", "error") else "unknown"
+            created = datetime.fromisoformat(created_at)
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            elapsed = created.timestamp() - requested
+            states.append(f"{state}@{elapsed:+.1f}s")
+        except (AttributeError, ValueError, TypeError, OverflowError, OSError):
+            states.append("unknown@?s")
+        try:
+            entries = json.loads(description)
+            times = [item["timestamp"] / 1e9 for item in entries if isinstance(item, dict)
+                     and type(item.get("timestamp")) is int and 10**18 <= item["timestamp"] < 10**19]
+        except (TypeError, ValueError):
+            times = []
+        if times:
+            intervals.append((min(times), max(times)))
+    overlap = len(intervals) == 2 and max(requested, *(a for a, _ in intervals)) < min(b for _, b in intervals)
+    return f"overlap {'visible' if overlap else 'not visible'}, activities {', '.join(states) or 'unknown'}"
+
+
 def proxy(bench):
     """Start the Coolify proxy through the API. If it does not start, say how far it came."""
     route = "servers/" + host(bench) + "/proxy"
     if (row := inspect("coolify-proxy")) and row["State"]["Running"]:
         return
     bench.step = "Start the Coolify proxy through the API"
-    if (bench.api("GET", route).get("proxy_type") or "").upper() in ("", "NONE"):
+    kind = (bench.api("GET", route).get("proxy_type") or "").upper()
+    requested = time.time()
+    if kind in ("", "NONE"):
         action = "type change"
         bench.api("PATCH", route, 200, {"proxy_type": "TRAEFIK"})
     else:
@@ -147,15 +258,31 @@ def proxy(bench):
     try:
         running(bench, "coolify-proxy")
     except CheckFailed:
-        row = inspect("coolify-proxy")
-        if row:
-            state = f"its container is {row['State']['Status']} with exit code {row['State']['ExitCode']}"
+        row = _proxy_command("docker", "container", "inspect", "--format",
+                             "{{.State.Status}} {{.State.ExitCode}}", "coolify-proxy")
+        if row is not None:
+            match = re.fullmatch(rb"(created|running|paused|restarting|removing|exited|dead) (\d+)\s*", row)
+            state = (f"its container is {match[1].decode()} with exit code {match[2].decode()}"
+                     if match else "its container state is unavailable")
         else:
-            state = "it has an image but no container" if docker("image", "ls", "-q", "traefik") else "its image is missing"
-        saved = str(bench.api("GET", route).get("status"))
-        saved = saved if saved in ("running", "restarting", "starting", "exited", "error", "None") else "another value"
+            images = _proxy_command("docker", "image", "ls", "-q", "traefik")
+            state = ("its container and image state is unavailable" if images is None else
+                     "it has an image but no container" if images.strip() else "its image is missing")
+        try:
+            saved = str(bench.api("GET", route).get("status"))
+        except (CheckFailed, httpx.HTTPError, ValueError, AttributeError):
+            saved = "unavailable"
+        saved = saved if saved in ("running", "restarting", "starting", "exited", "error", "None", "unavailable") else "another value"
+        rows = _proxy_activities()
+        description = str(rows[0][0]) if rows else ""
+        reason = (_proxy_reason(description) if rows else
+                  "proxy activities unavailable" if rows is None else "no activity was saved")
+        if reason == "port in use":
+            port, protocol = _proxy_binding(description)
+            owner = _proxy_port_owner(port, protocol)
+            reason += f". Bind {port}/{protocol}, owner {owner}, {_proxy_activity_trace(rows, requested)}"
         raise CheckFailed(f"The proxy did not start after a {action}: {state}. Saved status: {saved}. "
-                          f"Reason: {_proxy_reason()}") from None
+                          f"Reason: {reason}") from None
 
 
 def skipped_start(uuid):
