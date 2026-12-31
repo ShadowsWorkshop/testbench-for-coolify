@@ -15,7 +15,7 @@ from ..bench import BASE, CheckFailed, check, docker, name, wait
 from ..deployment import queue
 from ..running import host, inspect, proxy, withdrawn
 
-GIT_IMAGE = "python:3.12.12-bookworm"
+IMAGE = "python:3.12.11-alpine3.22"
 DOCKERFILE = """FROM alpine:3.22.2
 COPY site/ /site/
 EXPOSE 8080
@@ -45,11 +45,18 @@ class Repository:
         self.work_tree = directory / "work"
         self.work_tree.mkdir()
         self.env = os.environ | dict(GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.test",
-                                     GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.test")
+                                     GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.test",
+                                     GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
         _git("init", "--bare", "--initial-branch=main", str(self.git_dir))
         self.base = self.commit(MAIN, {"Dockerfile": DOCKERFILE, "site/index.html": "production",
                                       "site/obsolete.txt": "old", "docs/note.txt": "first"})
         self.url = None
+
+    def publish(self, served):
+        """Move the bare repository into the served folder."""
+        target = served / (self.full_name + ".git")
+        target.parent.mkdir(parents=True)
+        self.git_dir = self.git_dir.rename(target)
 
     def git(self, *args):
         return _git(f"--git-dir={self.git_dir}", f"--work-tree={self.work_tree}", *args, env=self.env)
@@ -67,44 +74,41 @@ class Repository:
         parents = ["-p", parent] if parent else []
         sha = self.git("commit-tree", tree, *parents, "-m", message)
         self.git("update-ref", ref, sha)
+        # The static HTTP server reads the ref list from this file.
+        self.git("update-server-info")
         return sha
 
     def pull(self, marker, number=1, parent=None):
         ref = f"refs/pull/{number}/head"
         sha = self.commit(ref, {"site/index.html": marker}, parent or self.base)
         self.git("update-ref", f"refs/heads/preview-{number}", sha)
+        self.git("update-server-info")
         return sha
 
 
 @contextmanager
 def _repository(bench):
     host(bench)
-    bench.step = "Make the pinned Git server image available on the runner"
-    try:
-        docker("image", "inspect", GIT_IMAGE)
-    except subprocess.CalledProcessError:
+    bench.step = "Start the runner Git HTTP fixture"
+    with TemporaryDirectory() as temporary:
+        directory, served = Path(temporary), Path(temporary) / "served"
+        served.mkdir()
+        repo = Repository(directory)
+        # Only the bare repository is served, not the work tree.
+        repo.publish(served)
+        gateway = docker("network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}")
+        check(gateway, "The Docker host gateway is missing")
         try:
-            result = subprocess.run(["docker", "pull", GIT_IMAGE], capture_output=True, timeout=150)
-        except (OSError, subprocess.TimeoutExpired):
-            raise CheckFailed("The runner did not finish pulling the Git server image") from None
-        check(result.returncode == 0, "The runner could not pull the Git server image")
-    bench.step = "Create a local repository and start a read-only Git daemon"
-    with TemporaryDirectory(dir=os.environ.get("RUNNER_TEMP")) as directory:
-        repo = Repository(Path(directory))
-        gateway = docker("network", "inspect", "coolify", "--format", "{{(index .IPAM.Config 0).Gateway}}")
-        check(gateway, "The disposable Docker network has no gateway")
-        try:
-            docker("run", "-d", "--rm", "--name", repo.slug, "-p", f"{gateway}::9418",
-                   "-v", f"{directory}:/repos:ro", "-e", "GIT_CONFIG_COUNT=1",
-                   "-e", "GIT_CONFIG_KEY_0=safe.directory",
-                   "-e", f"GIT_CONFIG_VALUE_0=/repos/{repo.full_name}.git",
-                   GIT_IMAGE, "git", "daemon", "--reuseaddr", "--export-all",
-                   "--base-path=/repos", "/repos")
-            published = docker("port", repo.slug, "9418/tcp").rsplit(":", 1)[-1]
-            check(published.isdecimal(), "Docker did not publish the fixture Git port")
-            repo.url = f"git://{gateway}:{published}/{repo.full_name}.git"
+            docker("run", "-d", "--rm", "--name", repo.slug, "-p", f"{gateway}::8080",
+                   "-v", f"{served}:/repos:ro", IMAGE,
+                   "python", "-m", "http.server", "8080", "--directory", "/repos")
+            endpoint = docker("port", repo.slug, "8080/tcp")
+            port = endpoint.partition("\n")[0].rpartition(":")[2]
+            check(port.isdecimal(), "Docker did not publish the Git HTTP fixture port")
+            repo.url = f"http://{gateway}:{port}/{repo.full_name}.git"
             bench.step = "Verify that Git serves the main ref from the runner"
-            wait(lambda: bool(_git("ls-remote", repo.url, MAIN, missing_ok=True)), "the local Git ref", 45)
+            wait(lambda: bool(_git("ls-remote", repo.url, MAIN, env=repo.env, missing_ok=True)),
+                 "the local Git ref", 45)
             yield repo
         finally:
             with suppress(subprocess.CalledProcessError, subprocess.TimeoutExpired):
@@ -118,7 +122,9 @@ def _application(bench, repo, provider="github", **settings):
         name=name(), project_uuid=project, environment_name="production", server_uuid=bench.server,
         git_repository=repo.url, git_branch="main", build_pack="dockerfile", ports_exposes="8080",
         autogenerate_domain=False, instant_deploy=False, is_auto_deploy_enabled=True,
-        is_preview_deployments_enabled=True))["uuid"]
+        is_preview_deployments_enabled=True,
+        # The dumb HTTP fixture cannot serve a shallow clone.
+        is_git_shallow_clone_enabled=False))["uuid"]
     route = f"applications/{app}"
     secret = secrets.token_hex(24)
     bench.step = "Save the manual webhook secret and application settings"
