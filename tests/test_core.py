@@ -78,6 +78,27 @@ def test_CORE_03(bench):
     bench.api("DELETE", route)
 
 
+def test_GO_07(bench):
+    project = "projects/" + bench.project()
+    envs = project + "/environments"
+    bench.step = "Give an older environment the UUID of a newer one as its name"
+    older = bench.api("POST", envs, 201, {"name": "alias"})["uuid"]
+    newer = bench.api("POST", envs, 201, {"name": "staging"})["uuid"]
+    bench.api("PATCH", f"{envs}/{older}", 200, {"name": newer})
+    check(bench.api("GET", f"{project}/{older}")["name"] == newer, "Name collision was not stored")
+
+    bench.step = "Resolve and rename the UUID match ahead of the name match"
+    check(bench.api("GET", f"{project}/{newer}")["uuid"] == newer, "Name shadowed the UUID")
+    bench.api("PATCH", f"{envs}/{newer}", 200, {"name": "preview"})
+    check(bench.api("GET", project + "/preview")["uuid"] == newer, "Renamed the wrong environment")
+    check(bench.api("GET", f"{project}/{older}")["name"] == newer, "Alias changed unexpectedly")
+
+    bench.step = "Check name lookup after deleting the UUID match"
+    bench.api("DELETE", f"{envs}/{newer}")
+    check(bench.api("GET", f"{project}/{newer}")["uuid"] == older, "Name lookup did not recover")
+    bench.api("DELETE", project)
+
+
 def test_CORE_04(bench, page):
     bench.step = "Check required project name"
     initial = len(bench.api("GET", "projects"))

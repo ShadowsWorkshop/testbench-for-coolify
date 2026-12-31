@@ -8,18 +8,19 @@ from urllib.request import Request, urlopen
 
 IMAGE = "ghcr.io/coollabsio/coolify"
 CASES = {
-    "core": ["CORE-01", "CORE-02", "CORE-03", "CORE-04", "CORE-05", "UI-01", "UI-08"],
+    "core": ["CORE-01", "CORE-02", "CORE-03", "CORE-04", "CORE-05", "UI-01", "UI-08", "GO-07"],
     "deployment": ["DEP-01", "DEP-02", "DEP-03"],
     "compose": ["APP-02"],
     "databases": ["DB-01", "DB-04", "DB-05"],
     "services": ["SVC-01", "SVC-02"],
-    "runtime": ["GO-04", "GO-03"],  # Restart Coolify last.
+    "runtime": ["GO-04", "GO-01", "GO-02", "GO-03"],  # Restart Coolify last.
     "applications": ["APP-06", "APP-08"],
+    "lifecycle": ["APP-05", "INF-03"],
     "recovery": ["GO-06", "GO-05"],  # Check rejection before the actual restore.
 }
 SMOKE = {"CORE-01", "CORE-02", "DEP-01"}
 BROWSER = {"CORE-01", "CORE-02", "CORE-04", "UI-01", "UI-08",
-           "DEP-01", "DEP-02", "DEP-03", "SVC-01", "GO-03"}
+           "DEP-01", "DEP-02", "DEP-03", "SVC-01", "GO-01", "GO-03", "INF-03"}
 DIGEST = r"sha256:[a-f0-9]{64}"
 
 
