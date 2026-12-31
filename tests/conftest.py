@@ -73,6 +73,14 @@ def page(bench, browser, request):
     request.node.events = events = []
     tab.on("response", lambda r: events.append([round(time.monotonic() - started, 2),
                                                r.request.resource_type, r.status]))
+
+    # Keep only event kinds and timing. Error messages and URLs can contain user data.
+    def mark(kind):
+        events.append([round(time.monotonic() - started, 2), kind, None])
+
+    tab.on("pageerror", lambda _: mark("page-error"))
+    tab.on("requestfailed", lambda r: mark("failed-" + r.resource_type))
+    tab.on("crash", lambda _: mark("page-crash"))
     try:
         bench.step = "Load login form"
         tab.goto("/login")
@@ -113,15 +121,11 @@ def page(bench, browser, request):
         elif not bench.php:
             tab.wait_for_url(BASE + "/")
         shell.wait_for()
-        if case_id(request.node) == "UI-07":
-            # Keep only event kinds and timing. Error messages and URLs can contain user data.
-            def mark(kind):
-                events.append([round(time.monotonic() - started, 2), kind, None])
-
-            tab.on("pageerror", lambda _: mark("page-error"))
-            tab.on("requestfailed", lambda r: mark("failed-" + r.resource_type))
-            tab.on("crash", lambda _: mark("page-crash"))
         yield tab
+    except Exception:
+        # Setup failed. Look at the page before closing it, pytest reports the error later.
+        request.node.login = login_view(tab)
+        raise
     finally:
         context.close()
 
@@ -144,6 +148,22 @@ def deployment_view(page):
         return {"unavailable": True}
 
 
+def login_view(page):
+    """Tell a blank page from a form that is present but not usable. Counts only, no text."""
+    try:
+        email = page.get_by_label("Email", exact=True)
+        return {
+            "ready_state": page.evaluate("document.readyState"),
+            "elements": page.locator("body *").count(),
+            "forms": page.locator("form").count(),
+            "inputs": page.locator("input").count(),
+            "email_fields": email.count(),
+            "email_usable": email.count() == 1 and email.is_visible() and email.is_editable(timeout=1000),
+        }
+    except Exception:
+        return {"unavailable": True}
+
+
 def evidence(item, key):
     inputs = dict(database=os.environ["DATABASE"], cluster=os.environ["CLUSTER"], test_id=key,
                   suite="full" if os.environ["FUZZ_ROUNDS"] == "4" else "standard",
@@ -157,8 +177,10 @@ def evidence(item, key):
         return
     if key == "UI-07":
         (OUT / "UI-07-view.json").write_text(json.dumps(deployment_view(item.page)))
-    (OUT / f"{key}-browser.json").write_text(json.dumps(item.events))
     page = item.page
+    if hasattr(item, "login"):
+        (OUT / f"{key}-login.json").write_text(json.dumps(item.login))
+    (OUT / f"{key}-browser.json").write_text(json.dumps(item.events))
     # Only synthetic project screens. Never capture authentication, logs or variable forms.
     if page.is_closed() or page.url not in (BASE + "/", BASE + "/projects"):
         return
