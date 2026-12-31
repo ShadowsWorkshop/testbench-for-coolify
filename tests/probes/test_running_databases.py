@@ -174,6 +174,7 @@ def test_PRDB_09(bench):
     bench.step = "Change the health check settings and restart"
     bench.api("PATCH", route, 200, {"health_check_interval": 7, "health_check_timeout": 3,
                                     "health_check_retries": 4, "health_check_start_period": 9})
+    time.sleep(10)  # Coolify drops a restart just after a start. PRDB-10 covers that bug.
     bench.api("POST", route + "/restart", 200, {})
     check_of = running(bench, uuid, previous)["Config"]["Healthcheck"]
     second = 1_000_000_000
