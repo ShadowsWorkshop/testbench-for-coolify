@@ -71,7 +71,7 @@ jobs:
     timeout-minutes: 25
     strategy:
       fail-fast: false
-      max-parallel: 16
+      max-parallel: 20
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
       DATABASE: ${{ matrix.database }}
@@ -82,36 +82,10 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - name: Install test dependencies
-        run: |
-          mkdir results
-          date +%s > results/start
-          # Use the hosted runner's cached Python 3.12 even when Ubuntu's default changes.
-          python_bin=$(find "$RUNNER_TOOL_CACHE/Python" -path '*/3.12.*/x64/bin/python3.12' | sort -V | tail -1)
-          "${python_bin:-python3.12}" -m venv "$RUNNER_TEMP/bench"
-          source "$RUNNER_TEMP/bench/bin/activate"
-          echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
-          python -m pip install --only-binary=:all: --no-deps -r requirements.txt
-          python -m pip check
-      - name: Prepare Chromium
-        if: matrix.browser
-        run: |
-          # Hosted runners usually have the libraries needed by the headless shell.
-          check_browser() {
-            python - <<'PY'
-          from playwright.sync_api import sync_playwright
-          with sync_playwright() as playwright:
-              playwright.chromium.launch().close()
-          PY
-          }
-          python -m playwright install chromium --only-shell
-          if ! check_browser; then
-            echo "Chromium launch failed. Installing system dependencies."
-            python -m playwright install --with-deps chromium --only-shell
-            check_browser
-          fi
-      - name: Start seeded production instance
-        run: bash ci/start.sh
+      - name: Prepare tools, seeded instance and fixtures in parallel
+        env:
+          BROWSER: ${{ matrix.browser }}
+        run: bash ci/prepare.sh
       - name: Run selected scenarios
         run: python -m pytest tests -q --tb=no --disable-warnings
       - name: Collect safe diagnostics

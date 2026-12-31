@@ -61,7 +61,11 @@ compose() {
     -f ci/compose.yml --profile "$DATABASE" up -d --wait --wait-timeout 240 "$@"
 }
 if [[ "$DATABASE" == postgres ]]; then
+  # Fetch Coolify while PostgreSQL and Redis start. Keep the database readiness gate.
+  docker pull "ghcr.io/coollabsio/coolify@$DIGEST" >/dev/null &
+  image=$!
   compose postgres redis
+  wait "$image"
 fi
 compose coolify
 [[ $(docker inspect coolify -f '{{.Config.Image}}') == "ghcr.io/coollabsio/coolify@$DIGEST" ]]
@@ -69,14 +73,4 @@ compose coolify
 if [[ "$DATABASE" == sqlite ]]; then
   docker exec coolify test -s "$database"
   if docker ps -a --format '{{.Names}}' | grep -Ex 'coolify-db|coolify-redis'; then exit 1; fi
-fi
-if [[ "$CLUSTER" == deployment || "$CLUSTER" == applications || "$CLUSTER" == lifecycle ||
-      " $CASES " =~ " GO-0"[1245]" " || " $CASES " =~ " FZ-"(0[689]|10)" " ]]; then
-  docker run -d --name fixture-registry -p 127.0.0.1:5000:5000 registry:2.8.3
-  docker build -t localhost:5000/testbench:1 fixtures
-  docker push localhost:5000/testbench:1
-  if [[ " $CASES " == *" APP-05 "* ]]; then
-    docker build --build-arg FIXTURE_PREFIX=v2- -t localhost:5000/testbench:2 fixtures
-    docker push localhost:5000/testbench:2
-  fi
 fi

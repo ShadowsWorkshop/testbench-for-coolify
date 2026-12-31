@@ -21,13 +21,15 @@ def check(condition, message):
 
 def wait(probe, expected, timeout=60):
     end = time.monotonic() + timeout
+    delay = 0.5
     while True:
         value = probe()
         if value:
             return value
         if time.monotonic() >= end:
             raise CheckFailed(f"Expected {expected} within {timeout}s. Still unavailable")
-        time.sleep(2)
+        time.sleep(delay)
+        delay = min(2, delay * 2)
 
 
 def name():

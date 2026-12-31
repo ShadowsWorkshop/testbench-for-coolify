@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Independent setup tasks share the runner. Join all three before starting pytest.
+set -euo pipefail
+[[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
+mkdir results
+date +%s > results/start
+
+install_tools() {
+  # Use the hosted runner's cached Python 3.12 even when Ubuntu's default changes.
+  python_bin=$(find "$RUNNER_TOOL_CACHE/Python" -path '*/3.12.*/x64/bin/python3.12' | sort -V | tail -1)
+  "${python_bin:-python3.12}" -m venv "$RUNNER_TEMP/bench"
+  source "$RUNNER_TEMP/bench/bin/activate"
+  echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
+  python -m pip install --only-binary=:all: --no-deps -r requirements.txt
+  python -m pip check
+  if [[ $BROWSER != true ]]; then return; fi
+  # Hosted runners usually have the libraries needed by the headless shell.
+  check_browser() {
+    python -c 'from playwright.sync_api import sync_playwright
+with sync_playwright() as playwright:
+    playwright.chromium.launch().close()'
+  }
+  python -m playwright install chromium --only-shell
+  if ! check_browser; then
+    echo "Chromium launch failed. Installing system dependencies."
+    python -m playwright install --with-deps chromium --only-shell
+    check_browser
+  fi
+}
+
+prepare_fixture() {
+  if [[ "$CLUSTER" == deployment || "$CLUSTER" == applications || "$CLUSTER" == lifecycle ||
+        " $CASES " =~ " GO-0"[1245]" " || " $CASES " =~ " FZ-"(0[689]|10)" " ]]; then
+    docker run -d --name fixture-registry -p 127.0.0.1:5000:5000 registry:2.8.3
+    docker build -t localhost:5000/testbench:1 fixtures
+    docker push localhost:5000/testbench:1
+    if [[ " $CASES " == *" APP-05 "* ]]; then
+      docker build --build-arg FIXTURE_PREFIX=v2- -t localhost:5000/testbench:2 fixtures
+      docker push localhost:5000/testbench:2
+    fi
+  fi
+}
+
+timed() {
+  local label=$1 started=$SECONDS
+  shift
+  "$@"
+  echo "$label ready in $((SECONDS - started))s"
+}
+
+timed Coolify bash ci/start.sh &
+instance=$!
+timed Tools install_tools &
+tools=$!
+timed Fixture prepare_fixture &
+fixture=$!
+
+failed=0
+for pid in "$instance" "$tools" "$fixture"; do
+  wait "$pid" || failed=1
+done
+exit "$failed"
