@@ -2,9 +2,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 from playwright.sync_api import expect
 
-from .bench import check, docker, name, wait
-from .deployment import create, queue, remove, verify, wait_for_deployment
-from .workloads import healthy
+from .bench import check, name
+from .deployment import create, queue, remove, verify, wait_for_deployment, wait_until_active
+from .workloads import restart_coolify
 
 
 def test_GO_03(bench, page):
@@ -33,9 +33,7 @@ def test_GO_03(bench, page):
     bench.step = "Check API order, dashboard sorting and Unicode search before restart"
     check_projects()
     bench.step = "Restart only Coolify and wait for a new healthy process"
-    previous = healthy("coolify")
-    docker("restart", "-t", "15", "coolify")
-    healthy("coolify", previous)
+    restart_coolify()
     bench.step = "Verify project identity, sorting and Unicode search after restart"
     check_projects()
     for uuid, _ in projects:
@@ -46,14 +44,7 @@ def test_GO_04(bench):
     changes = {bench.project(): name() for _ in range(4)}
     project, app, _, marker = create(bench)
     deployment = queue(bench, app)
-    bench.step = "Wait for the fixture deployment to start"
-
-    def active():
-        status = bench.api("GET", "deployments/" + deployment)["status"]
-        check(status in ("queued", "in_progress"), "Deployment ended before concurrent writes")
-        return status == "in_progress"
-
-    wait(active, "deployment in progress", 120)
+    wait_until_active(bench, deployment)
     bench.step = "Rename four independent projects during deployment"
     with ThreadPoolExecutor(max_workers=4) as pool:
         writes = [pool.submit(bench.api, "PATCH", "projects/" + uuid, 201, {"name": label})

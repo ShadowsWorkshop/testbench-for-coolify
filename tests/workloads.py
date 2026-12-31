@@ -35,6 +35,12 @@ def healthy(container, previous=None):
         raise CheckFailed(f"{error}. Last Docker state was {last}") from None
 
 
+def restart_coolify():
+    previous = healthy("coolify")
+    docker("restart", "-t", "15", "coolify")
+    healthy("coolify", previous)
+
+
 def postgres(container, sql):
     return docker("exec", container, "sh", "-ec",
                   'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U "$POSTGRES_USER" '

@@ -48,6 +48,17 @@ def queue(bench, app, restart=False):
     return uuid
 
 
+def wait_until_active(bench, uuid):
+    bench.step = "Wait for the fixture deployment to start"
+
+    def active():
+        status = bench.api("GET", "deployments/" + uuid)["status"]
+        check(status in ("queued", "in_progress"), f"Deployment already ended with {status}")
+        return status == "in_progress"
+
+    wait(active, "deployment in progress", 120)
+
+
 def wait_for_deployment(bench, uuid, expected="finished"):
     def finished():
         row = bench.api("GET", "deployments/" + uuid)
