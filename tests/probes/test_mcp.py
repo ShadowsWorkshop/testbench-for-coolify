@@ -15,14 +15,17 @@ def _rpc(bench, method, params=None, bearer=None):
                "Accept": "application/json, text/event-stream"}
     reply = httpx.post(BASE + "/mcp", headers=headers, timeout=60, trust_env=False,
                        json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}})
-    check(reply.status_code == 200, f"MCP {method} expected HTTP 200, got {reply.status_code}")
+    # A JSON-RPC error, such as a tool hidden from this token, can come with HTTP 400.
+    check(reply.status_code in (200, 400), f"MCP {method} expected HTTP 200 or 400, got {reply.status_code}")
     text = reply.text
     if "text/event-stream" in reply.headers.get("content-type", ""):
         text = next((line[5:] for line in text.splitlines() if line.startswith("data:")), "")
     try:
-        return json.loads(text)
+        answer = json.loads(text)
     except ValueError:
         check(False, f"MCP {method} returned no JSON")
+    check(reply.status_code == 200 or "error" in answer, f"MCP {method} got HTTP 400 without a JSON-RPC error")
+    return answer
 
 
 def _start(bench):
@@ -154,19 +157,23 @@ def test_PRMC_05(bench):
     check(other not in found, "The search returned a project without the searched text")
 
 
-def test_PRMC_06(bench):
-    """Refuse a preview number that is not a number instead of deploying production."""
+def _bad_preview_number(bench, number):
     _start(bench)
     _, app, _, _ = create(bench)
-    bench.step = "Deploy with a text as the preview number"
-    kind, payload = _call(bench, "deploy", {"uuid": app, "pull_request_id": "twelve"})
+    bench.step = "Deploy with an invalid preview number"
+    kind, payload = _call(bench, "deploy", {"uuid": app, "pull_request_id": number})
     check(kind != "internal", "The tool failed with an internal error")
     queued = kind == "ok" and payload["data"].get("ok") is True
     if queued:
         bench.step = "Wait for the unwanted deployment to end"
         route = "deployments/" + payload["data"]["deployment_uuid"]
         wait(lambda: bench.api("GET", route)["status"] not in ("queued", "in_progress"), "the deployment end", 150)
-    check(not queued, "An invalid preview number started a production deployment")
+    check(not queued, "An invalid preview number queued a deployment")
+
+
+def test_PRMC_06(bench):
+    """Refuse a preview number that is not a number instead of deploying production."""
+    _bad_preview_number(bench, "twelve")
 
 
 def test_PRMC_07(bench):
@@ -245,13 +252,12 @@ def test_PRMC_09(bench):
 
 
 def test_PRMC_10(bench):
-    """Refuse to stop an application that is not running, like the API does."""
+    """Accept a stop of an application that is not running, like the API does."""
     _start(bench)
     _, app, _, _ = create(bench)
-    bench.step = "Check that the API refuses the stop"
-    bench.api("POST", f"applications/{app}/stop", 400, {})
-    kind, _ = _call(bench, "control", {"resource": "application", "action": "stop", "uuid": app, "confirm": True})
-    check(kind == "refused", "MCP accepted a stop that the API refuses")
+    bench.step = "Stop through the API"
+    bench.api("POST", f"applications/{app}/stop", 200, {})
+    _tool(bench, "control", {"resource": "application", "action": "stop", "uuid": app, "confirm": True})
 
 
 def test_PRMC_11(bench):
@@ -277,7 +283,22 @@ def test_PRMC_11(bench):
         kind = _call(bench, tool, arguments, reader)[0]
         if kind != "refused":
             bad.append(f"{tool}: {kind}")
-    check(not bad, "; ".join(bad))
     bench.step = "Check that nothing changed"
     check(len(bench.api("GET", "projects")) == count and bench.api("GET", "projects/" + project)["name"] == title
-          and len(bench.api("GET", f"applications/{app}/envs")) == envs, "A refused tool changed data")
+          and len(bench.api("GET", f"applications/{app}/envs")) == envs
+          and not bench.api("GET", f"deployments/applications/{app}")["deployments"],
+          "A write tool changed data with a read-only token")
+    check(not bad, "; ".join(bad))
+
+
+def test_PRMC_12(bench):
+    """Refuse a deployment status filter of the wrong type instead of ignoring it."""
+    _start(bench)
+    bench.step = "List deployments with a list as the status"
+    kind, _ = _call(bench, "list_deployments", {"status": ["finished"]})
+    check(kind == "refused", "The wrong status filter was silently ignored")
+
+
+def test_PRMC_13(bench):
+    """Refuse a fraction as the preview number instead of cutting it to another preview."""
+    _bad_preview_number(bench, 1.9)
