@@ -66,9 +66,13 @@ if [[ "$DATABASE" == sqlite ]]; then
   docker exec coolify test -s "$database"
   if docker ps -a --format '{{.Names}}' | grep -Ex 'coolify-db|coolify-redis'; then exit 1; fi
 fi
-if [[ "$CLUSTER" == deployment || "$CLUSTER" == applications ||
-      " $CASES " == *" GO-04 "* || " $CASES " == *" GO-05 "* ]]; then
+if [[ "$CLUSTER" == deployment || "$CLUSTER" == applications || "$CLUSTER" == lifecycle ||
+      " $CASES " =~ " GO-0"[1245]" " ]]; then
   docker run -d --name fixture-registry -p 127.0.0.1:5000:5000 registry:2.8.3
   docker build -t localhost:5000/testbench:1 fixtures
   docker push localhost:5000/testbench:1
+  if [[ " $CASES " == *" APP-05 "* ]]; then
+    docker build --build-arg FIXTURE_PREFIX=v2- -t localhost:5000/testbench:2 fixtures
+    docker push localhost:5000/testbench:2
+  fi
 fi

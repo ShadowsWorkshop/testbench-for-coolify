@@ -1,11 +1,6 @@
 from .bench import check, name
-from .deployment import (containers, create, deploy, queue, remove, verify,
+from .deployment import (containers, create, deploy, queue, remove, set_marker, verify,
                          wait_for_deployment, wait_until_active)
-
-
-def set_marker(bench, app, value):
-    bench.api("PATCH", f"applications/{app}/envs", 201,
-              {"key": "TEST_MARKER", "value": value, "is_runtime": True, "is_buildtime": False})
 
 
 def test_APP_06(bench):
