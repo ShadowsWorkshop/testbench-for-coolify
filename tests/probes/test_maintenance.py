@@ -331,10 +331,11 @@ def test_PRMT_08(bench):
     """Accept an application basic-auth password containing quotes, a dollar sign and a colon."""
     proxy(bench)
     hostname = _hostname()
-    password = secrets.token_hex(8) + """ ' "$:=\\ """
+    password = secrets.token_hex(8) + """ ' "$:=\\x"""
     _, _, marker, _ = _app(bench, f"http://{hostname}", is_http_basic_auth_enabled=True,
                             http_basic_auth_username="probe", http_basic_auth_password=password)
     bench.step = "Use the saved credentials through Traefik"
+    # Coolify removes outer spaces from a password, so the test uses only inner ones.
     _reply(hostname, "/", 200, marker, auth=("probe", password))
 
 
