@@ -177,3 +177,24 @@ def test_PRDB_09(bench):
     check([check_of.get(key) for key in ("Interval", "Timeout", "Retries", "StartPeriod")]
           == [7 * second, 3 * second, 4, 9 * second], "The container does not have the health check settings")
     healthy(uuid)
+
+
+def test_PRDB_10(bench):
+    """Replace the container after each accepted restart request."""
+    route, uuid = _started(bench, "redis", REDIS)
+    for attempt in range(1, 9):
+        previous = inspect(uuid)["Id"]
+        bench.step = f"Request restart {attempt} of 8"
+
+        def accepted():
+            status = bench.http.request("POST", route + "/restart", json={}).status_code
+            check(status in (200, 409), f"Unexpected HTTP {status}")
+            return status == 200
+
+        wait(accepted, "an accepted restart request", 60)
+        bench.step = f"Wait for the new container of restart {attempt}"
+        end = time.monotonic() + 60
+        while (row := inspect(uuid)) is None or row["Id"] == previous or not row["State"]["Running"]:
+            state = "no container" if row is None else "the old container" if row["Id"] == previous else "a stopped container"
+            check(time.monotonic() < end, f"Coolify accepted the restart, but found {state} after 60s")
+            time.sleep(0.5)
