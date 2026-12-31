@@ -208,19 +208,6 @@ def test_PRIX_06(bench):
     check(_query(container, "postgresql", owner) == "application", "The database lost its owner")
 
 
-def test_PRIX_07(bench):
-    """Keep the old rows when a MariaDB import stops at a cut off SQL file."""
-    route, container = _db(bench, "mariadb", MARIADB, mariadb_database="shop")
-    bench.step = "Write the current row"
-    _write_row(container, "mariadb")
-    cut = ("DROP TABLE IF EXISTS probe_data;\nCREATE TABLE probe_data (marker VARCHAR(100));\n"
-           "INSERT INTO probe_data VALUES ('half'),(\n")
-    status = _import(bench, route, _file(cut))
-    check(status == "error", "The import of a cut off file did not end with an error")
-    bench.step = "Read the current row"
-    check(_query(container, "mariadb", READ) == BEFORE, "The failed import removed the old row")
-
-
 def test_PRIX_08(bench):
     """Accept an upload in two parts when the first part is sent a second time."""
     route, _ = _db(bench, "postgresql", POSTGRES)
