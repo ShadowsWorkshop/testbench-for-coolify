@@ -536,8 +536,10 @@ def domain_ports(row, config, env):
 def template_issues(bench, target, template, expected):
     try:
         route = create(bench, target, template)
-    except (CheckFailed, httpx.TransportError, KeyError, TypeError, ValueError):
-        return ["creation failed"]
+    except CheckFailed as error:
+        return [f"creation failed, {error}"]  # Only the route, status codes and field names.
+    except (httpx.TransportError, KeyError, TypeError, ValueError):
+        return ["creation failed without a valid answer"]
     try:
         row = read(bench, route)
         actual = parts(row)
