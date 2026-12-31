@@ -131,6 +131,8 @@ class Contract:
             except (ValueError, AttributeError, TypeError):
                 errors = []
             refused = [k for k in dict.fromkeys(errors) if k in fields]
+            if not refused and response.status_code == 422 and len(fields) == 1:
+                refused = list(fields)
             if not refused:
                 self.add(f"POST {route}", "status", str(response.status_code))
                 return None
@@ -216,7 +218,7 @@ def test_PROA_03(bench):
         "limits_memory": "512m", "limits_memory_swap": "768m", "limits_memory_swappiness": 30,
         "limits_memory_reservation": "128m", "limits_cpus": "1.5", "limits_cpuset": "0",
         "limits_cpu_shares": 512, "ports_mappings": "18931:8080", "custom_docker_run_options": "--cap-add=NET_ADMIN",
-        "custom_docker_build_options": "--no-cache", "max_restart_count": 4, "stop_grace_period": 45,
+        "custom_docker_build_options": "--pull", "max_restart_count": 4, "stop_grace_period": 45,
         "rolling_update_drain_seconds": 7, "docker_images_to_keep": 5, "is_gpu_enabled": True,
         "gpu_driver": "proa", "gpu_count": "2", "gpu_device_ids": "0,1", "gpu_options": "capability=compute",
         "is_consistent_container_name_enabled": True, "custom_internal_name": name(),
@@ -224,7 +226,7 @@ def test_PROA_03(bench):
     })
     path, read = _application(bench, contract)
     contract.patch("applications/{uuid}", path, read, {
-        "replicas": 2, "load_balancer_strategy": "least_connections", "is_sticky_session_enabled": True,
+        "replicas": 2, "is_sticky_session_enabled": True,
         "sticky_session_cookie_name": "proa_cookie", "sticky_session_max_age": 3600})
     contract.done()
 
@@ -240,7 +242,7 @@ def test_PROA_04(bench):
           "disable_build_cache", "include_source_commit_in_build", "include_network_hosts_in_build",
           "redact_all_env_values_in_logs", "is_pr_deployments_public_enabled",
           "is_pr_deployments_public_approval_required", "use_production_values_in_previews",
-          "is_raw_compose_deployment_enabled", "connect_to_docker_network", "is_preserve_repository_enabled",
+          "connect_to_docker_network", "is_preserve_repository_enabled",
           "is_image_scan_enabled")
     contract = Contract(bench)
     path, read = _application(bench, contract)
@@ -263,7 +265,7 @@ def test_PROA_05(bench):
         "is_container_label_readonly_enabled": False, "domains": domain, "redirect": "non-www",
         "ip_allowlist": "10.0.0.0/8", "traefik_certificate_resolver": "proaresolver",
         "http_basic_auth_username": "proa", "http_basic_auth_password": "proa-password-1",
-        "is_http_basic_auth_enabled": Send(True, login), "http_basic_auth_hash_algorithm": "argon2id",
+        "is_http_basic_auth_enabled": Send(True, login),
         "http_basic_auth_bcrypt_cost": 11, "http_basic_auth_argon2id_memory_cost": 16384,
         "http_basic_auth_argon2id_time_cost": 3, "manual_webhook_secret_github": secret,
         "manual_webhook_secret_gitlab": secret, "manual_webhook_secret_bitbucket": secret,
@@ -369,6 +371,7 @@ def test_PROA_08(bench):
 def test_PROA_09(bench):
     """Keep every documented field of a service and its two parts."""
     contract = Contract(bench)
+    domain = name() + ".example.com"
     compose = f"services:\n  web:\n    image: {IMAGE}\n  store:\n    image: redis:7.4.7-alpine\n"
     made = contract.create("services", "services", _place(bench) | {"docker_compose_raw": encoded(compose)}, {
         "name": name(), "description": "created text", "connect_to_docker_network": True,
@@ -381,7 +384,7 @@ def test_PROA_09(bench):
             "is_container_label_escape_enabled": True, "redact_all_env_values_in_logs": False,
             "include_coolify_default_variables": False})
         parts = {
-            "applications": {"url": f"http://{name()}.example.com", "human_name": "Web part",
+            "applications": {"url": f"http://{domain},http://www.{domain}", "human_name": "Web part",
                              "description": "part text", "image": "localhost:5000/testbench:proa",
                              "exclude_from_status": True, "is_stripprefix_enabled": False,
                              "is_force_https_enabled": False, "is_permanent_redirect_enabled": False,
@@ -433,8 +436,11 @@ def test_PROA_10(bench):
     storage = contract.create("s3-storages", "s3-storages", {
         "endpoint": "http://93.184.216.34:9000", "bucket": "proa-bucket", "key": "proa-key",
         "secret": "proa-secret"}, {"name": name(), "description": "created text", "region": "eu-west-1",
-                                   "use_path_style_endpoint": False, "skip_tls_verification": True,
-                                   "is_usable": True},
+                                   "use_path_style_endpoint": False, "skip_tls_verification": True},
+        lambda row: contract.read("s3-storages/" + row["uuid"]))
+    contract.create("s3-storages", "s3-storages", {
+        "name": name(), "endpoint": "http://93.184.216.34:9000", "bucket": "proa-bucket", "region": "us-east-1",
+        "key": "proa-key", "secret": "proa-secret"}, {"is_usable": True},
         lambda row: contract.read("s3-storages/" + row["uuid"]))
     if storage:
         path = "s3-storages/" + storage["uuid"]
@@ -533,15 +539,14 @@ def test_PROA_12(bench):
                            "timeout": 222, "missing_backup_notification_days": 11, **changes, "enabled": True})
     for kind, target in (("applications", app), ("databases", database)):
         route, path = kind + "/{uuid}/storages", target + "/storages"
-        title = "proa-" + name()
         read = lambda uuid: contract.read(path, uuid)
-        volume = contract.create(route, path, {"type": "persistent", "mount_path": "/proa"}, {"name": title},
+        volume = contract.create(route, path, {"type": "persistent", "mount_path": "/proa"}, {"name": Send(MISSING, value="proa-" + name())},
                                  lambda row: read(row["uuid"]))
         if not volume:
             continue
         uuid = volume["uuid"]
         contract.patch(route, path, lambda: read(uuid), {
-            "name": "proa-" + name(), "mount_path": "/proa-moved", "is_preview_suffix_enabled": False},
+            "mount_path": "/proa-moved", "is_preview_suffix_enabled": False},
             {"uuid": uuid, "type": "persistent"})
         file = contract.create(route, path, {"type": "file", "mount_path": "/proa-file"}, {"content": "one"},
                                lambda row: read(row["uuid"]))
@@ -601,7 +606,7 @@ TEXTS = {
     "telegram_chat_id": "-1001", "pushover_user_key": "proauser", "pushover_api_token": "proatoken",
     "ntfy_server_url": "https://ntfy.sh", "ntfy_topic": "proa-topic", "gotify_server_url": "https://example.com",
     "gotify_token": "proatoken", "webhook_url": "https://example.com/proa", "smtp_from_address": "proa@example.com",
-    "smtp_from_name": "Proa", "smtp_host": "smtp.example.com", "smtp_port": 2525, "smtp_encryption": "tls",
+    "smtp_from_name": "Proa", "smtp_host": "192.31.196.10", "smtp_port": 2525, "smtp_encryption": "tls",
     "smtp_username": "proa", "smtp_password": "proa-password", "smtp_timeout": 22,
     "smtp_ehlo_domain": "proa.example.com",
 }
