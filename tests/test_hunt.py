@@ -8,6 +8,7 @@ from threading import Barrier
 import pytest
 
 from ci.hunt import HUNTS, TRIALS, sequence, shortest
+from ci.images import PHP_VERSION
 from .bench import CheckFailed, check, name
 
 OUT = Path("results")
@@ -140,7 +141,7 @@ def write_issue(case, seed, trial, steps, error, reduced):
         "application": "Create a Docker image app using `localhost:5000/testbench:1` on port 8080. Leave it stopped.",
         "database": "Create a PostgreSQL database using `postgres:15.15-alpine`. Leave it stopped.",
     }[domain]
-    profile = "PHP 4.7.13" if os.environ["CLUSTER"] == "php" else "Go"
+    profile = f"PHP {PHP_VERSION}" if os.environ["CLUSTER"] == "php" else "Go"
     label = "Shortest reproduced subsequence" if reduced else "Original failing prefix (replay unconfirmed)"
     example = json.dumps(reduced or steps, ensure_ascii=False, indent=2)
     (OUT / f"{case}-issue.md").write_text(

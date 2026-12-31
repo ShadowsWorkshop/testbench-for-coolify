@@ -7,8 +7,8 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 from hunt import HUNTS
+from images import IMAGE, PHP_VERSION
 
-IMAGE = "ghcr.io/coollabsio/coolify"
 DB_SHARDS = {"mysql": ["DB-04", "DB-07"], "postgres-redis": ["DB-01", "DB-05", "DB-06"]}
 CASES = {
     "databases": [case for shard in DB_SHARDS.values() for case in shard],
@@ -24,7 +24,6 @@ CASES = {
     "recovery": ["GO-06", "GO-05"],  # Check rejection before the actual restore.
 }
 SMOKE = {"CORE-01", "CORE-02", "DEP-01"}
-PHP_VERSION = "4.7.13"
 PHP_CASES = ["CORE-03", "CORE-05", "GO-07", "FZ-01", "FZ-02", "FZ-03", "UI-08", "DEP-01"]
 BROWSER = {"CORE-01", "CORE-02", "CORE-04", "UI-01", "UI-07", "UI-08", "APP-01",
            "DEP-01", "DEP-02", "DEP-03", "SVC-01", "GO-01", "GO-03", "INF-03", "FZ-07"}

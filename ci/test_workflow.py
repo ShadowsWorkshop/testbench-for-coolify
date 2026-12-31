@@ -86,7 +86,7 @@ class WorkflowTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
             "GITHUB_OUTPUT": tmp + "/output", "GITHUB_STEP_SUMMARY": tmp + "/summary",
-            "GITHUB_EVENT_NAME": "workflow_dispatch", "INPUTS": json.dumps({"image": DIGEST}),
+            "GITHUB_EVENT_NAME": "workflow_dispatch", "INPUTS": json.dumps({"image": DIGEST, "suite": "hunt"}),
         }), patch("plan.subprocess.check_output", return_value=f"Digest: {PHP_DIGEST}") as inspect:
             main()
             self.assertEqual(inspect.call_count, 1)
@@ -94,8 +94,13 @@ class WorkflowTests(unittest.TestCase):
             outputs = dict(line.split("=", 1) for line in Path(tmp + "/output").read_text().splitlines())
             jobs = json.loads(outputs["matrix"])["include"]
             self.assertEqual(outputs["digest"], DIGEST)
-            self.assertEqual([job for job in jobs if "php_digest" in job],
-                             [dict(php[0], php_digest=PHP_DIGEST)])
+            php_jobs = [job for job in jobs if job["cluster"] == "php"]
+            self.assertEqual(php_jobs[0], dict(php[0], php_digest=PHP_DIGEST))
+            self.assertEqual(len(php_jobs), 5)
+            self.assertTrue(all(job["php_digest"] == PHP_DIGEST for job in php_jobs))
+            self.assertFalse(any("php_digest" in job for job in jobs if job["cluster"] != "php"))
+            environments, = [job for job in php_jobs if job.get("shard") == "environment"]
+            self.assertTrue({"H-12", "H-13", "H-14"} <= set(environments["cases"]))
 
     def test_fuzz_replay(self):
         for seed in ("-1", "1.2", "x", "1" * 21):

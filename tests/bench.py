@@ -7,6 +7,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from ci.images import PHP_VERSION
+
 BASE = "http://127.0.0.1:8000"
 EMAIL = "bench@example.com"
 
@@ -105,7 +107,7 @@ class Bench:
         version = self.api("GET", "version")
         check(version, "Empty version response")
         if self.php:
-            check(version == "4.7.13", "Unexpected PHP release")
+            check(version == PHP_VERSION, f"Expected PHP release {PHP_VERSION}")
         self.team = self.api("GET", "teams/current")["name"]
         check(self.team == "Root Team", "Unexpected seed team")
         if not self.php and os.environ["CLUSTER"] not in ("core", "hunt"):
