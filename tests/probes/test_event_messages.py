@@ -273,7 +273,7 @@ def test_PREM_06(bench):
         check(row.get("error_output"), "The backup failure reason is missing")
         output = next((field["value"] for field in message.get("fields", [])
                        if field["name"].lower() == "output"), "")
-        check(0 < len(output) <= 1024, "The Discord output is missing or exceeds the embed field limit")
+        check(0 < len(output) <= 1024, f"The Discord output has {len(output)} characters, the limit is 1024")
     finally:
         channel(bench, "discord", discord_enabled=False)
 
