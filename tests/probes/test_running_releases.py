@@ -26,6 +26,10 @@ def prepare(bench, **options):
     return app, marker
 
 
+def mounts(container):
+    return {row["Destination"]: row for row in container["Mounts"]}
+
+
 def request_release(bench, app, **fields):
     bench.step = "Request an application deployment"
     rows = bench.api("POST", "deploy", 200, {"uuid": app, **fields})["deployments"]
