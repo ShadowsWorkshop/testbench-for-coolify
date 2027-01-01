@@ -288,15 +288,17 @@ def test_PRFP_06(bench, page):
 def test_PRFP_07(bench, page):
     """Pause, resume and revoke a dashboard token and check API access after each action."""
     tag = name()
-    bench.step = "Create a readable token with an expiry"
+    bench.step = "Open the New API token dialog"
     opened(page, "/security/api-tokens")
     button(page, "New token").click()
     form = page.get_by_role("dialog", name="New API token", exact=True)
-    form.get_by_placeholder("CI deployment token").fill(tag)
-    button(form, "Expires in").click()
-    shown(page.get_by_role("option", name="7 days", exact=True), "the expiry option").click()
+    bench.step = "Fill the token description and keep the default expiry"
+    shown(form.get_by_placeholder("CI deployment token"), "the token description field").fill(tag)
+    shown(form.get_by_text("30 days", exact=True).filter(visible=True), "the default 30-day expiry")
+    bench.step = "Submit the token form"
     button(form, "Create token").click()
     issued = page.get_by_role("dialog", name="Copy your token", exact=True)
+    bench.step = "Read the issued token and close its dialog"
     secret = shown(issued.get_by_role("textbox"), "the issued token field").input_value()
     button(issued, "Done").click()
 
@@ -317,11 +319,14 @@ def test_PRFP_07(bench, page):
         action("Resume")
         wait(lambda: status() == 200, "the resumed token to work", 12)
     finally:
-        bench.step = "Revoke the token and verify that it cannot access the API"
+        bench.step = "Find the token and open the revoke dialog"
         opened(page, "/security/api-tokens")
         field(page, "Search tokens").fill(tag)
+        shown(page.get_by_text(tag, exact=True), "the test token before revocation")
         action("Revoke")
-        dialog = page.get_by_role("dialog", name="Confirm API Token Revocation?", exact=True)
+        dialog = shown(page.get_by_role("dialog", name="Confirm API Token Revocation?", exact=True),
+                       "the token revocation dialog")
+        bench.step = "Confirm token revocation and check that the API refuses it"
         confirmation = dialog.get_by_label("Token description", exact=True)
         if confirmation.count():
             confirmation.fill(tag)

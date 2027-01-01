@@ -288,7 +288,8 @@ def test_PRFT_07(bench):
 
 def test_PRFT_08(bench):
     """Default an InfluxDB backup to its bucket and retain the last valid schedule."""
-    with resource(bench, "databases/influxdb", influxdb_bucket="bench-bucket") as (route, _):
+    bucket = "bench_bucket"
+    with resource(bench, "databases/influxdb", influxdb_bucket=bucket) as (route, _):
         schedules = route + "/backups"
         bench.step = "Create a disabled backup schedule for the default bucket"
         uuid = bench.api("POST", schedules, 201, {"enabled": False, "frequency": "0 1 * * *"})["uuid"]
@@ -299,7 +300,8 @@ def test_PRFT_08(bench):
             return next((row for row in rows if row["uuid"] == uuid), None)
 
         try:
-            check(saved()["databases_to_backup"] == "bench-bucket", "The schedule omitted the database bucket")
+            row = saved()
+            check(row and row["databases_to_backup"] == bucket, "The schedule omitted the database bucket")
             bench.step = "Change the backup time and reject invalid cron syntax"
             bench.api("PATCH", schedule, 200, {"frequency": "0 2 * * *"})
             bench.api("PATCH", schedule, 422, {"frequency": "invalid"})
