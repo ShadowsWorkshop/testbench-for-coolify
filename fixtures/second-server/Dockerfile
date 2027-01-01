@@ -5,7 +5,8 @@ FROM debian:13.0-slim
 COPY --from=engine /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 RUN test "$(dpkg --print-architecture)" = amd64 && \
     echo 'deb https://snapshot.debian.org/archive/debian/20250815T000000Z/ trixie main' > /etc/apt/sources.list && \
-    printf '%s\n' 'Dir::Etc::sourceparts "-";' 'Acquire::Retries "2";' > /etc/apt/apt.conf.d/99snapshot
+    printf '%s\n' 'Dir::Etc::sourceparts "-";' 'Acquire::Retries "2";' \
+        'Acquire::https::CaInfo "/etc/ssl/certs/ca-certificates.crt";' > /etc/apt/apt.conf.d/99snapshot
 RUN apt-get update --error-on=any
 RUN DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssh-server git curl jq iptables iproute2 sudo
 RUN rm -f /etc/ssh/ssh_host_* && \
@@ -18,7 +19,7 @@ COPY --from=engine /usr/local/ /usr/local/
 RUN command -v dind && docker compose version && docker buildx version && dockerd --version && containerd --version && runc --version
 
 # Keep the host keys and the Docker data over a stop and start. Only the
-# container's Unix socket serves Docker. The runner publishes no ports.
+# container's Unix socket serves Docker. SSH stays on the runner's bridge.
 VOLUME ["/var/lib/docker"]
 CMD mkdir -p /run/sshd && ssh-keygen -A && \
     /usr/sbin/sshd -p 22 -p 2222 -o AuthenticationMethods=publickey -o AuthorizedKeysFile=/etc/ssh/bench.pub && \
