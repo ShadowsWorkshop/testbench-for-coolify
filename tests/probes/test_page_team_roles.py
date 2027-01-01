@@ -7,7 +7,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
-from playwright.sync_api import Error as BrowserError
+from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTimeout
 
 from ..bench import BASE, EMAIL, CheckFailed, check, name, open_screen, wait
 from .test_image_reports import quoted, sql
@@ -56,15 +56,36 @@ def fixture_user(team, role, grants=None):
         sql(f"DELETE FROM users WHERE id={user}")
 
 
-def fixture_token(user, team, abilities):
+def fixture_token(user, team, abilities, *, scopes=None):
     secret = secrets.token_hex(32)
     digest = hashlib.sha256(secret.encode()).hexdigest()
     expires = (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+    stored_scopes = "NULL" if scopes is None else quoted(json.dumps(scopes))
     token = int(sql("INSERT INTO personal_access_tokens "
-                    "(tokenable_type,tokenable_id,name,token,team_id,abilities,expires_at,created_at,updated_at) "
+                    "(tokenable_type,tokenable_id,name,token,team_id,abilities,scopes,expires_at,created_at,updated_at) "
                     f"VALUES ({quoted(USER_TYPE)},{user},'Fixture role token',{quoted(digest)},{quoted(str(team))},"
-                    f"{quoted(json.dumps(abilities))},{quoted(expires)},CURRENT_TIMESTAMP,CURRENT_TIMESTAMP) RETURNING id"))
+                    f"{quoted(json.dumps(abilities))},{stored_scopes},{quoted(expires)},"
+                    "CURRENT_TIMESTAMP,CURRENT_TIMESTAMP) RETURNING id"))
     return f"{token}|{secret}"
+
+
+def dismiss_release(bench, page):
+    dialog = page.locator('dialog[open][aria-labelledby="release-title"]')
+    try:
+        dialog.wait_for(state="visible", timeout=3000)
+    except BrowserTimeout:
+        return
+    bench.step = "Dismiss the release announcement"
+    button = dialog.get_by_role("button", name="Got it", exact=True)
+    if bench.php:
+        button.click(timeout=3000)
+    else:
+        url = BASE + "/shell/whats-new/announcement/dismiss"
+        with page.expect_response(lambda reply: reply.url == url and reply.request.method == "POST",
+                                  timeout=5000) as ack:
+            button.click(timeout=3000)
+        check(ack.value.ok, f"Release dismissal returned HTTP {ack.value.status}")
+    dialog.wait_for(state="hidden", timeout=3000)
 
 
 @contextmanager
@@ -97,6 +118,7 @@ def signed_in(bench, browser, email):
             page.wait_for_url(lambda url: urlsplit(url).path != "/login", timeout=15000)
         except BrowserError:
             raise CheckFailed("The fixture user could not complete dashboard sign-in") from None
+        dismiss_release(bench, page)
         yield page
 
 
@@ -111,7 +133,9 @@ def edit_description(bench, page, path, value):
 
 def choose_team(page, label):
     shown(page.get_by_title("Switch team", exact=True).filter(visible=True), "the team picker").click()
-    shown(page.get_by_role("button", name=label, exact=True).filter(visible=True), "the target team").click()
+    team_name = page.get_by_text(label, exact=True)
+    option = page.locator("button.listbox-option").filter(has=team_name, visible=True)
+    shown(option, "the team option with the visible team label").click()
     page.wait_for_url(lambda url: urlsplit(url).path in ("/", "/projects"), timeout=15000)
     settle(page)
 
@@ -139,18 +163,19 @@ def test_PRFP_51(bench, browser):
         route, path = app()
         project = environment.split("/")[2]
         team = bench.api("GET", "teams/current")["id"]
-        grants = [{"scope": "project", "uuid": project, "levels": ["write"]}]
+        scope = {"scope": "project", "uuid": project}
+        grants = [dict(scope, levels=["write"])]
         with fixture_user(team, "member", grants) as (user, email), signed_in(bench, browser, email) as page:
-            bearer = fixture_token(user, team, ["read", "write"])
-            bench.step = "Make the permitted description edit through the fixture user's API token"
-            before = name()
-            bench.api("PATCH", route, 200, {"description": before}, bearer=bearer)
-            check(bench.api("GET", route, bearer=bearer)["description"] == before, "The API edit did not persist")
-            bench.step = "Make a second description edit in the signed-in dashboard"
+            bench.step = "Make the permitted description edit in the signed-in dashboard"
             after = name()
             edit_description(bench, page, path, after)
-            wait(lambda: bench.api("GET", route, bearer=bearer)["description"] == after,
-                 "the dashboard edit in the same user's API", 20)
+            wait(lambda: bench.api("GET", route)["description"] == after, "the saved dashboard edit", 20)
+            bearer = fixture_token(user, team, ["read", "write"], scopes=[scope])
+            bench.step = "Repeat the edit through a token scoped to the same project"
+            value = name()
+            bench.api("PATCH", route, 200, {"description": value}, bearer=bearer)
+            check(bench.api("GET", route, bearer=bearer)["description"] == value,
+                  "The scoped API edit did not persist")
 
 
 def test_PRFP_52(bench, browser):
