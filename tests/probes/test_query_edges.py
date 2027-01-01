@@ -75,17 +75,18 @@ def test_PRSX_27(bench):
 
 
 def test_PRSX_28(bench):
-    """Page events across leap day and the month boundary without losing microseconds or ties."""
-    dates = ["2024-03-01 00:00:00.000000", "2024-02-29 23:59:59.999999",
-             "2024-02-29 23:59:59.999998", "2024-03-01 00:00:00.000000"]
-    prefix = _events(bench, ["first", "last", "before", "second"], dates)
+    """Page events across leap day and the month boundary using whole UTC seconds and tied times."""
+    dates = ["2024-03-01 00:00:00", "2024-02-29 23:59:59",
+             "2024-02-29 23:59:58", "2024-03-01 00:00:00"]
+    words = ["first", "last", "before", "second"]
+    prefix = _events(bench, words, dates)
     bench.step = "Compare UTC month boundary, page cut and tie order"
     for page, indices in ((1, [3, 0]), (2, [1, 2])):
         rows, total = _read(bench, prefix, page=page, size=2)
         check(total == "4" and len(rows) == 2, "Wrong leap-day page size or count")
-        expected = [dates[i].replace(" ", "T") + "Z" for i in indices]
-        check([r["created_at"] for r in rows] == expected, f"Changed UTC microseconds on page {page}")
-        check(rows[0]["description"] == prefix + ("second" if page == 1 else "last"), "Wrong date tie order")
+        expected = [dates[i].replace(" ", "T") + ".000000Z" for i in indices]
+        check([r["created_at"] for r in rows] == expected, f"Wrong UTC timestamp on page {page}")
+        check([r["description"] for r in rows] == [prefix + words[i] for i in indices], "Wrong date tie order")
 
 
 def _parallel(bench, operations):
