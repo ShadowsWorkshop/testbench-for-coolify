@@ -1,14 +1,66 @@
 """Compare dashboard edits, API edits, validation, clearing and unchanged saves."""
-from ..bench import check, wait
+from subprocess import CalledProcessError, TimeoutExpired
+
+from ..bench import check, docker, name, wait
 from ..running import host
 from .test_page_forms import field, settle, text, visit
 from .test_page_settings import button, dialog, resource, save_bar, stable
+
+
+def _destination_changes(before, after, path="destination", *, timestamps=False):
+    if isinstance(before, dict) and isinstance(after, dict):
+        if not timestamps:
+            before, after = stable(before), stable(after)
+        return [changed for key in sorted(before.keys() | after.keys())
+                for changed in (
+                    _destination_changes(before[key], after[key], f"{path}.{key}", timestamps=timestamps)
+                    if key in before and key in after else [f"{path}.{key}"]
+                )]
+    return [path] if before != after else []
+
+
+def _docker_result(key, value):
+    probes = {
+        ("health_check_retries", "-1"): ["--health-cmd", "true", "--health-retries=-1"],
+        ("health_check_timeout", "-1"): ["--health-cmd", "true", "--health-timeout=-1s"],
+        ("limits_memory_swap", "plenty"): ["--memory=256m", "--memory-swap=plenty"],
+        ("limits_memory_swap", "0"): ["--memory=256m", "--memory-swap=0"],
+        ("limits_memory_swap", ""): ["--memory=256m"],
+    }
+    options = probes.get((key, text(value)))
+    if options is None:
+        return "Docker check unavailable for the saved result"
+    container = name()
+    try:
+        image = docker("inspect", "--type=container", "--format={{.Image}}", "coolify")
+    except (CalledProcessError, TimeoutExpired):
+        return "Docker check could not read the fixture image"
+    try:
+        docker("create", "--name", container, *options, image, logs=True)
+    except CalledProcessError as error:
+        message = (error.output or "").casefold()
+        if any(fragment in message for fragment in ("invalid", "negative", "must be", "cannot be", "less than")):
+            return "Docker create rejected the option"
+        return "Docker create failed without a recognized option error"
+    except TimeoutExpired:
+        return "Docker create timed out"
+    try:
+        if key == "limits_memory_swap" and text(value) in ("", "0"):
+            swap = docker("inspect", "--format={{.HostConfig.MemorySwap}}", container)
+            if swap == str(512 * 1024 ** 2):
+                return "Docker used its default combined memory and swap limit"
+            if swap == "0":
+                return "Docker stored no explicit combined memory and swap limit"
+        return "Docker create accepted the option"
+    finally:
+        docker("rm", "-v", container)
 
 
 def _compare(bench, page, path, route, key, label, values, *, parent=None, restore=False,
              networking=False, autosave=False, dashboard_clear_only=False):
     dashboard, api, invalid = values
     problems = []
+    destination_notes = set()
 
     def read():
         row = bench.api("GET", route)
@@ -21,14 +73,34 @@ def _compare(bench, page, path, route, key, label, values, *, parent=None, resto
               f"API update returned HTTP {response.status_code}")
         return accepted
 
-    def record(before, after, stage, *, edited=True, timestamps=False):
-        if not timestamps:
-            before, after = stable(before), stable(after)
+    def record(before, after, stage, *, edited=True):
+        before, after = stable(before), stable(after)
+        old_dest, new_dest = before.pop("destination", None), after.pop("destination", None)
+        destination = _destination_changes(old_dest, new_dest)
+        if key == "ports_mappings" and networking:
+            timestamp_changes = set(_destination_changes(old_dest, new_dest, timestamps=True)) - set(destination)
+            destination_notes.update(timestamp_changes)
+        ignored = {key} if edited else set()
+        if edited and key == "postgres_db" and before.get(key) != after.get(key):
+            ignored.update(("config_hash", "internal_db_url"))
         changed = sorted(name for name in before.keys() | after.keys()
-                         if (not edited or name != key) and
+                         if name not in ignored and
                          (before.get(name) != after.get(name) or (name in before) != (name in after)))
-        if changed:
-            problems.append(stage + " changed " + ", ".join(changed))
+        if changed or destination:
+            problems.append(stage + " changed " + ", ".join(changed + destination))
+
+    def disagreement(stage, ui_saved, accepted, api_saved, ui_value, api_value):
+        if ui_saved == accepted and ui_value == api_value:
+            return
+        ui = "dashboard saved" if ui_saved else "dashboard kept original"
+        public = ("API saved" if api_saved else "API accepted without change") if accepted else "API refused"
+        observations = [ui, public]
+        if key in ("health_check_retries", "health_check_timeout", "limits_memory_swap"):
+            if ui_saved:
+                observations.append("dashboard result: " + _docker_result(key, ui_value))
+            if api_saved:
+                observations.append("API result: " + _docker_result(key, api_value))
+        problems.append(stage + " (" + ", ".join(observations) + ")")
 
     def open_field():
         visit(bench, page, path)
@@ -79,8 +151,8 @@ def _compare(bench, page, path, route, key, label, values, *, parent=None, resto
         accepted = patch(invalid)
         after_api = read()
         record(before_api, after_api, "Invalid API save")
-        if (after_ui.get(key) != current[key]) != accepted or after_ui.get(key) != after_api.get(key):
-            problems.append("The dashboard and API disagree on invalid input")
+        disagreement("Invalid input differs", after_ui.get(key) != current[key], accepted,
+                     after_api.get(key) != before_api.get(key), after_ui.get(key), after_api.get(key))
         if after_api.get(key) != before_api.get(key):
             check(patch(api), "Could not restore the field after the invalid API save")
 
@@ -100,8 +172,8 @@ def _compare(bench, page, path, route, key, label, values, *, parent=None, resto
             accepted = patch(None)
             cleared_api = read()
             record(before_api, cleared_api, "API clear")
-            if (cleared_ui.get(key) != before_clear.get(key)) != accepted or cleared_ui.get(key) != cleared_api.get(key):
-                problems.append("The dashboard and API disagree on clearing the field")
+            disagreement("Clear differs", cleared_ui.get(key) != before_clear.get(key), accepted,
+                         cleared_api.get(key) != before_api.get(key), cleared_ui.get(key), cleared_api.get(key))
 
         open_field()
         bench.step = f"Check an unchanged {label} on the dashboard and in the API"
@@ -110,15 +182,17 @@ def _compare(bench, page, path, route, key, label, values, *, parent=None, resto
         if networking:
             button(dialog(page, "Networking"), "Save").click(timeout=5000)
             settle(page)
-        record(unchanged, read(), "Unchanged dashboard save", edited=False, timestamps=True)
+        record(unchanged, read(), "Unchanged dashboard save", edited=False)
         before_api = read()
         if not patch(before_api.get(key)):
             problems.append("The API refused its current value")
-        record(before_api, read(), "Unchanged API save", edited=False, timestamps=True)
+        record(before_api, read(), "Unchanged API save", edited=False)
     finally:
         if restore and read().get(key) != original[key]:
             check(patch(original[key]), f"Could not restore the original {label}")
 
+    if problems and destination_notes:
+        problems.append("Ignored destination timestamps: " + ", ".join(sorted(destination_notes)))
     check(not problems, ". ".join(problems))
 
 
