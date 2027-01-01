@@ -4,7 +4,7 @@ from contextlib import contextmanager
 
 from ..bench import check, docker, name, open_screen, wait
 from ..deployment import containers, encoded, queue
-from ..running import IMAGE, inspect
+from ..running import IMAGE, host, inspect
 from .test_new_features import resource
 from .test_page_forms import field, settle, shown
 
@@ -55,10 +55,12 @@ def file_browser(bench, page):
 
 
 def new_file(page, filename):
-    button(page, "New").click()
-    button(page, "New file").click()
-    page.locator("#newFileName").fill(filename)
-    button(page, "Create file").click()
+    shown(page.locator('button[x-ref="newTrigger"]'), "the file creation menu trigger").click()
+    action = page.locator("button.listbox-option").filter(has_text="New file").filter(visible=True)
+    shown(action, "the New file menu item").click()
+    dialog = page.get_by_role("dialog", name="New file", exact=True)
+    shown(dialog.locator("#newFileName"), "the new file name field").fill(filename)
+    button(dialog, "Create file").click()
 
 
 def test_PRFP_01(bench, page):
@@ -257,3 +259,171 @@ def test_PRFP_06(bench, page):
               "Deleting the application changed the existing Docker volume")
     finally:
         docker("volume", "rm", volume)
+
+def test_PRFP_07(bench, page):
+    """Pause, resume and revoke a dashboard token and check API access after each action."""
+    tag = name()
+    bench.step = "Create a readable token with an expiry"
+    opened(page, "/security/api-tokens")
+    button(page, "New token").click()
+    form = page.get_by_role("dialog", name="New API token", exact=True)
+    form.get_by_placeholder("CI deployment token").fill(tag)
+    button(form, "Expires in").click()
+    shown(page.get_by_role("option", name="7 days", exact=True), "the expiry option").click()
+    button(form, "Create token").click()
+    issued = page.get_by_role("dialog", name="Copy your token", exact=True)
+    secret = shown(issued.get_by_role("textbox"), "the issued token field").input_value()
+    button(issued, "Done").click()
+
+    def action(label):
+        button(page, "Actions for " + tag).click()
+        menu(page, label).click()
+
+    def status():
+        return bench.http.get("projects", headers={"Authorization": "Bearer " + secret}).status_code
+
+    try:
+        shown(page.get_by_text(tag, exact=True), "the new token in the table")
+        check(status() == 200, "The new token cannot read projects")
+        bench.step = "Pause the token and check that the API refuses it"
+        action("Pause")
+        wait(lambda: status() in (401, 403), "the paused token to be refused", 12)
+        bench.step = "Resume the token and check that API access returns"
+        action("Resume")
+        wait(lambda: status() == 200, "the resumed token to work", 12)
+    finally:
+        bench.step = "Revoke the token and verify that it cannot access the API"
+        opened(page, "/security/api-tokens")
+        field(page, "Search tokens").fill(tag)
+        action("Revoke")
+        dialog = page.get_by_role("dialog", name="Confirm API Token Revocation?", exact=True)
+        confirmation = dialog.get_by_label("Token description", exact=True)
+        if confirmation.count():
+            confirmation.fill(tag)
+        button(dialog, "Revoke token").click()
+        wait(lambda: status() in (401, 403), "the revoked token to be refused", 12)
+        wait(lambda: not page.get_by_text(tag, exact=True).filter(visible=True).count(),
+             "the revoked token to disappear from the list", 12)
+
+
+def test_PRFP_08(bench, page):
+    """Persist the keyboard order of two starred application pages and remove both shortcuts."""
+    with resource(bench, "applications/dockerimage", **app_settings()) as (route, path):
+        first, second = "Advanced", "Environment Variables"
+        bench.step = "Star two configuration pages for an application listed by the API"
+        bench.api("GET", route)
+        opened(page, path)
+        starred = page.get_by_role("list", name="Starred pages", exact=True).filter(visible=True).first
+
+        def shortcut(title):
+            return starred.get_by_role("link", name=title, exact=True)
+
+        def ordered(before, after):
+            one, two = shortcut(before).bounding_box(), shortcut(after).bounding_box()
+            return one and two and one["y"] < two["y"]
+
+        def toggle(title):
+            return page.locator('button.starred-menu-toggle').filter(visible=True).and_(
+                page.get_by_role("button", name="Star " + title, exact=True))
+
+        try:
+            for title in (first, second):
+                shown(toggle(title), "the configuration page star").click()
+                shown(shortcut(title), "the starred page shortcut")
+            check(ordered(first, second), "The two page shortcuts are not in the order they were starred")
+            bench.step = "Move the second shortcut up and reload the page"
+            with page.expect_response(lambda reply: reply.url.endswith("/profile/starred-menu-items")
+                                      and reply.request.method == "PUT", timeout=12000) as pending:
+                shortcut(second).press("Alt+ArrowUp")
+            check(pending.value.ok, "The save request for the starred pages failed")
+            check(ordered(second, first), "The keyboard move did not change the visual order")
+            opened(page, path)
+            shown(shortcut(first), "the first shortcut after reload")
+            shown(shortcut(second), "the second shortcut after reload")
+            check(ordered(second, first), "The new shortcut order was lost after reload")
+        finally:
+            bench.step = "Remove both test shortcuts"
+            for title in (first, second):
+                if starred.count() and shortcut(title).count():
+                    with page.expect_response(lambda reply: reply.url.endswith("/profile/starred-menu-items")
+                                              and reply.request.method == "PUT", timeout=12000):
+                        button(starred, "Star " + title).click()
+
+
+def test_PRFP_09(bench, page):
+    """Search the Usage dashboard and open the server listed in the API."""
+    uuid = host(bench)
+    server = bench.api("GET", "servers/" + uuid)
+    bench.step = "Find the API server on the Usage dashboard"
+    opened(page, "/dashboard/usage")
+    search = shown(page.get_by_placeholder("Search by name or IP"), "the server usage search")
+    row = page.locator(".usage-fleet-grid.data-table-row").filter(
+        has=page.get_by_role("link", name=server["name"], exact=True))
+    shown(row, "the runner server usage row")
+    bench.step = "Search for a missing server, then find the runner server again"
+    search.fill(name())
+    shown(page.get_by_text("No matching servers", exact=True), "the empty server search result")
+    search.fill(server["name"])
+    shown(row, "the runner server usage row after filtering")
+    bench.step = "Open the server from the usage result"
+    link = row.get_by_role("link", name=server["name"], exact=True)
+    check(f"/server/{uuid}" in (link.get_attribute("href") or ""), "The usage row links to a different server")
+    check(bench.api("GET", f"servers/{uuid}/metrics?types=cpu&minutes=5").keys() == {"cpu"},
+          "The same server did not return CPU metrics in the API")
+    link.click()
+    page.wait_for_url("**/server/" + uuid, timeout=12000)
+
+
+def test_PRFP_10(bench, page):
+    """Keep the selected UI scale across navigation and safely fall back from an invalid stored value."""
+    bench.step = "Change the desktop UI scale under Appearance"
+    path = "/profile/appearance"
+    opened(page, path)
+    baseline = page.evaluate("localStorage.getItem('uiScale')")
+    root = page.locator("html")
+    try:
+        shown(page.locator("button").filter(has_text="80%").filter(visible=True), "the 80 percent option").click()
+        wait(lambda: root.get_attribute("data-ui-scale") == "80", "the requested UI scale", 10)
+        opened(page, "/projects")
+        check(root.get_attribute("data-ui-scale") == "80", "The desktop scale was lost on another page")
+        bench.step = "Check that an invalid saved scale falls back to 100 percent"
+        page.evaluate("localStorage.setItem('uiScale', 'invalid')")
+        opened(page, path)
+        check(root.get_attribute("data-ui-scale") == "100", "An invalid stored UI scale did not use the default")
+    finally:
+        page.evaluate("""value => {
+            if (value === null) localStorage.removeItem('uiScale')
+            else localStorage.setItem('uiScale', value)
+        }""", baseline)
+
+
+def test_PRFP_11(bench, page):
+    """Show when a database has no backup or only a disabled schedule on the team dashboard."""
+    with resource(bench, "databases/postgresql", image="postgres:15.15-alpine") as (route, _):
+        database = bench.api("GET", route)["name"]
+        schedules = route + "/backups"
+
+        def coverage(label):
+            opened(page, "/dashboard/backups")
+            search = shown(page.get_by_placeholder("Search by name", exact=True), "the team backup search")
+            search.fill(database)
+            row = page.locator(".backups-fleet-grid.data-table-row").filter(has_text=database)
+            shown(row.get_by_text(label, exact=True), "the " + label + " backup status")
+            return search
+
+        bench.step = "Find the database with no backup schedule"
+        coverage("No backup")
+        bench.step = "Add a disabled database schedule and compare with the dashboard"
+        data = {"frequency": "0 1 * * *", "enabled": False}
+        uuid = bench.api("POST", schedules, 201, data)["uuid"]
+        schedule = f"{schedules}/{uuid}"
+        try:
+            search = coverage("Disabled")
+            search.fill(name())
+            shown(page.get_by_text("No matching backups", exact=True), "the empty backup search result")
+        finally:
+            bench.api("DELETE", schedule)
+        bench.step = "Check that the dashboard shows no backup after schedule removal"
+        check(not any(item["uuid"] == uuid for item in bench.api("GET", schedules)),
+              "The deleted backup schedule still appears in the API")
+        coverage("No backup")

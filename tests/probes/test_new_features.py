@@ -95,6 +95,9 @@ def test_PRFT_01(bench):
               "The saved list differs after the invalid edit")
         bench.step = "Start SQLite and check the new file and existing row"
         bench.api("POST", route + "/start", 200, {})
+        restarted = wait(ready, "the running SQLite container after the edit", 25)
+        check("SQLITE_DATABASES=one.db,two.db,three.db" in restarted["Config"]["Env"],
+              "The SQLite container received the old file list after the API saved the new one")
         def added():
             try:
                 docker("exec", uuid, "test", "-f", "/var/lib/sqlite/three.db")
@@ -234,3 +237,128 @@ def test_PRFT_06(bench):
         bench.api("PATCH", route, 200, {"image": image})
         bench.api("PATCH", route, 422, {"image": "bad image"})
         check(bench.api("GET", route)["image"] == image, "The database did not retain the selected image")
+
+def test_PRFT_07(bench):
+    """Restore a SQLite backup into the selected file and leave the source file intact."""
+    with resource(bench, "databases/sqlite", sqlite_databases="source.db,target.db") as (route, _):
+        uuid = route.split("/")[-1]
+        bench.step = "Start SQLite and write distinct data into two files"
+        bench.api("POST", route + "/start", 200, {})
+        wait(lambda: bench.api("GET", route)["status"].startswith("running"), "the running SQLite database", 22)
+
+        def sql(file, statement):
+            return docker("exec", uuid, "sqlite3", f"/var/lib/sqlite/{file}.db", statement)
+
+        for file in ("source", "target"):
+            sql(file, f"CREATE TABLE fixture (marker TEXT); INSERT INTO fixture VALUES ('{file}');")
+        bench.step = "Back up only the source file"
+        schedules = route + "/backups"
+        data = dict(frequency="0 0 * * *", enabled=False, backup_now=True, save_s3=False,
+                    databases_to_backup="source.db")
+        schedule = schedules + "/" + bench.api("POST", schedules, 201, data)["uuid"]
+        try:
+            def backup():
+                rows = bench.api("GET", schedule + "/executions")
+                rows = rows["executions"] if isinstance(rows, dict) else rows
+                if rows:
+                    check(rows[0]["status"] != "failed", "SQLite reported a failed backup")
+                    if rows[0]["status"] == "success":
+                        return rows[0]["filename"]
+                return None
+
+            filename = wait(backup, "the local SQLite backup", 25)
+            bench.step = "Restore the source backup into the target file"
+            body = dict(source="server", path=filename, sqlite_database="target.db")
+            activity = bench.api("POST", route + "/imports", 202, body)["id"]
+
+            def imported():
+                status = bench.api("GET", f"{route}/imports/{activity}")["status"]
+                return None if status in ("queued", "pending", "running", "in_progress") else status
+
+            check(wait(imported, "a completed SQLite import", 25) == "finished", "The SQLite import failed")
+            check(sql("target", "SELECT marker FROM fixture;") == "source", "The target file kept its old data")
+            check(sql("source", "SELECT marker FROM fixture;") == "source", "The restore changed the source file")
+            bench.step = "Reject an import into a file outside the database configuration"
+            bench.api("POST", route + "/imports", 422, body | {"sqlite_database": "missing.db"})
+        finally:
+            bench.api("DELETE", schedule)
+
+
+def test_PRFT_08(bench):
+    """Default an InfluxDB backup to its bucket and retain the last valid schedule."""
+    with resource(bench, "databases/influxdb", influxdb_bucket="bench-bucket") as (route, _):
+        schedules = route + "/backups"
+        bench.step = "Create a disabled backup schedule for the default bucket"
+        uuid = bench.api("POST", schedules, 201, {"enabled": False, "frequency": "0 1 * * *"})["uuid"]
+        schedule = f"{schedules}/{uuid}"
+
+        def saved():
+            rows = bench.api("GET", schedules)
+            return next((row for row in rows if row["uuid"] == uuid), None)
+
+        try:
+            check(saved()["databases_to_backup"] == "bench-bucket", "The schedule omitted the database bucket")
+            bench.step = "Change the backup time and reject invalid cron syntax"
+            bench.api("PATCH", schedule, 200, {"frequency": "0 2 * * *"})
+            bench.api("PATCH", schedule, 422, {"frequency": "invalid"})
+            check(saved()["frequency"] == "0 2 * * *", "The saved backup time differs after the invalid edit")
+        finally:
+            bench.api("DELETE", schedule)
+        check(saved() is None, "The deleted backup schedule still appears in the API")
+
+
+def test_PRFT_09(bench):
+    """Use the release default PostgreSQL image and keep an explicit valid image after an invalid edit."""
+    with resource(bench, "databases/postgresql") as (route, _):
+        bench.step = "Read the image of a new PostgreSQL database"
+        check(bench.api("GET", route)["image"] == "postgres:19-alpine",
+              "The new database uses a different image from the release default")
+        bench.step = "Set a specific PostgreSQL image and reject a malformed image name"
+        image = "postgres:15.15-alpine"
+        bench.api("PATCH", route, 200, {"image": image})
+        bench.api("PATCH", route, 422, {"image": "bad image"})
+        check(bench.api("GET", route)["image"] == image, "The explicit PostgreSQL image was not retained")
+
+
+def test_PRFT_10(bench, git_http, tmp_path):
+    """Deploy an included Compose service without injecting HOST and resolve its volume path variable."""
+    repo = Repository(git_http, tmp_path / "checkout")
+    stack = """include:
+  - ./included.yml
+services:
+  web:
+    image: nginx:1.29.4-alpine
+"""
+    included = """services:
+  helper:
+    image: nginx:1.29.4-alpine
+    volumes:
+      - "data:${DESTINATION:-/fixture}"
+volumes:
+  data:
+"""
+    repo.publish({COMPOSE: stack, "included.yml": included})
+    settings = dict(git_repository=repo.url, git_branch="main", build_pack="dockercompose",
+                    docker_compose_location="/" + COMPOSE, is_git_shallow_clone_enabled=False,
+                    instant_deploy=False, is_auto_deploy_enabled=False, autogenerate_domain=False)
+    with resource(bench, "applications/public", **settings) as (route, _):
+        app = route.split("/")[-1]
+        for edit, expected in ((False, "/fixture"), (True, "/changed")):
+            if edit:
+                bench.step = "Set the bind destination using an application variable"
+                bench.api("POST", route + "/envs", 201, dict(key="DESTINATION", value=expected,
+                                                            is_runtime=True, is_buildtime=False))
+            deployment = queue(bench, app)
+
+            def terminal():
+                status = bench.api("GET", "deployments/" + deployment)["status"]
+                return None if status in ("pending", "queued", "in_progress") else status
+
+            bench.step = "Wait for the Compose deployment with the included service"
+            check(wait(terminal, "the Compose deployment result", 32) == "finished",
+                  "Coolify did not deploy the Compose file with an include")
+            helper = part(bench, app, "helper")
+            check(any(mount["Destination"] == expected for mount in helper["Mounts"]),
+                  "Docker did not mount the volume at the resolved destination")
+            check(not any(item.startswith("HOST=") for item in helper["Config"]["Env"]),
+                  "Coolify injected HOST into a Compose service without that variable")
