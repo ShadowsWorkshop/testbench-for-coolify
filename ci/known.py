@@ -120,6 +120,7 @@ KNOWN = {
     "PRSV-08": (13170, ALL, "Expected PROBE_MODE from environment, not from build args"),
     "PRIM-03": (13127, ALL, "The stored image tag contains a second tag"),
     "PRPN-01": (13125, ALL, "The form did not save the exposed port"),
+    "PRSD-01": (13208, ALL, "The database import failed"),
     "PRSY-02": (13169, ALL, "POST services expected HTTP 201, got 422 for docker_compose_raw"),
     "PRSY-03": (13169, ALL, "POST services expected HTTP 201, got 422 for docker_compose_raw"),
     "PRSY-04": (13169, ALL, "POST services expected HTTP 201, got 422 for docker_compose_raw"),
