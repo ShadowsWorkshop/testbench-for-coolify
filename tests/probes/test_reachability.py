@@ -238,3 +238,159 @@ def test_PRPF_82(bench, git_http, tmp_path):
     _observe(bench, app, hostname, old, None, deadline, change=lambda: publish("worker-second"), verify=lambda: any(
         environment(row).get("TEST_MARKER") == "worker-second" for row in _rows(app)
     ))
+
+
+GRACEFUL_SERVER = SERVER.split("\ndef stop(", 1)[0] + """
+import threading
+
+def close_after_delay():
+    time.sleep(int(os.environ.get("STOP_DELAY", "0")))
+    server.shutdown()
+
+def stop(*args):
+    threading.Thread(target=close_after_delay, daemon=True).start()
+
+with ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("APP_PORT", "8080"))), Handler) as server:
+    signal.signal(signal.SIGTERM, stop)
+    server.serve_forever()
+"""
+GRACEFUL_DOCKERFILE = f"FROM {IMAGE}\nEXPOSE 8080 8081\nCMD " + json.dumps(["python", "-c", GRACEFUL_SERVER])
+
+
+def _timed_request(client, hostname, old, new, origin):
+    elapsed = monotonic() - origin
+    try:
+        reply = client.get("http://127.0.0.1/", headers={"Host": hostname})
+    except httpx.TimeoutException:
+        return "error", elapsed, "timeout"
+    except httpx.ConnectError:
+        return "error", elapsed, "no connection"
+    except httpx.TransportError:
+        return "error", elapsed, "connection lost"
+    if reply.status_code != 200:
+        return "error", elapsed, f"HTTP {reply.status_code}"
+    if reply.text == old:
+        return "old", elapsed, None
+    if reply.text == new:
+        return "new", elapsed, None
+    return "wrong", elapsed, "wrong body"
+
+
+def _sample_handoff(hostname, old, new, origin, halt, samples):
+    from concurrent.futures import ThreadPoolExecutor
+
+    # Keep sending at 200 ms even while an earlier request is waiting for its one-second timeout.
+    with httpx.Client(timeout=1.0, trust_env=False) as client, ThreadPoolExecutor(max_workers=6) as pool:
+        requests = []
+        while not halt.is_set():
+            requests.append(pool.submit(_timed_request, client, hostname, old, new, origin))
+            halt.wait(0.2)
+        samples.extend(future.result() for future in requests)
+
+
+def _handoff_summary(samples, origin_label):
+    counts = Counter(outcome for outcome, _, _ in samples)
+    failures = sorted((elapsed, reason) for _, elapsed, reason in samples if reason is not None)
+    details = _counts(counts)
+    if failures:
+        first, last = failures[0], failures[-1]
+        reasons = Counter(reason for _, reason in failures)
+        breakdown = ", ".join(f"{reason} {count}" for reason, count in sorted(reasons.items()))
+        details += (f" First error +{first[0]:.2f}s ({first[1]}), last error +{last[0]:.2f}s ({last[1]}) "
+                    f"from {origin_label}. Reasons: {breakdown}.")
+    return details
+
+
+def _graceful_fixture(bench, hostname):
+    _, app, _, old = create(bench, dockerfile=GRACEFUL_DOCKERFILE)
+    route = "applications/" + app
+    bench.api("PATCH", route, 200, {
+        "domains": f"http://{hostname}", "ports_exposes": "8080", "is_force_https_enabled": False,
+        "health_check_enabled": True, "health_check_host": "127.0.0.1",
+        "health_check_interval": 1, "health_check_timeout": 2, "health_check_retries": 4,
+        "health_check_start_period": 0, "stop_grace_period": 12,
+    })
+    save(bench, route, "STOP_DELAY", "4")
+    return app, route, old
+
+
+def _compare_handoff(bench, kind, *, graceful, change_port):
+    deadline = monotonic() + 96
+    _proxy(bench, kind, deadline)
+    hostname = name() + ".example.test"
+    if graceful:
+        app, route, old = _graceful_fixture(bench, hostname)
+    else:
+        app, route, old = _app_fixture(bench, hostname, healthy=True, stop_delay=4)
+    new = name()
+
+    bench.step = "Deploy the unchanged baseline and wait for its proxy route"
+    check(_deployment(bench, queue(bench, app), deadline) == "finished", "The baseline deployment failed")
+    with httpx.Client(timeout=1.0, trust_env=False) as client:
+        wait(lambda: _timed_request(client, hostname, old, new, monotonic())[0] == "old",
+             "the baseline proxy response", _remaining(deadline, 16))
+
+    bench.step = "Check traffic without a change"
+    control, halt = [], threading.Event()
+    thread = threading.Thread(target=_sample_handoff,
+                              args=(hostname, old, new, monotonic(), halt, control), daemon=True)
+    thread.start()
+    halt.wait(_remaining(deadline, 1.8))
+    halt.set()
+    thread.join(1.3)
+    check(len(control) >= 6 and all(outcome == "old" for outcome, _, _ in control),
+          "Traffic was unstable before any change. " + _handoff_summary(control, "the baseline"))
+
+    save(bench, route, "TEST_MARKER", new, method="PATCH")
+    if change_port:
+        save(bench, route, "APP_PORT", "8081")
+        bench.step = "Change the internal port and its health check"
+        bench.api("PATCH", route, 200, {"ports_exposes": "8081", "health_check_port": "8081"})
+
+    bench.step = "Measure proxy traffic during the handoff"
+    samples, halt = [], threading.Event()
+    origin = monotonic()
+    thread = threading.Thread(target=_sample_handoff,
+                              args=(hostname, old, new, origin, halt, samples), daemon=True)
+    deployment_error = None
+    status = None
+    thread.start()
+    try:
+        status = _deployment(bench, queue(bench, app), deadline)
+        halt.wait(_remaining(deadline, 7))
+    except CheckFailed as error:
+        deployment_error = str(error)
+    finally:
+        halt.set()
+        thread.join(1.3)
+
+    summary = _handoff_summary(samples, "deployment start")
+    check(deployment_error is None, f"{deployment_error} {summary}")
+    check(status == "finished", "The deployment did not finish. " + summary)
+    check(all(reason is None for _, _, reason in samples), "Visitors saw a handoff error. " + summary)
+    check(samples and samples[-1][0] == "new", "The proxy did not settle on the new version. " + summary)
+
+
+def test_PRPF_83(bench):
+    """Measure a Traefik redeploy with the same port and a blocking stop handler."""
+    _compare_handoff(bench, "TRAEFIK", graceful=False, change_port=False)
+
+
+def test_PRPF_84(bench):
+    """Measure a Caddy redeploy with the same port and a blocking stop handler."""
+    _compare_handoff(bench, "CADDY", graceful=False, change_port=False)
+
+
+def test_PRPF_85(bench):
+    """Keep Traefik traffic working across a port change with graceful shutdown."""
+    _compare_handoff(bench, "TRAEFIK", graceful=True, change_port=True)
+
+
+def test_PRPF_86(bench):
+    """Keep Caddy traffic working across a port change with graceful shutdown."""
+    _compare_handoff(bench, "CADDY", graceful=True, change_port=True)
+
+
+def test_PRPF_87(bench):
+    """Keep Traefik traffic working across a same-port redeploy with graceful shutdown."""
+    _compare_handoff(bench, "TRAEFIK", graceful=True, change_port=False)
