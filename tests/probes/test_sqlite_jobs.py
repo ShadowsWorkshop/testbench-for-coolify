@@ -258,10 +258,22 @@ def test_PRSJ_12(bench):
 
 def test_PRSJ_13(bench):
     """Dispatch a saved database backup schedule and verify it creates a nonempty backup."""
-    route, _ = database(bench, "postgresql", POSTGRES)
+    route, container = database(bench, "postgresql", POSTGRES)
     frequency = "23 4 21 2 *"
     backup = _backup(bench, route, frequency)
     check(not _history(bench, backup), "The backup ran before manual dispatch")
+
+    def ready():
+        if not (bench.api("GET", route).get("status") or "").startswith("running"):
+            return False
+        try:
+            docker("exec", container["Id"], "pg_isready", "-h", "127.0.0.1", "-t", "2")
+        except (CalledProcessError, TimeoutExpired):
+            return False
+        return True
+
+    bench.step = "Wait for PostgreSQL to accept TCP connections"
+    wait(ready, "a running database that accepts PostgreSQL connections", 30)
     output = _command(bench, "schedule:run-manual", "--type=backups", f"--frequency={frequency}", "--max=1")
     check("Dispatched backup job for:" in output, "The command did not dispatch the saved backup")
 
@@ -270,7 +282,11 @@ def test_PRSJ_13(bench):
 
     bench.step = "Check the saved backup execution"
     row = wait(completed, "a completed scheduled database backup", 45)
-    check(row["status"] == "success", "The scheduled backup execution reported failure")
+    if row["status"] != "success":
+        message = str(row.get("message") or "").casefold()
+        kind = next((label for label in ("starting up", "could not connect", "No such container")
+                     if label.casefold() in message), "other")
+        raise CheckFailed(f"The scheduled backup execution reported failure ({kind})")
     reported = row.get("size")
     check(reported is not None, "The successful backup execution is missing its size field")
     check(str(reported).isdigit() and int(reported) > 0, "The successful backup execution has no positive size")
