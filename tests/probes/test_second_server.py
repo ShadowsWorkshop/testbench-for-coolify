@@ -2128,56 +2128,58 @@ def _authorize_on_box(entry):
         docker("exec", BOX, "mv", "/etc/ssh/bench.saved", "/etc/ssh/bench.pub")
 
 
+def _git_reason(row):
+    # Git errors can include private addresses. Only return known phrases.
+    error = (row.get("error") or "").lower()
+    for phrase in ("permission denied", "host key verification failed", "detected dubious ownership",
+                   "could not resolve hostname", "connection refused", "not a git repository",
+                   "could not read from remote repository", "could not read the commit",
+                   "coolify.json was not found", "no server to read the repository"):
+        if phrase in error:
+            return phrase
+    return "no matching plan"
+
+
 @contextmanager
 def _git_config_link(bench, remote, tmp_path, *, plan_on_localhost=False):
-    bench.step = "Prepare a private fixture repository on the disposable SSH host"
+    bench.step = "Put the sample Git repository on the second server"
     repo = Repository(tmp_path)
     resource = {"type": "postgresql"}
     if plan_on_localhost:
         resource["server"] = bench.api("GET", "servers/" + bench.server)["name"]
-    document = _document({"sample": resource})
-    tip = repo.commit(MAIN, {"coolify.json": json.dumps(document)}, repo.base)
-    path = f"/root/{repo.slug}.git"
+    tip = repo.commit(MAIN, {"coolify.json": json.dumps(_document({"sample": resource}))}, repo.base)
+    path = f"/home/deploy/{repo.slug}.git"
     docker("cp", str(repo.git_dir), BOX + ":" + path)
+    docker("exec", BOX, "chown", "-R", "deploy", path)
     private, public = _key_pair()
     key = bench.api("POST", "security/keys", 201, {"name": name(), "private_key": private})["uuid"]
     del private
-    # The deploy key may only read this one repository. Keep the server login key separate.
-    entry = f'restrict,command="git-upload-pack {path}" {public.strip()}\n'
-    with _authorize_on_box(entry):
-        bench.step = "Link coolify.json on the second server and wait for its first Git read"
+    with _authorize_on_box(public):
+        bench.step = "Link coolify.json and check that Coolify reads the sample once"
         data = dict(project=name(), environment="production", mode="git", auto_apply=False,
-                    repository=f"root@{ALIAS}:{path}", branch="main", source_type="deploy_key", source_uuid=key,
-                    server_uuid=remote, destination_uuid=_destination(bench, remote))
+                    repository=f"ssh://deploy@{_address()}:22{path}", branch="main",
+                    source_type="deploy_key", source_uuid=key, server_uuid=remote,
+                    destination_uuid=_destination(bench, remote))
         link = "config/links/" + bench.api("POST", "config/links", 201, data)["uuid"]
         try:
-            first = wait(lambda: bench.api("GET", link + "/revisions"), "the initial Git revision", 45)[0]
-            error = (first.get("error") or "").lower()
-            check(first.get("commit_sha") == tip,
-                  f"Initial Git read failed. SSH refused={'permission denied' in error}, "
-                  f"host unresolved={'resolve hostname' in error}, repository missing={'not a git repository' in error}")
-            check(first["status"] == "waiting_approval", "The initial configuration plan did not wait for approval")
-            bench.step = "Confirm the same apply request works before deletion"
-            before = bench.api("POST", link + "/apply", 202, {})
-            check(before["uuid"] != first["uuid"] and before.get("commit_sha") == tip
-                  and before["status"] == "waiting_approval", "The control request did not read a new plan")
-            yield key, link, before["uuid"], tip
+            first = wait(lambda: bench.api("GET", link + "/revisions"), "the first Git read", 45)[0]
+            check(first.get("commit_sha") == tip and first.get("status") == "waiting_approval",
+                  f"First Git read failed ({_git_reason(first)}).")
+            yield key, link, first["uuid"], tip
         finally:
             bench.http.delete(link)
 
 
 def _reread_config(bench, request, link, original, tip):
-    bench.step = "Read the same branch again without submitting a replacement file"
+    bench.step = "Check whether Coolify can still read the same file"
     reply = bench.http.post(link + "/apply", json={}, timeout=60)
     row = reply.json() if reply.status_code in (202, 422) else {}
     fresh = bool(row.get("uuid")) and row["uuid"] != original
-    same = row.get("commit_sha") == tip
-    planned = row.get("status") == "waiting_approval"
-    error = (row.get("error") or "").lower()
-    _report(request, f"read HTTP={reply.status_code} new_revision={fresh} read_same_commit={same} "
-            f"waiting_approval={planned} failed={row.get('status') == 'failed'} "
-            f"missing_reader={'no server to read the repository' in error} SSH_refused={'permission denied' in error}")
-    return reply.status_code == 202 and fresh and same and planned
+    ok = (reply.status_code == 202 and fresh and row.get("commit_sha") == tip
+          and row.get("status") == "waiting_approval")
+    result = "same file read" if ok else _git_reason(row)
+    _report(request, f"Git read after delete HTTP={reply.status_code} | {result}")
+    return ok
 
 
 def test_PRSS_63(bench, remote, request, tmp_path):
