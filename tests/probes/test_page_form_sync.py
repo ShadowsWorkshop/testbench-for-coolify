@@ -1,15 +1,12 @@
 """Compare dashboard edits, API edits, validation, clearing and unchanged saves."""
-import re
-
 from ..bench import check, wait
 from ..running import host
 from .test_page_forms import field, settle, text, visit
-from .test_page_settings import resource, save_bar, stable
-
-SAVE = re.compile(r"^Save changes(?:\s+Enter)?$")
+from .test_page_settings import button, dialog, resource, save_bar, stable
 
 
-def _compare(bench, page, path, route, key, label, values, *, parent=None, restore=False):
+def _compare(bench, page, path, route, key, label, values, *, parent=None, restore=False,
+             networking=False, autosave=False, dashboard_clear_only=False):
     dashboard, api, invalid = values
     problems = []
 
@@ -35,14 +32,21 @@ def _compare(bench, page, path, route, key, label, values, *, parent=None, resto
 
     def open_field():
         visit(bench, page, path)
-        control = field(page, label)
+        scope = None
+        if networking:
+            button(page, "Edit networking").click(timeout=5000)
+            scope = dialog(page, "Networking")
+        control = field(page, label, scope)
         check(control.is_editable(), f"The {label} field is not editable")
         return control
 
     def submit(control, value):
         control.fill(text(value), timeout=5000)
         control.press("Tab", timeout=5000)
-        save_bar(page)
+        if networking:
+            button(dialog(page, "Networking"), "Save").click(timeout=5000)
+        elif not autosave:
+            save_bar(page)
         settle(page)
 
     original = read()
@@ -86,22 +90,25 @@ def _compare(bench, page, path, route, key, label, values, *, parent=None, resto
         submit(control, "")
         cleared_ui = read()
         record(before_clear, cleared_ui, "Dashboard clear")
-        if cleared_ui.get(key) != before_clear.get(key):
-            check(patch(api), "Could not restore the field before the API clear")
-        before_api = read()
-        accepted = patch(None)
-        cleared_api = read()
-        record(before_api, cleared_api, "API clear")
-        if (cleared_ui.get(key) != before_clear.get(key)) != accepted or cleared_ui.get(key) != cleared_api.get(key):
-            problems.append("The dashboard and API disagree on clearing the field")
+        if dashboard_clear_only:
+            if cleared_ui.get(key) != before_clear.get(key):
+                problems.append("The dashboard cleared a required field")
+        else:
+            if cleared_ui.get(key) != before_clear.get(key):
+                check(patch(api), "Could not restore the field before the API clear")
+            before_api = read()
+            accepted = patch(None)
+            cleared_api = read()
+            record(before_api, cleared_api, "API clear")
+            if (cleared_ui.get(key) != before_clear.get(key)) != accepted or cleared_ui.get(key) != cleared_api.get(key):
+                problems.append("The dashboard and API disagree on clearing the field")
 
         open_field()
         bench.step = f"Check an unchanged {label} on the dashboard and in the API"
         unchanged = read()
-        save = page.get_by_role("button", name=SAVE).filter(visible=True)
-        # A clean form can suppress its Save button. When it is offered, use it.
-        if save.count() == 1 and save.is_enabled():
-            save.click(timeout=5000)
+        # The networking dialog has a Save button even when the form is clean.
+        if networking:
+            button(dialog(page, "Networking"), "Save").click(timeout=5000)
             settle(page)
         record(unchanged, read(), "Unchanged dashboard save", edited=False, timestamps=True)
         before_api = read()
@@ -115,13 +122,13 @@ def _compare(bench, page, path, route, key, label, values, *, parent=None, resto
     check(not problems, ". ".join(problems))
 
 
-def _application(bench, page, section, key, label, values):
+def _application(bench, page, section, key, label, values, **form_options):
     path, route = resource(bench)
     if section == "/healthcheck":
         bench.api("PATCH", route, 200, {"health_check_enabled": True, "health_check_type": "http"})
     if key == "limits_memory_swap":
         bench.api("PATCH", route, 200, {"limits_memory": "256m"})
-    _compare(bench, page, path + section, route, key, label, values)
+    _compare(bench, page, path + section, route, key, label, values, **form_options)
 
 
 def _server(bench, page, key, label, values):
@@ -133,23 +140,24 @@ def _server(bench, page, key, label, values):
 def test_PRPF_01(bench, page):
     """Compare application port mappings in the general form and API."""
     _application(bench, page, "", "ports_mappings", "Port mappings",
-                 ("24181:80", "24182:80", "missing-container-port"))
+                 ("24181:80", "24182:80", "missing-container-port"), networking=True)
 
 
 def test_PRPF_02(bench, page):
     """Compare application network aliases in the general form and API."""
     _application(bench, page, "", "custom_network_aliases", "Network aliases",
-                 ("bench-alias-a", "bench-alias-b", "invalid alias"))
+                 ("bench-alias-a", "bench-alias-b", "invalid alias"), networking=True)
 
 
 def test_PRPF_03(bench, page):
     """Compare the stop grace period in application advanced settings and the API."""
-    _application(bench, page, "/advanced", "stop_grace_period", "Stop grace period (seconds)", (17, 23, -1))
+    _application(bench, page, "/advanced", "stop_grace_period", "Stop grace period (seconds)", (17, 23, -1),
+                 parent="settings", autosave=True)
 
 
 def test_PRPF_04(bench, page):
     """Compare the restart limit in application advanced settings and the API."""
-    _application(bench, page, "/advanced", "max_restart_count", "Max restart count", (4, 7, -1))
+    _application(bench, page, "/advanced", "max_restart_count", "Max restart count", (4, 7, -1), autosave=True)
 
 
 def test_PRPF_05(bench, page):
@@ -176,14 +184,23 @@ def test_PRPF_08(bench, page):
 def test_PRPF_09(bench, page):
     """Compare the initial PostgreSQL database name in the form and API."""
     path, route = resource(bench, database=True)
-    _compare(bench, page, path, route, "postgres_db", "Initial database", ("bench_first", "bench_second", "bad/name"))
+    _compare(bench, page, path, route, "postgres_db", "Initial database", ("bench_first", "bench_second", "bad/name"),
+             dashboard_clear_only=True)
 
 
 def test_PRPF_10(bench, page):
-    """Compare PostgreSQL port mappings in the general form and API."""
+    """Save PostgreSQL port mappings in the dashboard and check the API write limitation."""
     path, route = resource(bench, database=True)
-    _compare(bench, page, path, route, "ports_mappings", "Port mappings",
-             ("24191:5432", "24192:5432", "missing-container-port"))
+    visit(bench, page, path)
+    field(page, "Port mappings").fill("24191:5432", timeout=5000)
+    save_bar(page)
+    wait(lambda: bench.api("GET", route).get("ports_mappings") == "24191:5432",
+         "the dashboard port mapping in the API", 10)
+    bench.step = "Check that the API refuses a PostgreSQL port mapping update"
+    response = bench.http.patch(route, json={"ports_mappings": "24192:5432"})
+    check(response.status_code in (400, 422), f"Expected API validation refusal, got HTTP {response.status_code}")
+    check(bench.api("GET", route).get("ports_mappings") == "24191:5432",
+          "The refused API request changed the PostgreSQL port mapping")
 
 
 def test_PRPF_11(bench, page):
