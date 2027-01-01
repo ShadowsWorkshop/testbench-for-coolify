@@ -1,6 +1,6 @@
 """Exercise Compose applications from a local Git repository on the runner."""
 import json
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 
 import httpx
 
@@ -21,11 +21,13 @@ def _publish(bench, git_http, tmp_path, files):
 
 def _finish(bench, deployment, expected="finished", timeout=65):
     def terminal():
-        state = bench.api("GET", f"deployments/{deployment}")["status"]
-        bench.step = f"Wait for deployment {expected}; last state {state}"
+        row = bench.api("GET", f"deployments/{deployment}")
+        state = row["status"]
+        bench.step = f"Wait for deployment {expected}, last state {state}"
         if state in ("queued", "in_progress", "pending"):
             return False
-        check(state == expected, f"Expected deployment {expected}, got {state}")
+        if state != expected:
+            raise CheckFailed(f"Expected deployment {expected}, got {state}{_failure_hint(row)}")
         return True
 
     wait(terminal, "the terminal deployment state", timeout)
@@ -44,18 +46,50 @@ def _parts(app, service, *, all_states=False):
     return [row for container in ids if (row := inspect(container)) is not None]
 
 
-def _docker_reference(bench, repo, assertion, *, build=False):
-    bench.step = "Check the same Git Compose file with Docker Compose directly"
+def _failure_hint(deployment):
+    # Report recognized diagnostics without publishing log content or file paths.
+    logs = json.dumps(deployment.get("logs") or "").lower()
+    markers = (
+        ("starting new application", "container start"),
+        ("pulling image-based services", "image pull"),
+        ("pulling & building required images", "image build"),
+        ("starting deployment of", "repository or Compose preparation"),
+    )
+    errors = (
+        ("invalid memory address", "nil pointer"),
+        ("invalid project name", "invalid Compose project name"),
+        ("no configuration file provided", "Compose file missing"),
+        ("no services defined", "Compose file has no services"),
+        ("undefined network", "undefined Compose network"),
+        ("must be a mapping", "invalid Compose mapping"),
+        ("no such file or directory", "file missing"),
+        ("permission denied", "permission denied"),
+        ("sql: no rows in result set", "database row missing"),
+    )
+    stage = next((label for marker, label in markers if marker in logs), "")
+    error = next((label for marker, label in errors if marker in logs), "")
+    hint = ", ".join(filter(None, (stage, error)))
+    return f" ({hint})" if hint else ""
+
+
+@contextmanager
+def _direct_compose(repo):
     command = ("compose", "--project-name", name(), "--project-directory", str(repo.checkout),
                "--file", str(repo.checkout / COMPOSE))
-    build_flags = ("--build",) if build else ()
     try:
-        docker_checked("Direct Docker Compose did not meet the fixture assertion", *command,
-                       "run", "--rm", "--no-deps", "-T", *build_flags, "web", "sh", "-ec", assertion)
+        yield command
     finally:
         with suppress(CheckFailed):
             docker_checked("Could not remove the direct Compose fixture", *command,
                            "down", "--volumes", "--rmi", "local")
+
+
+def _docker_reference(bench, repo, assertion, *, build=False):
+    bench.step = "Check the same Git Compose file with Docker Compose directly"
+    build_flags = ("--build",) if build else ()
+    with _direct_compose(repo) as command:
+        docker_checked("Direct Docker Compose did not meet the fixture assertion", *command,
+                       "run", "--rm", "--no-deps", "-T", *build_flags, "web", "sh", "-ec", assertion)
 
 
 def test_PRCQ_01(bench, git_http, tmp_path):
@@ -314,7 +348,7 @@ def test_PRCQ_13(bench, git_http, tmp_path):
 
 def test_PRCQ_14(bench, git_http, tmp_path):
     """Keep a generated password when a new service replaces a renamed service."""
-    config = "    environment:\n      PRCQ_PASSWORD: ${SERVICE_PASSWORD_PRCQ_SHARED}\n"
+    config = "    environment:\n      PRCQ_PASSWORD: ${SERVICE_PASSWORD_PRCQSHARED}\n"
     repo = _publish(bench, git_http, tmp_path, {
         COMPOSE: "services:\n" + web(config) + web(config, service="worker"),
     })
@@ -335,28 +369,53 @@ def test_PRCQ_14(bench, git_http, tmp_path):
     wait(lambda: inspect(previous["Id"]) is None, "removal of the old worker container", 10)
 
 
-def test_PRCQ_15(bench, git_http, tmp_path):
-    """Resolve a network alias declared in a raw Git Compose file."""
-    repo = _publish(bench, git_http, tmp_path, {
-        COMPOSE: f"""services:
+def _raw_network(bench, git_http, tmp_path, *, network=False, alias=False):
+    worker_name = "worker-alias" if alias else "worker"
+    web_network = "    networks: [inside]\n" if network else ""
+    worker_network = ("    networks:\n      inside:\n        aliases: [worker-alias]\n" if alias else web_network)
+    networks = "networks:\n  inside: {}\n" if network else ""
+    config = f"""services:
   web:
     image: {IMAGE}
     command: [sleep, '3600']
-    networks: [inside]
-  worker:
+{web_network}  worker:
     image: {IMAGE}
     command: [sleep, '3600']
-    networks:
-      inside:
-        aliases: [worker-alias]
-networks:
-  inside: {{}}
-""",
-    })
+{worker_network}{networks}"""
+    repo = _publish(bench, git_http, tmp_path, {COMPOSE: config})
+    lookup = ("python", "-c", "import socket,sys; print(socket.gethostbyname(sys.argv[1]))", worker_name)
+    bench.step = "Check the same network and service names with Docker Compose directly"
+    with _direct_compose(repo) as command:
+        docker_checked("Direct Docker Compose did not start the raw fixture", *command, "up", "-d")
+        worker_id = docker_checked("Direct Docker Compose did not list the worker", *command, "ps", "-q", "worker")
+        worker = inspect(worker_id) if worker_id else None
+        check(worker is not None, "Direct Docker Compose did not create a worker container")
+        target = docker_checked("Direct Docker Compose could not resolve the worker",
+                                *command, "exec", "-T", "web", *lookup)
+        check(target in _network_addresses(worker), "Direct Docker Compose resolved an unexpected address")
+
     app = register(bench, repo, is_raw_compose_deployment_enabled=True)
     _deploy(bench, app)
     web_part, worker = part(bench, app), part(bench, app, "worker")
-    bench.step = "Resolve the worker alias from the other service on the declared network"
-    target = run_in(web_part, "python", "-c", "import socket; print(socket.gethostbyname('worker-alias'))")
-    addresses = {network["IPAddress"] for network in worker["NetworkSettings"]["Networks"].values()}
-    check(target in addresses, "The raw Compose network alias did not resolve to the worker")
+    bench.step = "Resolve the worker from the other raw Compose service"
+    target = run_in(web_part, *lookup)
+    check(target in _network_addresses(worker), "The raw Compose worker resolved to an unexpected address")
+
+
+def _network_addresses(container):
+    return {network["IPAddress"] for network in container["NetworkSettings"]["Networks"].values()}
+
+
+def test_PRCQ_15(bench, git_http, tmp_path):
+    """Resolve a network alias declared in a raw Git Compose file."""
+    _raw_network(bench, git_http, tmp_path, network=True, alias=True)
+
+
+def test_PRCQ_16(bench, git_http, tmp_path):
+    """Resolve a service on an explicit raw Git Compose network."""
+    _raw_network(bench, git_http, tmp_path, network=True)
+
+
+def test_PRCQ_17(bench, git_http, tmp_path):
+    """Resolve a service on the default raw Git Compose network."""
+    _raw_network(bench, git_http, tmp_path)
