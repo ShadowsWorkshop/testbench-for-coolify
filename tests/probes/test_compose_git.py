@@ -79,7 +79,7 @@ a access add address allocated already an and api application argument as assign
 by cannot check cli command compose configuration connect connection container could daemon denied
 directory docker does engine error exist exists expected failed file flag for found from get
 has invalid is it json listen local mapping mode must name named network no not of on operation
-or permission port project provided refused required resource running service shell source start
+or permission port project provided refused required resource running selected service shell source start
 supported syntax that the this to type unable undefined unix unknown unsupported use valid value
 version was with wrong yaml --env-file --project-directory --project-name
 """.split())
@@ -509,20 +509,52 @@ def test_PRCQ_20(bench):
     wait(started, "the Docker Compose Empty container to run", 45)
 
 
+def _written_compose_service(app):
+    # Read only the shape of the runner's generated file, never the file contents.
+    path = f"/var/www/html/storage/app/applications/{app}/docker-compose.yaml"
+    script = r"""if ! test -f "$1"; then echo missing;
+elif grep -Eq '^services: *\{\}$' "$1"; then echo empty;
+elif grep -q '^  web:' "$1"; then echo web;
+else echo other; fi"""
+    return docker_checked("Could not inspect the generated Compose file on the runner",
+                          "exec", "coolify", "sh", "-c", script, "sh", path)
+
+
 def test_PRCQ_21(bench, git_http, tmp_path):
     """Compare the first raw Git Compose deployment with a forced redeployment."""
     repo = _publish(bench, git_http, tmp_path, {COMPOSE: _minimal_compose()})
     app = register(bench, repo, is_raw_compose_deployment_enabled=True)
     rows = []
+    written = []
     for attempt in ("first", "second"):
         bench.step = f"Queue the {attempt} raw Compose deployment"
         deployments = bench.api("POST", "deploy", 200, {"uuid": app, "force": True})["deployments"]
         check(len(deployments) == 1 and deployments[0].get("deployment_uuid"),
               "The deploy API did not return a deployment")
         rows.append(_terminal(bench, deployments[0]["deployment_uuid"], timeout=38))
+        written.append(_written_compose_service(app))
     bench.step = "Compare the results after both manual deployments"
     check(rows[0]["deployment_uuid"] != rows[1]["deployment_uuid"], "The redeploy reused the first deployment")
     if any(row["status"] != "finished" for row in rows):
         states = [row["status"] + _failure_hint(row, raw=True) for row in rows]
+        states = [f"{state}, generated services {shape}" for state, shape in zip(states, written)]
         raise CheckFailed(f"First deployment: {states[0]}. Second deployment: {states[1]}.")
+    part(bench, app)
+
+
+def test_PRCQ_22(bench, git_http, tmp_path):
+    """Start a new raw Git Compose application with instant deploy."""
+    repo = _publish(bench, git_http, tmp_path, {COMPOSE: _minimal_compose()})
+    app = register(bench, repo, is_raw_compose_deployment_enabled=True, instant_deploy=True)
+    bench.step = "Find the deployment created by the instant deploy request"
+
+    def deployment_id():
+        reply = bench.api("GET", f"deployments/applications/{app}")
+        rows = reply.get("deployments", []) if isinstance(reply, dict) else reply
+        return rows[0]["deployment_uuid"] if rows else None
+
+    deployment = wait(deployment_id, "the instant application deployment", 12)
+    row = _terminal(bench, deployment, timeout=65)
+    if row["status"] != "finished":
+        raise CheckFailed(f"The instant deployment got {row['status']}{_failure_hint(row, raw=True)}")
     part(bench, app)
