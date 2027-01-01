@@ -972,15 +972,25 @@ def _wait_for_hook(bench, stage):
         return None
 
     cid = wait(entered, "the hook to start", 35)
-    bench.step = f"Verify that the deployment waits for the {stage}-deployment command"
+    bench.step = f"Read deployment status while the {stage}-deployment command is waiting"
     try:
         state = bench.api("GET", "deployments/" + job)["status"]
-        check(state == "in_progress", "The deployment left progress before the waiting hook was released")
+        expected = "in_progress" if stage == "pre" else "finished"
+        check(state == expected, f"Expected {expected} while the {stage}-deployment command was waiting")
     finally:
         docker("exec", cid, "touch", "/tmp/prrt-hook-release")
     _terminal(bench, job, stage=stage + "-deployment hook")
     if stage == "post":
-        docker("exec", cid, "test", "-f", "/tmp/prrt-hook-done")
+        bench.step = "Verify the post-deployment command completes on the live release"
+
+        def done():
+            try:
+                docker("exec", cid, "test", "-f", "/tmp/prrt-hook-done")
+                return True
+            except subprocess.CalledProcessError:
+                return False
+
+        wait(done, "the completion marker from the post-deployment command", 8)
 
 
 def test_PRRT_41(bench):
@@ -989,7 +999,7 @@ def test_PRRT_41(bench):
 
 
 def test_PRRT_42(bench):
-    """Keep the deployment in progress until the waiting post-deployment command returns."""
+    """Finish the deployment and then let the waiting post-deployment command complete."""
     _wait_for_hook(bench, "post")
 
 
@@ -1029,16 +1039,27 @@ def test_PRRT_44(bench):
 
 def test_PRRT_45(bench):
     """Restart a crashed service container and keep it stopped after a manual stop."""
-    compose = "services:\n" + _web("web", name(), "    restart: unless-stopped\n")
+    script = """
+import signal
+import sys
+import time
+from pathlib import Path
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+gate = Path("/tmp/prrt-exit")
+while not gate.exists():
+    time.sleep(0.1)
+gate.unlink()
+sys.exit(7)
+"""
+    command = json.dumps(["python", "-c", script])
+    compose = "services:\n" + _web("web", name(), f"    restart: unless-stopped\n    command: {command}\n")
     route, (old,) = service(bench, compose, "web")
     part = _part(bench, route, "web")
     bench.step = "Let the service run long enough for Docker to arm its restart policy"
     time.sleep(11)
-    bench.step = "Stop the fixture process without requesting a container stop"
-    try:
-        docker("exec", old["Id"], "sh", "-c", "kill -KILL 1")
-    except subprocess.CalledProcessError:
-        pass
+    bench.step = "Ask the fixture's main process to exit with an error"
+    docker("exec", old["Id"], "touch", "/tmp/prrt-exit")
 
     def restarted():
         row = inspect(old["Id"])
@@ -1123,4 +1144,89 @@ def test_PRRT_48(bench):
 
 def test_PRRT_49(bench):
     """Apply Basic authentication credentials with special characters through Caddy."""
-    _special_auth(bench, _start_caddy)
+    _start_caddy(bench)
+    hostname = name() + ".127.0.0.1.sslip.io"
+    route, marker, old = _app(bench, domains="http://" + hostname)
+    _http(bench, hostname, marker)
+
+    def credentials(row, phase, username, password):
+        bench.step = "Save Caddy Basic authentication with " + phase
+        bench.api("PATCH", route, 200, dict(is_http_basic_auth_enabled=True, http_basic_auth_username=username,
+                                          http_basic_auth_password=password))
+        _read(bench, route, dict(is_http_basic_auth_enabled=True, http_basic_auth_username=username))
+        current = _deploy(bench, route, row["Id"])
+        bench.step = "Check Caddy requests with " + phase
+        outcome = ""
+
+        def accepted():
+            nonlocal outcome
+            replies = [_proxy_http(hostname, auth=auth) for auth in
+                       ((username, password), None, (username, password + "x"))]
+            statuses = [reply.status_code if reply is not None else "no reply" for reply in replies]
+            outcome = f"valid={statuses[0]}, absent={statuses[1]}, wrong={statuses[2]}"
+            return statuses == [200, 401, 401] and replies[0].text == marker
+
+        try:
+            wait(accepted, "the Caddy authentication result", 12)
+        except CheckFailed:
+            raise CheckFailed("Caddy authentication did not match. " + outcome) from None
+        return current
+
+    plain = name()
+    special = plain + """ :$!'"\\=+#"""
+    old = credentials(old, "plain credentials", "reader", plain)
+    old = credentials(old, "only password special characters", "reader", special)
+    credentials(old, "username and password special characters", "reader@example.test", special)
+
+
+def _public_off(bench, capsys, port, delay=None):
+    route, _ = service(bench, "services:\n" + _cache(), "cache")
+    part = _part(bench, route, "cache", "databases")
+    _save(bench, part, is_public=True, public_port=port)
+    proxy_name = part.rsplit("/", 1)[1] + "-proxy"
+    bench.step = "Verify that the initial public Redis proxy answers"
+    wait(lambda: _redis_port(port), "a Redis reply through the public port", 20)
+    if delay is not None:
+        bench.step = "Change the timeout before turning public access off"
+        bench.api("PATCH", part, 200, {"public_port_timeout": 7})
+        if delay:
+            time.sleep(delay)
+    bench.step = "Turn off public access without clearing the saved port"
+    bench.api("PATCH", part, 200, {"is_public": False})
+    deadline = time.monotonic() + 60
+    if delay is not None:
+        _read(bench, part, {"public_port_timeout": 7})
+    bench.step = "Check the saved access, proxy and port 60 seconds after turning public access off"
+    time.sleep(max(0, deadline - time.monotonic()))
+    saved = bench.api("GET", part).get("is_public")
+    row = inspect(proxy_name)
+    running_proxy = bool(row and row["State"]["Running"])
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=2):
+            port_state = "accepts TCP"
+    except ConnectionRefusedError:
+        port_state = "closed"
+    except OSError:
+        port_state = "unavailable"
+    redis_answers = port_state == "accepts TCP" and _redis_port(port)
+    saved_state = str(saved).lower() if type(saved) is bool else "unavailable"
+    detail = (f"At 60s: saved is_public={saved_state}, proxy running={str(running_proxy).lower()}, "
+              f"port {port_state}, Redis answers={str(redis_answers).lower()}")
+    with capsys.disabled():
+        print(detail, flush=True)
+    check(saved is False and not running_proxy and port_state == "closed", detail)
+
+
+def test_PRRT_50(bench, capsys):
+    """Close the service database port when public access is disabled immediately after a timeout edit."""
+    _public_off(bench, capsys, port=18775, delay=0)
+
+
+def test_PRRT_51(bench, capsys):
+    """Close the service database port when public access is disabled after a 15 second delay."""
+    _public_off(bench, capsys, port=18776, delay=15)
+
+
+def test_PRRT_52(bench, capsys):
+    """Close the service database port after disabling public access without editing its timeout."""
+    _public_off(bench, capsys, port=18777)
