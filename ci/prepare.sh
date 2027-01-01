@@ -13,8 +13,8 @@ install_tools() {
   echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
   python -m pip install --only-binary=:all: --no-deps -r requirements.txt
   python -m pip check
-  # The second-server module also has two dashboard cases.
-  if [[ $BROWSER != true && ! " $CASES " =~ " PRSS-"(39|40)" " ]]; then return; fi
+  # The second-server module also has dashboard cases.
+  if [[ $BROWSER != true && ! " $CASES " =~ " PRSS-"(39|40|62)" " ]]; then return; fi
   # Hosted runners usually have the libraries needed by the headless shell.
   check_browser() {
     python -c 'from playwright.sync_api import sync_playwright
