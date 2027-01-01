@@ -44,7 +44,7 @@ def state(data):
     result = {}
     for label, rows in containers(data).items():
         # Never expose a Docker name as a report label.
-        if label not in data.routes and label not in ("coolify-db", "coolify-redis", "coolify-proxy"):
+        if label not in data.routes and label not in ("coolify-db", "coolify-redis", "coolify-proxy", "coolify-sentinel"):
             label = "other"
         for row in rows:
             status = row["State"]

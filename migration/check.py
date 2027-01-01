@@ -17,7 +17,8 @@ from migration.workloads import exercise, registry
 from tests.bench import BASE, EMAIL, CheckFailed, check, docker, name, wait
 from tests.conftest import browser, instance  # pytest fixtures
 from tests.probes.test_compose_apps import git_http  # pytest fixture
-from tests.probes.test_page_forms import settle
+from tests.probes.test_page_forms import field, visit as visit_form
+from tests.probes.test_page_settings import save_bar
 from tests.probes.test_pages import visit
 
 
@@ -66,6 +67,8 @@ class Report:
         return True if value is None else value
 
     def compare(self, before, after):
+        self.line(f"running Sentinel containers before {int('Docker coolify-sentinel' in before)} "
+                  f"after {int('Docker coolify-sentinel' in after)}")
         changes = differences(before, after)
         for (kind, path, change), count in sorted(changes.items()):
             self.line(f"{kind} {path} {change} count {count}")
@@ -167,34 +170,62 @@ def login(bench, page):
     shell.wait_for()
 
 
-def save_description(bench, page, path, route):
-    """Exercise the visible Save changes control and verify both read paths."""
+def save_description(bench, page, path, route, report, label):
+    """Save through the dashboard and verify the API and a full reload."""
     step = "read before edit"
     try:
         before = bench.api("GET", route)
         value = name()
         step = "open form"
-        response = page.goto(path)
-        check(response is not None and response.status == 200, "Form unavailable")
+        visit_form(bench, page, path)
         actual = urlsplit(page.url).path
         step = "redirect to login" if actual == "/login" else "unexpected redirect"
         check(actual == path, "Unexpected redirect")
         step = "dashboard session"
-        page.locator("main.app-main").wait_for(timeout=5000)
-        settle(page)
+        main = page.locator("main.app-main")
+        main.wait_for(timeout=5000)
         step = "locate Description"
-        field = page.get_by_label(re.compile(r"^\s*Description\s*\*?\s*$")).filter(visible=True).first
-        field.wait_for(timeout=5000)
+        control = field(page, "Description", scope=main)
         step = "edit Description"
-        check(field.is_editable(), "Read-only field")
-        field.fill(value, timeout=5000)
-        field.press("Tab", timeout=5000)
-        # Both dashboards include the Enter shortcut in the accessible name.
-        step = "locate Save changes"
-        save = page.get_by_role("button", name=re.compile(r"^Save changes(?:\s+Enter)?$")).filter(visible=True)
-        save.first.wait_for(timeout=5000)
-        step = "click Save changes"
-        save.first.click(timeout=5000)
+        check(control.is_editable(), "Read-only field")
+        if bench.php:
+            control.fill(value, timeout=5000)
+            control.press("Tab", timeout=5000)
+            step = "click Save changes"
+            save_bar(page)
+        else:
+            # Keep focus on the Svelte input. Tab can move to another control.
+            step = "focus Description"
+            control.click(timeout=5000)
+            control.press("ControlOrMeta+a")
+            page.keyboard.insert_text(value)
+            step = "Description edit lost"
+            check(control.input_value() == value, "Input changed")
+            # UnsavedBar.svelte keeps clean bars in the DOM with opacity zero.
+            # A visible role alone can match one that ignores pointer events.
+            active = main.locator(".is-dirty:not(.is-saving)")
+            button = active.get_by_role("button", name="Save changes").filter(visible=True).first
+            step = "check Save changes"
+            try:
+                # Check actionability without submitting twice on a slow response.
+                button.click(trial=True, timeout=3000)
+            except BrowserTimeout:
+                step = "Description edit lost"
+                check(control.input_value() == value, "Input changed")
+                if not active.count():
+                    reason = "no active save bar"
+                elif not button.count():
+                    reason = "no visible save button"
+                elif not button.is_enabled():
+                    reason = "disabled save button"
+                else:
+                    reason = "blocked save button"
+                report.line(f"form {label} {reason}, using Enter")
+                step = "save with Enter"
+                control.press("Enter")
+            else:
+                step = "click active Save changes"
+                save_bar(active)
         step = "verify API description"
         wait(lambda: bench.api("GET", route).get("description") == value, "saved description", 10)
         step = "check unchanged fields"
@@ -204,8 +235,8 @@ def save_description(bench, page, path, route):
         response = page.reload()
         check(response is not None and response.status == 200 and urlsplit(page.url).path == path, "Reload failed")
         step = "verify reloaded Description"
-        field.wait_for(timeout=5000)
-        check(field.input_value() == value, "Wrong saved description")
+        control.wait_for(timeout=5000)
+        check(control.input_value() == value, "Wrong saved description")
     except Exception as exc:
         raise FormError(step) from exc
 
@@ -239,7 +270,7 @@ def open_pages(bench, data, report, browser):
                 report.fail("page " + label + " " + (problem or "redirect"))
         edited = set()
         for label, (path, route) in forms.items():
-            if report.run("page and save " + label, save_description, bench, page, path, route):
+            if report.run("page and save " + label, save_description, bench, page, path, route, report, label):
                 edited.add(label)
         report.line(f"saved and reloaded {len(edited)} of {len(forms)} forms")
         return edited
