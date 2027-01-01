@@ -151,6 +151,9 @@ KNOWN = {
     "PRSE-11": (13223, ALL, "PATCH services expected HTTP 200, got 409"),
     # 13224 is a discussion. Coolify warns that the restore replaces the password.
     "PRIX-05": (13224, ALL, "The restore replaced the password that Coolify shows for the new server"),
+    "PROA-15": (13227, ALL, "POST deploy returned 200 and started a production deployment"),
+    "PROA-16": (13227, ALL, "POST deploy returned 200 and started a production deployment"),
+    "PROA-17": (13227, ALL, "POST deploy returned 200 and started a production deployment"),
     # 13178 is the open pull request with the fix.
     "PRDS-05": (13178, ("php",), "Expected the new timeout in the public proxy within 60s. Still unavailable"),
     # 13113 is the open pull request with the fix.
