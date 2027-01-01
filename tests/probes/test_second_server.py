@@ -1,6 +1,7 @@
 """Compare a second SSH host with the runner's localhost server."""
 import ipaddress
 import os
+import re
 import subprocess
 from contextlib import contextmanager
 from pathlib import Path
@@ -19,11 +20,13 @@ from .test_mounts import _mount, _update
 from .test_notifications import channel, messages, one, webhook
 from .test_page_actions import _button, _named, _visible_dialog
 from .test_page_forms import settle, shown, visit
+from .test_page_server_keys import _server_key
 from .test_queue import _queued, _status as _deployment_state
-from .test_running_backups import POSTGRES, _db, _file_exists, _host_output, _path, _query, _schedule, _successful
+from .test_running_backups import POSTGRES, _db, _executions, _file_exists, _host_output, _path, _query, _schedule, _successful
 from .test_running_databases import REDIS, _proxy as _db_proxy
 from .test_schedules import _outcome, _task
 from .test_status import NGINX, _app, _deployment, _listed, _location, _service, _status, _uuid
+from .test_storage_backups import ADDRESS as S3_ADDRESS, PORT as S3_PORT, _object, _valid_storage
 
 BOX = "bench-second-server"
 ALIAS = "second-server.test"
@@ -74,7 +77,8 @@ def second_server(instance, request):
     _build_host(request)
     instance.step = "Start a separate Docker daemon"
     # A registry in the second daemon has the same loopback address on both hosts.
-    publish = ["-p", "127.0.0.1:18500:18500"] if {"PRSS-13", "PRSS-14"} & set(os.environ["CASES"].split()) else []
+    registry_cases = {"PRSS-13", "PRSS-14", "PRSS-51", "PRSS-52", "PRSS-53"}
+    publish = ["-p", "127.0.0.1:18500:18500"] if registry_cases & set(os.environ["CASES"].split()) else []
     docker("run", "-d", "--init", "--privileged", "--tmpfs", "/run", "--network", "coolify",
            "--network-alias", ALIAS, "--name", BOX, *publish, BOX)
     try:
@@ -234,40 +238,68 @@ def _one(engine, route):
     return ids[0]
 
 
-def _cross_build(bench, remote, builder, target):
-    build = docker if builder == bench.server else _inside
-    run = docker if target == bench.server else _inside
-    route = f"servers/{builder}"
-    original = bench.api("GET", route)["settings"].get("server_role") or "both"
+@contextmanager
+def _registry(bench, builder):
     bench.step = "Prepare the two hosts for one shared loopback registry"
     # Both implementations require a Docker config even for a registry without a login.
     config = """mkdir -p /root/.docker
 test -f /root/.docker/config.json || printf '%s' '{"auths":{}}' > /root/.docker/config.json"""
-    if builder == remote:
+    if builder != bench.server:
         docker("exec", BOX, "sh", "-ec", config)
     else:
         subprocess.run(["sudo", "-n", "sh", "-ec", config], check=True, capture_output=True, timeout=10)
     registry = _inside("run", "-d", "-p", "18500:5000", "registry:2.8.3")
-    app = None
     try:
-        wait(lambda: (reply := response_at("http://127.0.0.1:18500/v2/")) and reply.status_code == 200,
-             "the registry on the runner loopback interface", 15)
+        _registry_ready()
+        yield registry
+    finally:
+        _inside("rm", "-fv", registry)
+
+
+def _registry_ready():
+    wait(lambda: (reply := response_at("http://127.0.0.1:18500/v2/")) and reply.status_code == 200,
+         "the registry on the runner loopback interface", 15)
+
+
+@contextmanager
+def _builder(bench, builder):
+    route = f"servers/{builder}"
+    original = bench.api("GET", route)["settings"].get("server_role") or "both"
+    with _registry(bench, builder) as registry:
         bench.step = "Make the empty server a dedicated build server"
         bench.api("PATCH", route, 201, {"server_role": "build"})
-        marker = name()
-        image = "localhost:18500/" + marker
-        source = f"FROM {NGINX}\nRUN echo {marker} > /usr/share/nginx/html/index.html\n"
-        app = _app(bench, _where(bench, target), dockerfile=source, use_build_server=True,
-                   docker_registry_image_name=image, docker_registry_image_tag="1")
-        _deployment(bench, app)
-        bench.step = "Check the image on the builder and its contents on the deployment server"
-        check(build("image", "ls", "-q", image), "The build server has no image for this deployment")
-        check(not _app_ids(build, app, stopped=True), "The application was started on the build server")
-        page = run("exec", _one(run, app), "wget", "-qO-", "http://127.0.0.1/")
-        check(page == marker, "The deployment server did not serve the page from this build")
+        try:
+            yield registry
+        finally:
+            bench.api("PATCH", route, 201, {"server_role": original})
+
+
+def _page_source(marker):
+    return f"FROM {NGINX}\nRUN echo {marker} > /usr/share/nginx/html/index.html\n"
+
+
+def _registry_app(bench, target, dedicated=True):
+    marker = name()
+    image = "localhost:18500/" + marker
+    app = _app(bench, _where(bench, target), dockerfile=_page_source(marker), use_build_server=dedicated,
+               docker_registry_image_name=image, docker_registry_image_tag="1")
+    return app, image, marker
+
+
+def _cross_build(bench, remote, builder, target):
+    build = docker if builder == bench.server else _inside
+    run = docker if target == bench.server else _inside
+    app = None
+    try:
+        with _builder(bench, builder):
+            app, image, marker = _registry_app(bench, target)
+            _deployment(bench, app)
+            bench.step = "Check the image on the builder and its contents on the deployment server"
+            check(build("image", "ls", "-q", image), "The build server has no image for this deployment")
+            check(not _app_ids(build, app, stopped=True), "The application was started on the build server")
+            page = run("exec", _one(run, app), "wget", "-qO-", "http://127.0.0.1/")
+            check(page == marker, "The deployment server did not serve the page from this build")
     finally:
-        bench.api("PATCH", route, 201, {"server_role": original})
-        _inside("rm", "-fv", registry)
         if app:
             bench.api("DELETE", app + "?docker_cleanup=false")
             wait(lambda: bench.http.get(app).status_code == 404, "the release of the deployment server", 30)
@@ -283,6 +315,96 @@ def test_PRSS_13(bench, remote):
 def test_PRSS_14(bench, remote):
     """Build on localhost and run the resulting image on the second server."""
     _cross_build(bench, remote, bench.server, remote)
+
+
+def _published_digest(image):
+    repository = image.split("/", 1)[1]
+    accept = ("application/vnd.docker.distribution.manifest.v2+json, "
+              "application/vnd.docker.distribution.manifest.list.v2+json, "
+              "application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json")
+    response = httpx.head(f"http://127.0.0.1:18500/v2/{repository}/manifests/latest",
+                          headers={"Accept": accept}, timeout=5, trust_env=False)
+    digest = response.headers.get("Docker-Content-Digest", "")
+    check(response.status_code == 200 and digest.startswith("sha256:"),
+          "The registry has no manifest digest for the published image")
+    return digest
+
+
+def _serving(engine, app, marker):
+    ids = _app_ids(engine, app)
+    if len(ids) != 1:
+        return None
+    try:
+        value = engine("exec", ids[0], "wget", "-qO-", "http://127.0.0.1/")
+    except subprocess.CalledProcessError:
+        return None
+    return ids[0] if value == marker else None
+
+
+def _next_page(bench, app):
+    marker = name()
+    bench.step = "Save different page content without changing the image name or tag"
+    bench.api("PATCH", app, 200, {"dockerfile": encoded(_page_source(marker))})
+    return marker
+
+
+def _built_release(bench, app, image, marker):
+    _deployment(bench, app)
+    bench.step = "Compare the builder, registry and live application"
+    check(_inside("image", "ls", "-q", image), "The builder lacks the application image")
+    check(not _app_ids(_inside, app, stopped=True), "A workload appeared on the build server")
+    container = wait(lambda: _serving(docker, app, marker), "the new page on localhost", 15)
+    return container, _published_digest(image)
+
+
+def test_PRSS_51(bench, remote):
+    """Rebuild a tag on the second server and replace the cached release on localhost."""
+    with _builder(bench, remote):
+        app, image, first = _registry_app(bench, bench.server)
+        original, digest = _built_release(bench, app, image, first)
+        old_image = docker("inspect", "-f", "{{.Image}}", original)
+        changed = _next_page(bench, app)
+        current, updated = _built_release(bench, app, image, changed)
+        check(digest != updated, "The registry still points at the original manifest")
+        check(original != current and docker("inspect", "-f", "{{.Image}}", current) != old_image,
+              "The deployment host kept the previous image after the tag changed")
+
+
+def test_PRSS_52(bench, remote):
+    """Keep the live release during a failed registry push and deploy the same change after recovery."""
+    with _builder(bench, remote) as registry:
+        app, image, first = _registry_app(bench, bench.server)
+        original, digest = _built_release(bench, app, image, first)
+        changed = _next_page(bench, app)
+        bench.step = "Stop only the registry while the builder and localhost remain reachable"
+        _inside("stop", "-t", "5", registry)
+        check(response_at("http://127.0.0.1:18500/v2/") is None, "The registry still accepts requests")
+        _deployment(bench, app, expected="failed")
+        check(_serving(docker, app, first) == original, "The failed push disturbed the live application")
+        bench.step = "Restart the same registry and retry the failed release"
+        _inside("start", registry)
+        _registry_ready()
+        check(_published_digest(image) == digest, "The failed release changed the published tag")
+        current, updated = _built_release(bench, app, image, changed)
+        check(current != original and updated != digest, "The retry did not publish and deploy a new release")
+
+
+def test_PRSS_53(bench, remote):
+    """Deploy once on the primary and serve the same changed registry image on both servers."""
+    with _registry(bench, bench.server):
+        app, image, first = _registry_app(bench, bench.server, dedicated=False)
+        _deployment(bench, app)
+        wait(lambda: _serving(docker, app, first), "the original release on the primary", 15)
+        original = _published_digest(image)
+        bench.step = "Attach the second host without requesting a separate deployment"
+        bench.api("POST", app + "/destinations", 201, {"destination_uuid": _destination(bench, remote)})
+        changed = _next_page(bench, app)
+        _deployment(bench, app)
+        bench.step = "Verify the new page on both hosts after one deployment request"
+        check(original != _published_digest(image), "The primary did not replace the registry image")
+        wait(lambda: _serving(docker, app, changed) and _serving(_inside, app, changed),
+             "the new page on both Docker hosts", 55)
+        _status(bench, app, "running", 30)
 
 
 def test_PRSS_03(bench, remote):
@@ -583,15 +705,18 @@ def _second_backup(bench, remote):
     return db, marker, path
 
 
-def test_PRSS_20(bench, remote):
-    """Keep a PostgreSQL backup and its test row on the database server."""
-    db, marker, path = _second_backup(bench, remote)
+def _archive_row(db, marker, path):
     try:
         table = docker("exec", BOX, "sh", "-ec",
                        'docker exec -i "$1" pg_restore --data-only --table=probe_data -f - < "$2"', "sh", db, path)
     except subprocess.CalledProcessError:
         raise CheckFailed("The second server backup is missing or unreadable by pg_restore") from None
     check(marker in table.splitlines(), "The backup on the second server does not contain the saved row")
+
+
+def test_PRSS_20(bench, remote):
+    """Keep a PostgreSQL backup and its test row on the database server."""
+    _archive_row(*_second_backup(bench, remote))
 
 
 def test_PRSS_21(bench, remote):
@@ -1573,6 +1698,260 @@ def test_PRSS_49(bench, remote, request):
 def test_PRSS_50(bench, remote, request):
     """Report an application clone volume name conflict and protect the existing files on localhost."""
     _collision(bench, remote, request, migrate=False)
+
+
+def test_PRSS_54(bench, remote):
+    """Stop both application copies and start both with one updated runtime variable."""
+    app, _, primary, other = _both_hosts(bench, remote)
+    _status(bench, app, "running", 30)
+    bench.step = "Stop the whole application through its main API route"
+    bench.api("POST", app + "/stop?docker_cleanup=false", 200, {})
+    wait(lambda: not _app_ids(docker, app) and not _app_ids(_inside, app),
+         "the application to stop on both hosts", 45)
+    _status(bench, app, "exited", 75)
+    marker = name()
+    bench.step = "Update the variable while stopped and start the application once"
+    bench.api("POST", app + "/envs", 201, dict(key="PRSS_START", value=marker, is_runtime=True, is_buildtime=False))
+    deployment = bench.api("POST", app + "/start", 200, {})["deployment_uuid"]
+    _finish(bench, deployment)
+    bench.step = "Read the new runtime variable from both restarted copies"
+    wait(lambda: _app_ids(_inside, app), "the additional server to start automatically", 45)
+    for engine, original in ((docker, primary), (_inside, other)):
+        current = _one(engine, app)
+        check(current != original, "The start reused a container from before the variable change")
+        check(engine("exec", current, "sh", "-c", 'printf %s "$PRSS_START"') == marker,
+              "A server started with a stale runtime variable")
+    _status(bench, app, "running", 30)
+
+
+def test_PRSS_57(bench, remote):
+    """Change the key of a live second server and deploy again without changing localhost."""
+    app, marker = _volume_app(bench, remote, _inside)
+    before = _one(_inside, app)
+    local = _app(bench, _location(bench))
+    _deployment(bench, local)
+    control = _one(docker, local)
+    route = "servers/" + remote
+    original = _server_key(bench, remote)["uuid"]
+    primary_key = _server_key(bench, bench.server)["uuid"]
+    port = bench.api("GET", route)["port"]
+    bench.step = "Authorize a second throwaway public key on the running SSH host"
+    private, public = _key_pair()
+    new_key = bench.api("POST", "security/keys", 201, {"name": name(), "private_key": private})["uuid"]
+    del private
+    subprocess.run(["docker", "exec", "-i", BOX, "sh", "-ec",
+                    "cd /etc/ssh && cat > bench.next && cp bench.pub bench.previous && cat bench.next >> bench.pub"],
+                   input=public, text=True, capture_output=True, check=True, timeout=10)
+    del public
+    try:
+        bench.step = "Select the new key and remove the former public key from the second server"
+        bench.api("PATCH", route, 201, {"private_key_uuid": new_key})
+        check(_server_key(bench, remote)["uuid"] == new_key, "The second server saved the wrong key")
+        docker("exec", BOX, "cp", "/etc/ssh/bench.next", "/etc/ssh/bench.pub")
+        # Use the other listener for a fresh SSH connection, independent of any existing master.
+        bench.api("PATCH", route, 201, {"port": 2222})
+        _validate(bench, remote, True)
+        check(_one(_inside, app) == before, "Selecting a new key interrupted the running application")
+        _deployment(bench, app)
+        bench.step = "Check the redeployed volume and the unchanged primary host"
+        current = _one(_inside, app)
+        check(current != before and _read_file(_inside, current, "/bench-data/value") == marker,
+              "The deployment with the new key did not preserve the mounted data")
+        check(_server_key(bench, bench.server)["uuid"] == primary_key and _one(docker, local) == control,
+              "The second server key change disturbed localhost")
+    finally:
+        step = bench.step
+        docker("exec", BOX, "sh", "-ec", "cd /etc/ssh && cat bench.previous bench.next > bench.pub")
+        bench.api("PATCH", route, 201, {"private_key_uuid": original, "port": port})
+        docker("exec", BOX, "sh", "-ec", "cd /etc/ssh && mv bench.previous bench.pub && rm bench.next")
+        _validate(bench, remote, True)
+        bench.step = step
+
+
+def test_PRSS_58(bench, remote):
+    """Interrupt a running remote PostgreSQL dump and retry the same backup after recovery."""
+    route, db, marker = _second_postgres(bench, remote)
+    _status(bench, route, "running", 55)
+    bench.step = "Hold the fixture table until pg_dump waits for a read lock"
+    # Only this case owns the table. The transaction also expires if the outage never starts.
+    sql = "BEGIN; LOCK TABLE probe_data IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(75); ROLLBACK"
+    _inside("exec", "-d", db, "sh", "-ec",
+            'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -XAtq -v ON_ERROR_STOP=1 '
+            '-U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"', "sh", sql)
+    locks = ("SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid "
+             "WHERE l.relation='probe_data'::regclass AND ")
+    wait(lambda: _pg_query(db, locks + "l.granted AND l.mode='AccessExclusiveLock'") == "1",
+         "the test transaction to acquire its lock", 10)
+    schedule = _schedule(bench, route)
+    bench.step = "Confirm the backup is in progress inside PostgreSQL before disconnecting"
+    wait(lambda: _pg_query(db, locks + "NOT l.granted AND a.application_name='pg_dump'") == "1",
+         "a pg_dump process waiting for the fixture table", 35)
+    [active] = _executions(bench, schedule)
+    check(active["status"] in ("running", "in_progress"), "The active dump has no running execution")
+    partial = _path(active, "databases") if active.get("filename") else None
+    with _outage(bench, remote):
+        bench.step = "Check that localhost stayed available during the backup outage"
+        check(bench.api("GET", f"servers/{bench.server}")["settings"]["is_reachable"],
+              "The backup outage marked localhost unreachable")
+
+    def terminal():
+        return next((row for row in _executions(bench, schedule) if row["uuid"] == active["uuid"]
+                     and row["status"] not in ("running", "in_progress", "queued", "pending")), None)
+
+    bench.step = "Read the interrupted backup result and verify the original row"
+    failed = wait(terminal, "a terminal state for the interrupted PostgreSQL dump", 45)
+    check(failed["status"] == "failed", "The interrupted dump did not report failure")
+    current = _remote_container(bench, _uuid(route), 35)
+    wait(lambda: _inside("inspect", "-f", "{{.State.Health.Status}}", current) == "healthy",
+         "healthy PostgreSQL after the outage", 35)
+    check(_pg_query(current, "SELECT value FROM probe_data") == marker, "The original row did not recover")
+    _status(bench, route, "running", 75)
+    bench.step = "Run the same schedule again and inspect the new archive"
+    bench.api("PATCH", schedule, 200, {"backup_now": True})
+    [retry] = _successful(bench, schedule, previous=(active["uuid"],))
+    path = _path(retry, "databases")
+    check(not _file_exists(path), "The backup retry wrote to localhost")
+    _archive_row(current, marker, path)
+    if partial and partial != path and _old_file(partial):
+        bench.step = "Check whether Coolify still tracks the partial dump on the recovered host"
+        tracked = any(row.get("filename") == partial for row in _executions(bench, schedule))
+        check(tracked, "The retry succeeded but a partial dump remains on the second host without a filename in history")
+
+
+def _disk_usage():
+    return int(docker("exec", BOX, "df", "/", "--output=pcent").splitlines()[-1].strip().rstrip("%"))
+
+
+def test_PRSS_59(bench, remote):
+    """Check remote cleanup disk readings and protect a stopped additional application container."""
+    app, _, primary, other = _both_hosts(bench, remote)
+    bench.step = "Stop only the additional copy and prepare two matching disposable helpers"
+    _inside("stop", "-t", "5", other)
+    item = name()
+    for engine in (docker, _inside):
+        engine("create", "--name", item, "--label", "coolify.managed=true", NGINX)
+    path = f"servers/{remote}/docker-cleanup"
+    local = f"servers/{bench.server}/docker-cleanup/executions"
+    previous = {r["uuid"] for r in bench.api("GET", path + "/executions")}
+    local_ids = {r["uuid"] for r in bench.api("GET", local)}
+    bench.step = "Run only the second server cleanup and compare the disk figures with df"
+    before = _disk_usage()
+    bench.api("POST", path + "/run", 200, dict(delete_unused_volumes=False, delete_unused_networks=False))
+
+    def finished():
+        return next((r for r in bench.api("GET", path + "/executions")
+                     if r["uuid"] not in previous and r.get("finished_at")), None)
+
+    record = wait(finished, "a completed remote cleanup", 70)
+    after = _disk_usage()
+    check(record["status"] == "success", "The remote cleanup failed")
+    check({r["uuid"] for r in bench.api("GET", local)} == local_ids,
+          "The remote cleanup changed the localhost execution list")
+    selector = ("ps", "-aq", "--filter", "name=^/" + item + "$")
+    check(not _inside(*selector) and docker(*selector), "The cleanup did not remove only the remote helper")
+    check(_one(docker, app) == primary and other in _app_ids(_inside, app, stopped=True)
+          and _inside("inspect", "-f", "{{.State.Status}}", other) == "exited",
+          "Cleanup changed the primary or removed the stopped additional application")
+    usage = re.search(r"Disk usage before: (\d+)%, Disk usage after: (\d+)%", record.get("message") or "")
+    check(usage, "The remote cleanup omitted its disk readings")
+    # df rounds to percent and the daemon can write during the two SSH requests.
+    check(abs(int(usage[1]) - before) <= 1 and abs(int(usage[2]) - after) <= 1,
+          f"Remote df reported {before}% then {after}%, cleanup reported {usage[1]}% then {usage[2]}%")
+
+
+def test_PRSS_60(bench, remote):
+    """Keep a second-server PostgreSQL backup only in S3 and read its saved row from the object."""
+    storage, bucket = _valid_storage(bench)
+    bench.step = "Check that the second host can reach the runner's MinIO fixture"
+    try:
+        docker("exec", BOX, "curl", "-fsS", "--max-time", "5", f"http://{S3_ADDRESS}:{S3_PORT}/minio/health/live")
+    except subprocess.CalledProcessError:
+        raise CheckFailed("MinIO is unreachable from the second server before the backup") from None
+    route, db, marker = _second_postgres(bench, remote)
+    _status(bench, route, "running", 55)
+    schedule = _schedule(bench, route, save_s3=True, s3_storage_uuid=storage, disable_local_backup=True)
+    [record] = _successful(bench, schedule)
+    bench.step = "Download the unique bucket object and check both hosts for local copies"
+    path = _path(record, "databases")
+    data = _object(bucket, path)
+    check(data.startswith(b"PGDMP") and int(record["size"]) == len(data), "The S3 dump is incomplete")
+    wait(lambda: not _file_exists(path) and not _old_file(path), "no local dump on either Docker host", 20)
+    check(record.get("s3_uploaded", True) and record.get("local_storage_deleted", True),
+          "Backup history disagrees with the S3 object or the removal of the local dump")
+    bench.step = "Read the PostgreSQL table directly from the downloaded S3 bytes"
+    result = subprocess.run(["docker", "exec", "-i", BOX, "docker", "exec", "-i", db, "pg_restore",
+                             "--data-only", "--table=probe_data", "-f", "-"],
+                            input=data, capture_output=True, timeout=30)
+    check(result.returncode == 0 and marker.encode() in result.stdout.splitlines(),
+          "The object does not contain the row saved on the second server")
+
+
+def _custom_destination(bench, server, engine, network):
+    bench.step = "Create a fresh Docker network destination on the selected host"
+    row = bench.api("POST", f"servers/{server}/destinations", 201, dict(name=name(), network=network))
+    check(row["server_uuid"] == server and row["network"] == network,
+          "The new destination has the wrong server or Docker network")
+    wait(lambda: network in engine("network", "ls", "--format", "{{.Name}}").splitlines(),
+         "the new Docker network on the selected host", 20)
+    return row["uuid"]
+
+
+def _joined(engine, container, network):
+    network_id = engine("network", "inspect", "-f", "{{.Id}}", network)
+    joined = engine("inspect", "-f", "{{range .NetworkSettings.Networks}}{{println .NetworkID}}{{end}}", container)
+    return network_id in joined.splitlines()
+
+
+# Create extra destinations after cases which rely on a single default network.
+def test_PRSS_55(bench, remote):
+    """Deploy to two custom destinations with the same network name on different servers."""
+    network = name()
+    local = _custom_destination(bench, bench.server, docker, network)
+    second = _custom_destination(bench, remote, _inside, network)
+    check(local != second, "Two servers share a destination UUID")
+    app = _app(bench, _location(bench), destination_uuid=local)
+    _deployment(bench, app)
+    primary = _one(docker, app)
+    check(_joined(docker, primary, network), "The primary application missed its custom network")
+    bench.step = "Attach the namesake network on the second host by destination UUID"
+    route = app + "/destinations"
+    bench.api("POST", route, 201, {"destination_uuid": second})
+    _deploy_copy(bench, route + "/" + second)
+    bench.step = "Compare both Docker network IDs and the two destination records"
+    check(_one(docker, app) == primary and _joined(_inside, _one(_inside, app), network),
+          "The additional deployment replaced the primary or missed the second custom network")
+    rows = bench.api("GET", route)
+    actual = {(r["uuid"], r["server_uuid"], r["is_primary"]) for r in rows if r["network"] == network}
+    check(len(rows) == 2 and actual == {(local, bench.server, True), (second, remote, False)},
+          "The destination list confused the two networks of the same name")
+
+
+def test_PRSS_56(bench, remote):
+    """Refuse deleting a network destination attached only as an additional server before deployment."""
+    network = name()
+    second = _custom_destination(bench, remote, _inside, network)
+    app = _app(bench, _location(bench), destination_uuid=_destination(bench, bench.server))
+    _deployment(bench, app)
+    primary = _one(docker, app)
+    bench.step = "Attach the additional destination without deploying a container there"
+    route = app + "/destinations"
+    bench.api("POST", route, 201, {"destination_uuid": second})
+
+    def attached():
+        return any(row["uuid"] == second and not row["is_primary"] and row["server_uuid"] == remote
+                   for row in bench.api("GET", route))
+
+    check(attached() and not _app_ids(_inside, app, stopped=True), "Expected an attached, idle destination")
+    bench.step = "Delete the destination itself while the application still references it"
+    response = bench.http.delete("destinations/" + second)
+    bench.step = "Check the destination record, application link and Docker network after deletion was requested"
+    present = any(r["uuid"] == second for r in bench.api("GET", f"servers/{remote}/destinations"))
+    linked = attached()
+    exists = network in _inside("network", "ls", "--format", "{{.Name}}").splitlines()
+    check(_one(docker, app) == primary, "The destination deletion disturbed the primary container")
+    check(response.status_code == 409 and present and linked and exists,
+          f"Expected HTTP 409. Got HTTP {response.status_code}. Destination present={present}, "
+          f"additional link present={linked}, Docker network present={exists}")
 
 
 # The deletion cases must follow the cases that need the original server.
