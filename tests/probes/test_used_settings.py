@@ -122,7 +122,7 @@ def test_PRPF_65(bench):
     # bootstrap/helpers/docker.php:336-339 and app/Jobs/ScheduledTaskJob.php:207-214 match by UUID.
     prefix = name()
     compose = f"services:\n  web:\n    image: {NGINX}\n  worker:\n    image: {NGINX}\n"
-    with repository(bench, {COMPOSE: compose}) as (url, _):
+    with repository(bench, {COMPOSE: compose}) as url:
         app = register(bench, SimpleNamespace(url=url))
         route = "applications/" + app
         _save(bench, route, custom_container_name_prefix=prefix)
@@ -176,7 +176,7 @@ def test_PRPF_68(bench):
     # Go: backend/handlers/api/applications/fields.go:30 accepts the field; internal/deploy/compose.go:68-91 uses Compose.
     # PHP: ApplicationsController.php:4090 accepts the field; ApplicationDeploymentJob.php:1021-1035 uses Compose.
     compose = f"services:\n  web:\n    image: {NGINX}\n    mem_limit: 96m\n"
-    with repository(bench, {COMPOSE: compose}) as (url, _):
+    with repository(bench, {COMPOSE: compose}) as url:
         app = register(bench, SimpleNamespace(url=url))
         route = "applications/" + app
         bench.step = "Set an application memory limit through the API"
