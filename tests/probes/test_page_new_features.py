@@ -1139,7 +1139,52 @@ def test_PRFP_25(bench, page):
              "the task dialog and row to disappear", 12)
 
 
-def test_PRFP_26(bench, page):
+def observe_volume_confirmation(page, dialog):
+    shown_text = shown(dialog.locator('input[aria-label="Text to type"]').filter(visible=True),
+                       "the displayed volume name at confirmation step 2")
+    expected = shown_text.input_value()
+    text = shown(editable_confirmation(dialog), "the editable volume name at confirmation step 2")
+    check(re.fullmatch(r"[a-zA-Z0-9_.-]+", expected), "The displayed confirmation is outside the fixture name format")
+    requests = []
+
+    def observe(request):
+        if request.method == "POST" and "/livewire/" in urlsplit(request.url).path:
+            requests.append(1)
+
+    def snapshot(at):
+        if not text.count():
+            return f"{at} editable field absent, Livewire requests {len(requests)}"
+        active = text.evaluate("""input => {
+            const current = document.activeElement;
+            return current === input ? 'editable confirmation' : (current?.tagName ?? 'none');
+        }""")
+        typed = text.input_value()
+        val = repr(typed) if re.fullmatch(r"[a-zA-Z0-9_.-]*", typed) else "[outside fixture format]"
+        return f"{at} focus {active}, value {val}, length {len(typed)}, Livewire requests {len(requests)}"
+
+    observations = []
+    page.on("request", observe)
+    try:
+        for mode in ("fill", "keys"):
+            requests.clear()
+            samples = [snapshot("initial")]
+            text.fill("")
+            text.focus()
+            samples.append(snapshot("before"))
+            if mode == "fill":
+                text.fill(expected)
+            else:
+                text.press_sequentially(expected, delay=20)
+            for delay, at in ((100, "100 ms"), (900, "1 s"), (2000, "3 s")):
+                page.wait_for_timeout(delay)
+                samples.append(snapshot(at))
+            observations.append(mode + ": " + "; ".join(samples))
+    finally:
+        page.remove_listener("request", observe)
+    return " | ".join(observations)
+
+
+def test_PRFP_26(bench, page, capsys):
     """Return to the application's backup list after deleting a volume backup schedule."""
     with resource(bench, "applications/dockerimage", **app_settings()) as (route, path):
         storages = route + "/storages"
@@ -1157,7 +1202,14 @@ def test_PRFP_26(bench, page):
             next_step = dialog.get_by_role("button", name="Continue", exact=True).filter(visible=True)
             if next_step.count() and not editable_confirmation(dialog).count():
                 next_step.first.click()
-            comparison = reply_to_confirmation(page, dialog, storage["name"])
+            if bench.php:
+                bench.step = "Measure focus and field values after filling and typing the volume name"
+                timing = observe_volume_confirmation(page, dialog)
+                with capsys.disabled():
+                    print("PRFP-26 " + timing)
+                comparison = timing + ". " + confirmation_state(dialog)
+            else:
+                comparison = reply_to_confirmation(page, dialog, storage["name"])
             action = dialog.get_by_role("button", name=re.compile(r"^(Continue|Confirm)$")).filter(visible=True)
             submit = shown(action, "the schedule confirmation button")
             try:
@@ -1310,7 +1362,7 @@ def test_PRFP_32(bench, page):
             bench.api("PATCH", route, 200, {setting: original})
 
 
-def test_PRFP_33(bench, page):
+def test_PRFP_33(bench, page, capsys):
     """Create and remove a trusted publisher using preset issuer settings."""
     label = name()
     path = "/security/api-tokens"
@@ -1322,21 +1374,62 @@ def test_PRFP_33(bench, page):
     field(page, "Audience", dialog).fill("bench-ci")
     field(page, "Subject", dialog).fill("repo:fixture/bench:ref:refs/heads/main")
     field(page, "Token lifetime (minutes)", dialog).fill("20")
-    button(dialog, "Create publisher").click()
-    bench.step = "Find the publisher and token lifetime in the list"
-    heading = shown(page.get_by_text(label, exact=True).filter(visible=True), "the new publisher row")
+    bench.step = "Submit the publisher form and capture the create response"
+    with page.expect_response(lambda reply: reply.request.method == "POST"
+                              and ("/livewire/" in urlsplit(reply.url).path
+                                   or urlsplit(reply.url).path.endswith("/security/api-tokens/publishers")),
+                              timeout=12000) as pending:
+        button(dialog, "Create publisher").click()
+    answer = pending.value
+    response_toast = "none in recognized response format"
+    response_result = "no failure flag or field errors"
+    if not bench.php:
+        try:
+            data = answer.json()
+        except ValueError:
+            response_result = "response was not JSON"
+            data = {}
+        if isinstance(data, dict):
+            payload = data.get("toast")
+            if isinstance(payload, dict):
+                response_toast = ("Trusted publisher created." if "Trusted publisher created." in str(payload)
+                                  else "error toast" if payload.get("type") == "error" else "other toast")
+            if data.get("failed"):
+                response_result = "failure flag"
+            if isinstance(data.get("errors"), dict):
+                allowed = {"description", "issuerPreset", "customIssuer", "audience", "subject",
+                           "claims", "tokenTtlMinutes", "permissions", "scopeMode", "selectedScopes"}
+                fields = sorted(allowed & data["errors"].keys())
+                response_result = "field errors: " + (", ".join(fields) or "other fields")
+    page.wait_for_timeout(1100)
+    toast = observed_toast(page, ("Trusted publisher created.",))
+    dialog_state = "visible" if dialog.is_visible() else "closed"
+    heading = page.get_by_text(label, exact=True).filter(visible=True)
+    bench.step = "Check whether the publisher list refreshes after creation"
     try:
+        heading.first.wait_for(state="visible", timeout=9000)
+        immediate = True
+    except BrowserTimeout:
+        immediate = False
+
+    opened(page, path)
+    after_reload = heading.count() > 0
+    report = (f"Create HTTP {answer.status}, response {response_result}, response toast {response_toast}, "
+              f"visible toast {toast}, dialog {dialog_state}, row before reload {'present' if immediate else 'absent'}, "
+              f"row after reload {'present' if after_reload else 'absent'}")
+    with capsys.disabled():
+        print("PRFP-33 " + report)
+    try:
+        check(immediate and after_reload, report)
         row = heading.locator("xpath=../..")
         shown(row.get_by_text(re.compile("Tokens live 20 min")), "the saved token lifetime")
-        opened(page, path)
-        shown(page.get_by_text(label, exact=True).filter(visible=True), "the publisher after reload")
     finally:
         bench.step = "Remove the fixture publisher from the list"
-        row = page.get_by_text(label, exact=True).filter(visible=True).locator("xpath=../..")
-        button(row, "Delete").click()
-        confirm_named_delete(page, "Delete trusted publisher?", "Delete publisher", label)
-        wait(lambda: not page.get_by_text(label, exact=True).filter(visible=True).count(),
-             "the removed publisher row", 12)
+        if after_reload:
+            row = heading.locator("xpath=../..")
+            button(row, "Delete").click()
+            confirm_named_delete(page, "Delete trusted publisher?", "Delete publisher", label)
+            wait(lambda: not heading.count(), "the removed publisher row", 12)
 
 
 def test_PRFP_34(bench, page):
@@ -1418,7 +1511,12 @@ def test_PRFP_38(bench, page):
     opened(page, f"/server/{uuid}/security/patches")
     trigger = page.get_by_role("button", name="Show update log", exact=True).filter(visible=True)
     if not trigger.count():
-        pytest.skip("The disposable server has no supported patch check result")
+        bench.step = "Run a package metadata check to identify the runner's package manager"
+        button(page, "Check for updates").click()
+        try:
+            trigger.first.wait_for(state="visible", timeout=45000)
+        except BrowserTimeout:
+            pytest.skip("The runner did not report an apt or dnf patch check result within 45 seconds")
     bench.step = "Read the automatic update timer and reload its log"
     trigger.click()
     timer = page.locator("pre").filter(has_text=re.compile(r"== Timers? ==")).filter(visible=True)
