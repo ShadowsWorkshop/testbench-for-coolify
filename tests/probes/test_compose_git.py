@@ -836,6 +836,7 @@ from pathlib import Path
 import time
 
 gate = Path("/gate")
+delay = float((gate / "delay").read_text())
 class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         if self.path.split("?", 1)[0].endswith("/info/refs"):
@@ -844,7 +845,7 @@ class Handler(SimpleHTTPRequestHandler):
             except FileExistsError:
                 pass
             else:
-                end = time.monotonic() + 28
+                end = time.monotonic() + delay
                 while time.monotonic() < end and not (gate / "release").exists():
                     time.sleep(0.05)
         return super().do_GET()
@@ -854,10 +855,11 @@ ThreadingHTTPServer(("", 8080), lambda *args: Handler(*args, directory="/repos")
 
 
 @contextmanager
-def _hold_first_git_request(bench, repo, git_http, tmp_path):
+def _hold_first_git_request(bench, repo, git_http, tmp_path, *, delay=28):
     directory, origin = git_http
     gate = tmp_path / "git-gate"
     gate.mkdir()
+    (gate / "delay").write_text(str(delay), encoding="utf-8")
     server = name()
     gateway = origin.split("://", 1)[1].rsplit(":", 1)[0]
     bench.step = "Start the fixture that can pause the first Git read"
@@ -960,8 +962,8 @@ def _delayed_stack(marker, extra=""):
 {extra}""", image=False)
 
 
-def _delay_dockerfile():
-    return (f'FROM {IMAGE}\nRUN echo PRCQ_BUILD_GATE {name()} && sleep 12\n'
+def _delay_dockerfile(delay=12):
+    return (f'FROM {IMAGE}\nRUN echo PRCQ_BUILD_GATE {name()} && sleep {delay}\n'
             'CMD ["sleep", "3600"]\n')
 
 
@@ -1110,3 +1112,81 @@ def test_PRCQ_42(bench, git_http, tmp_path):
         return not status.startswith("running") and not _parts(app, "web")
 
     wait(stopped, "the application to remain stopped after the deployment ends", 12)
+
+
+def _write_dockerfile(bench, route):
+    bench.api("PATCH", route, 200, {
+        "build_pack": "dockerfile", "ports_exposes": "8080", "health_check_enabled": False})
+
+
+def _dockerfile_runner(marker):
+    return (f"FROM {IMAGE}\nRUN echo {marker} > /build-pack-marker\n"
+            'CMD ["sleep", "3600"]\n')
+
+
+def test_PRCQ_44(bench, git_http, tmp_path):
+    """Keep Dockerfile domains and managed files usable after a five-second Compose read."""
+    target = "/prcq-managed.txt"
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: "services:\n" + web(f"    volumes: [./retired-bind.txt:{target}:ro]\n"),
+        "Dockerfile": _dockerfile_runner("dockerfile-after-loader"),
+    })
+    with _hold_first_git_request(bench, repo, git_http, tmp_path, delay=5) as gate:
+        app = register(bench, repo)
+        route = f"applications/{app}"
+        _loader_wait(bench, gate)
+        _write_dockerfile(bench, route)
+        stale = _old_compose_returned(bench, app, "retired-bind.txt")
+        domain = f"https://{name()}.invalid"
+        bench.api("PATCH", route, 200, {"domains": domain})
+        storage = _mount(bench, app, target, content="dockerfile-storage")
+        _deploy(bench, app, timeout=38)
+        container = _live_application(bench, app)
+        bench.step = "Compare Dockerfile output, saved domain and managed file after the loader"
+        saved = bench.api("GET", route)
+        files = bench.api("GET", route + "/storages")["file_storages"]
+        row = next((entry for entry in files if entry["uuid"] == storage), {})
+        marker = run_in(container, "cat", "/build-pack-marker")
+        mount = next((entry for entry in container["Mounts"] if entry["Destination"] == target), {})
+        has_file = bool(mount) and _matches(container, target, "dockerfile-storage")
+        check(marker == "dockerfile-after-loader" and saved["build_pack"] == "dockerfile",
+              f"The deployment did not use Dockerfile. Retired Compose returned: {stale}")
+        check(saved.get("fqdn") == domain,
+              f"The configured Dockerfile domain was lost. Retired Compose returned: {stale}")
+        check(row.get("content") == "dockerfile-storage" and has_file and mount.get("RW"),
+              f"The managed file lost its contents or write access. Retired Compose returned: {stale}")
+        check(not stale, "The application API returned retired Compose YAML. Dockerfile, domain and storage checks passed")
+
+
+def test_PRCQ_45(bench, git_http, tmp_path):
+    """Deploy Dockerfile after a retired raw Compose build writes its old YAML back."""
+    old = "services:\n" + web("    build: .\n", service="retired-web", image=False)
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: old,
+        "Dockerfile": _delay_dockerfile(5),
+        "Dockerfile.next": _dockerfile_runner("dockerfile-after-raw"),
+    })
+    app = register(bench, repo, is_raw_compose_deployment_enabled=True, instant_deploy=True)
+    route = f"applications/{app}"
+
+    def first():
+        return next((row["deployment_uuid"] for row in _history(bench, route)), None)
+
+    deployment = wait(first, "the initial raw deployment", 10)
+    _wait_for_build(bench, deployment)
+    bench.step = "Save Dockerfile settings during the old five-second build"
+    bench.api("PATCH", route, 200, {
+        "build_pack": "dockerfile", "dockerfile_location": "/Dockerfile.next",
+        "ports_exposes": "8080", "health_check_enabled": False})
+    _check_finished(bench, deployment)
+    before = bench.api("GET", route)
+    stale = "retired-web" in (before.get("docker_compose_raw") or "")
+    check(_parts(app, "retired-web"), "The first deployment did not start the fixture's old service")
+    bench.step = "Deploy again without any settings change"
+    _deploy(bench, app, timeout=38)
+    check(not _parts(app, "retired-web"),
+          f"The next deployment left the retired service running. Retired Compose returned: {stale}")
+    marker = run_in(_live_application(bench, app), "cat", "/build-pack-marker")
+    check(marker == "dockerfile-after-raw",
+          f"The next deployment did not run the newly selected Dockerfile. Retired Compose returned: {stale}")
+    check(not stale, "The application API returned retired Compose YAML. The next deployment ran only Dockerfile")
