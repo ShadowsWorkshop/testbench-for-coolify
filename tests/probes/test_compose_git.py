@@ -1,9 +1,10 @@
 """Exercise Compose applications from a local Git repository on the runner."""
 import json
+from contextlib import suppress
 
 import httpx
 
-from ..bench import check, name, wait
+from ..bench import CheckFailed, check, name, wait
 from ..deployment import queue
 from ..running import inspect, proxy
 from .test_compose_apps import (
@@ -41,6 +42,20 @@ def _parts(app, service, *, all_states=False):
                          "--filter", f"name={app}",
                          "--filter", f"label=com.docker.compose.service={service}").splitlines()
     return [row for container in ids if (row := inspect(container)) is not None]
+
+
+def _docker_reference(bench, repo, assertion, *, build=False):
+    bench.step = "Check the same Git Compose file with Docker Compose directly"
+    command = ("compose", "--project-name", name(), "--project-directory", str(repo.checkout),
+               "--file", str(repo.checkout / COMPOSE))
+    build_flags = ("--build",) if build else ()
+    try:
+        docker_checked("Direct Docker Compose did not meet the fixture assertion", *command,
+                       "run", "--rm", "--no-deps", "-T", *build_flags, "web", "sh", "-ec", assertion)
+    finally:
+        with suppress(CheckFailed):
+            docker_checked("Could not remove the direct Compose fixture", *command,
+                           "down", "--volumes", "--rmi", "local")
 
 
 def test_PRCQ_01(bench, git_http, tmp_path):
@@ -92,6 +107,7 @@ ARG PRCQ_PHASE
 RUN printf '%s' "$PRCQ_PHASE" >/phase
 """,
     })
+    _docker_reference(bench, repo, 'test "$(cat /phase)" = build && test "$PRCQ_PHASE" = runtime', build=True)
     app = register(bench, repo)
     _deploy(bench, app)
     container = part(bench, app)
@@ -190,10 +206,13 @@ def test_PRCQ_08(bench, git_http, tmp_path):
 """),
         "data/marker.txt": "tracked-bind\n",
     })
-    app = register(bench, repo)
+    _docker_reference(bench, repo, 'test "$(cat /marker.txt)" = tracked-bind')
+    app = register(bench, repo, is_preserve_repository_enabled=True)
     _deploy(bench, app)
     container = part(bench, app)
     bench.step = "Read the tracked bind file and check its mount mode"
+    check(run_in(container, "sh", "-c", "if test -f /marker.txt; then echo file; fi") == "file",
+          "The tracked bind source was not mounted as a regular file")
     check(run_in(container, "cat", "/marker.txt") == "tracked-bind", "The bind mount did not read the tracked file")
     check(any(row["Destination"] == "/marker.txt" and row["Type"] == "bind" and not row["RW"]
               for row in container["Mounts"]), "Docker did not mount the tracked file read-only")
@@ -206,7 +225,8 @@ def test_PRCQ_09(bench, git_http, tmp_path):
         "secrets:\n  sample:\n    file: ./sample.txt\n",
         "sample.txt": "fixture-runtime\n",
     })
-    app = register(bench, repo)
+    _docker_reference(bench, repo, 'test "$(cat /run/secrets/sample)" = fixture-runtime')
+    app = register(bench, repo, is_preserve_repository_enabled=True)
     _deploy(bench, app)
     target, other = part(bench, app), part(bench, app, "other")
     bench.step = "Check which containers can read the tracked runtime secret"
