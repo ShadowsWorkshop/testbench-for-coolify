@@ -1,6 +1,7 @@
 """Check environment canvas gestures and link labels against the saved diagram."""
 
 import os
+import re
 from contextlib import contextmanager
 from urllib.parse import urlsplit
 
@@ -29,29 +30,57 @@ def canvas_fixture(bench, page, *, database=False):
         try:
             screen = path + "/canvas"
             graph_path = f"/canvas/api/projects/{project}/environments/{environment}/canvas"
-            page.set_viewport_size({"width": 1440, "height": 900})
-            try:
-                response = page.goto(screen, timeout=12000)
-            except BrowserTimeout:
-                raise CheckFailed("The environment canvas did not open within 12 seconds") from None
-            check(response is not None, "The environment canvas returned no page response")
             sqlite = not bench.php and os.environ.get("DATABASE") == "sqlite"
-            if sqlite and response.status == 500:
-                pytest.skip("Known draft 90 blocks the Go/SQLite canvas page with HTTP 500")
-            check(response.status == 200, f"The canvas page returned HTTP {response.status}")
-            check(urlsplit(page.url).path == screen, "The environment canvas redirected to another page")
+            page.set_viewport_size({"width": 1440, "height": 900})
+
+            def is_graph(reply):
+                return reply.request.method == "GET" and urlsplit(reply.url).path == graph_path
+
+            try:
+                with page.expect_response(is_graph, timeout=12000) as initial:
+                    try:
+                        response = page.goto(screen, timeout=12000)
+                    except BrowserTimeout:
+                        raise CheckFailed("The environment canvas did not open within 12 seconds") from None
+                    check(response is not None, "The environment canvas returned no page response")
+                    if sqlite and response.status == 500:
+                        pytest.skip("Known draft 90 blocks the Go/SQLite canvas page with HTTP 500")
+                    check(response.status == 200, f"The canvas page returned HTTP {response.status}")
+                    check(urlsplit(page.url).path == screen, "The environment canvas redirected to another page")
+            except BrowserTimeout:
+                raise CheckFailed("The canvas page did not receive a graph response within 12 seconds") from None
+
+            def read_graph(reply):
+                if sqlite and reply.status == 500:
+                    pytest.skip("Known draft 90 blocks the Go/SQLite canvas graph with HTTP 500")
+                if reply.status != 200:
+                    try:
+                        body = reply.json()
+                    except ValueError:
+                        body = {}
+                    fields = []
+                    if isinstance(body, dict):
+                        errors = body.get("errors")
+                        if isinstance(errors, dict):
+                            fields = sorted(key for key in errors if re.fullmatch(r"[A-Za-z_][\w.-]*", key))
+                        if body.get("message") == "Missing canvas team.":
+                            fields.append("X-Canvas-Team")
+                    details = ", ".join(fields) or "none reported"
+                    raise CheckFailed(f"The canvas graph returned HTTP {reply.status}. Rejected fields: {details}")
+                return reply.json()
+
+            initial_reply = initial.value
+            initial_nodes = {node["id"] for node in read_graph(initial_reply)["nodes"]}
+            headers = {key: value for key, value in initial_reply.request.headers.items()
+                       if key in {"accept", "x-requested-with", "x-canvas-team", "x-csrf-token"}}
 
             def graph():
                 try:
-                    reply = page.request.get(graph_path, timeout=5000)
+                    reply = page.request.get(graph_path, headers=headers, timeout=5000)
                 except BrowserTimeout:
                     raise CheckFailed("The canvas graph did not answer within 5 seconds") from None
-                if sqlite and reply.status == 500:
-                    pytest.skip("Known draft 90 blocks the Go/SQLite canvas graph with HTTP 500")
-                check(reply.status == 200, f"The canvas graph returned HTTP {reply.status}")
-                return reply.json()
+                return read_graph(reply)
 
-            initial_nodes = {node["id"] for node in graph()["nodes"]}
             check(app_id in initial_nodes and (db_id is None or db_id in initial_nodes),
                   "The canvas graph is missing a fixture resource")
             for resource_id in (app_id, db_id):
