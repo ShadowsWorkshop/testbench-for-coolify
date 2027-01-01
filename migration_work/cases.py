@@ -1,4 +1,5 @@
 """Cases use real jobs. The only queue control is a PHP Horizon pause before dispatch."""
+import hashlib
 import json
 import re
 import subprocess
@@ -297,7 +298,7 @@ def import_status(bench, endpoint, r, *, settling):
     status = row["status"]
     r.state("import-api", status)
     r.count("terminal", status in terminal)
-    r.finished_at(row.get("finished_at"))
+    r.timestamp("finished_at", row.get("finished_at"))
     code = row.get("exit_code")
     if type(code) is int and 0 <= code <= 255:
         r.count("exit_code", code)
@@ -765,6 +766,69 @@ def stopped_backup(bench, s, phase, r):
         stop_app(bench, s)
 
 
+def schedule_state(s, r, phase, kind, resource):
+    # A successful job removes its delivery. The schedule row stays. Its PostgreSQL
+    # version changes if a scheduler writes it again, even for the same due minute.
+    table = "servers" if kind == "docker-cleanup" else "scheduled_tasks"
+    job = identifier(next(iter(s.ids)))
+    sql = f"""
+        SELECT st.xmin::text, to_char(st.last_scheduled_for AT TIME ZONE 'UTC',
+                                      'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+               coalesce(d.status, 'missing'),
+               CASE WHEN d.claim_token = '{job}' THEN 'php' WHEN d.claim_token IS NULL THEN 'none'
+                    ELSE 'other' END,
+               (SELECT count(*) FROM failed_jobs WHERE uuid = '{job}')
+          FROM scheduled_job_states st
+          JOIN {table} t ON st.schedule_key = '{kind}:' || t.id::text
+          LEFT JOIN scheduled_job_deliveries d ON d.schedule_key = st.schedule_key
+                    AND d.scheduled_for = st.last_scheduled_for
+         WHERE t.uuid = '{identifier(resource)}'
+    """
+    row = docker("exec", "coolify-db", "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
+                 "-U", "coolify", "-d", "coolify", "-c", sql)
+    if not row and phase != "PHP":
+        r.expect(False, "schedule-state-missing")
+        return
+    check(row, "No scheduled time for the queued job")
+    version, due, status, owner, failed = row.split("|")
+    r.timestamp("scheduled_for", due)
+    r.state("delivery", status)
+    r.count("queued-job-failed", failed)
+    if status == "claimed" or status == "failed":
+        r.count("claimed-by-php-job", owner == "php")
+    if phase == "PHP":
+        s.version, s.due = version, due
+        check(status == "enqueued", "Expected one queued delivery")
+    else:
+        r.count("schedule-row-changed", version != s.version)
+        r.expect(due == s.due, "different-due-minute")
+    if phase == "Go":
+        name = "DockerCleanupJob" if kind == "docker-cleanup" else "ScheduledTaskJob"
+        logs = docker("logs", "coolify", logs=True)
+        r.count("worker-retries", logs.count("live: " + name + " failed attempt "))
+        r.count("worker-failures", len(re.findall(r"live: " + name + r" failed(?:$|:)", logs, re.M)))
+
+
+def show_records(s, r, rows, *, cleanup=False):
+    # Keep record numbers stable across the switch. Never print UUIDs or messages.
+    for row in reversed(rows):
+        r.count("record", s.numbers.setdefault(row["uuid"], len(s.numbers) + 1))
+        r.state("status", row.get("status"))
+        # Cleanup history has created_at only. The worker creates it when it starts.
+        r.timestamp("started_at", row.get("created_at" if cleanup else "started_at"))
+        r.timestamp("finished_at", row.get("finished_at"))
+        if cleanup:
+            message = row.get("message") or ""
+            kinds = (("Forced Docker cleanup job executed successfully", "forced"),
+                     ("Manual Docker cleanup job executed successfully", "manual"),
+                     ("No cleanup needed", "not-needed"),
+                     ("Skipped: the queued job did not start", "missed"),
+                     ("Docker cleanup was interrupted", "interrupted"),
+                     ("Server is not functional", "server-unavailable"))
+            label = next((label for prefix, label in kinds if message.startswith(prefix)), "other")
+            r.notes.append("result=" + label)
+
+
 def cleanup_records(bench, s):
     return [row for row in bench.api("GET", s.route + "/executions") if row["uuid"] not in s.before]
 
@@ -802,31 +866,122 @@ def scheduled_cleanup(bench, s, phase, r):
         php(r'(new \App\Jobs\ScheduledJobManager("docker-cleanups"))->handle();')
         s.ids = capture("DockerCleanupJob")
         check(not cleanup_records(bench, s) and upkeep._exists("network", s.network), "Cleanup already ran")
-        s.seen = set()
+        s.numbers, s.seen = {}, {}
+        schedule_state(s, r, phase, "docker-cleanup", bench.server)
         r.notes.append("queued=1 unused-network=1 unused-volume=1")
         return
 
     r.step = "check scheduled cleanup"
     if phase == "Go":
         drained(r, "DockerCleanupJob", s.ids)
-        wait(lambda: any(row.get("finished_at") for row in cleanup_records(bench, s)), "scheduled cleanup", 50)
-    saved = bench.api("GET", s.route)
-    r.expect(all(saved.get(k) == v for k, v in s.options.items()), "changed-cleanup-options")
+        end = time.monotonic() + 50
+        while time.monotonic() < end:
+            rows = cleanup_records(bench, s)
+            if rows and all(row.get("finished_at") for row in rows):
+                break
+            time.sleep(1)
     rows = cleanup_records(bench, s)
     r.count("before-retry", len(rows))
-    r.expect(len(rows) == (1 if phase == "Go" else 2), "missing-or-repeated-cleanup")
-    r.expect(s.seen <= {row["uuid"] for row in rows}, "missing-cleanup-history")
+    show_records(s, r, rows, cleanup=True)
+    schedule_state(s, r, phase, "docker-cleanup", bench.server)
+    saved = bench.api("GET", s.route)
+    r.expect(all(saved.get(k) == v for k, v in s.options.items()), "changed-cleanup-options")
+    before = {row["uuid"]: row["status"] for row in rows}
+    if phase == "Go":
+        r.count("successful-cleanups", sum(status == "success" for status in before.values()))
+        r.expect(len(rows) == 1, "unexpected-cleanup-count")
+        r.expect(all(row["status"] == "success" and row.get("finished_at") for row in rows), "cleanup-incomplete")
+    else:
+        # Check only what changed during the return.
+        r.expect(before == s.seen, "history-changed-on-return")
     cleanup_data(s, r)
     r.step = "run cleanup again"
     s.network = name()
     docker("network", "create", s.network)
-    upkeep._cleanup(bench, s.route)
+    try:
+        upkeep._cleanup(bench, s.route)
+    finally:
+        final = cleanup_records(bench, s)
+        s.seen = {row["uuid"]: row["status"] for row in final}
+        r.count("after-retry", len(final))
+        show_records(s, r, [row for row in final if before.get(row["uuid"]) != row["status"]], cleanup=True)
+    r.expect(len(final) == len(rows) + 1 and before.items() <= s.seen.items(), "retry-history")
     cleanup_data(s, r)
-    final = cleanup_records(bench, s)
-    s.seen = {row["uuid"] for row in final}
-    r.count("after-retry", len(final))
-    r.expect(len(final) == len(rows) + 1 and {row["uuid"] for row in rows} <= s.seen, "retry-history")
-    r.expect(all(row["status"] == "success" and row.get("finished_at") for row in final), "cleanup-incomplete")
+
+
+def imported_task_record(ids):
+    # Go keeps the PHP job ID and derives the execution ID in jobs/backups/backups.go.
+    digest = hashlib.sha256(("execution:" + next(iter(ids))).encode()).digest()
+    number = int.from_bytes(digest, "big")
+    text = ""
+    for _ in range(24):
+        number, digit = divmod(number, 36)
+        text = "0123456789abcdefghijklmnopqrstuvwxyz"[digit] + text
+    return text
+
+
+def scheduled_once(bench, s, phase, r):
+    """MW-14. Upgrade with an hourly task waiting and count actual writes in the service."""
+    if phase == "PHP":
+        r.step = "queue hourly service task"
+        web(bench, s)
+        pause()
+        path = s.route + "/scheduled-tasks"
+        task = bench.api("POST", path, 201, {
+            "name": name(), "enabled": True, "container": "web",
+            "frequency": f"{time.gmtime().tm_min} * * * *",
+            "command": "echo entry >> /tmp/hourly",
+        })
+        s.task = path + "/" + task["uuid"]
+        php(r'(new \App\Jobs\ScheduledJobManager("tasks"))->handle();')
+        s.ids = capture("ScheduledTaskJob")
+        s.numbers = {}
+        s.seen, s.writes = set(), []
+        schedule_state(s, r, phase, "scheduled-task", task["uuid"])
+        check(not parts._executions(bench, s.task) and not marks(s, "hourly"), "Task already ran")
+        r.notes.append("queued=1 writes=0")
+        return
+
+    r.step = "check the same hourly task again"
+    if phase == "Go":
+        drained(r, "ScheduledTaskJob", s.ids)
+        end = time.monotonic() + 40
+        while time.monotonic() < end:
+            if any(row.get("finished_at") for row in parts._executions(bench, s.task) or []):
+                break
+            time.sleep(1)
+        # Use the normal scheduler while the same due minute is still in its catch-up window.
+        docker("exec", "coolify", "coolify", "scheduled:dispatch", "--type=tasks")
+    else:
+        php(r'(new \App\Jobs\ScheduledJobManager("tasks"))->handle();')
+    time.sleep(5)
+    rows = parts._executions(bench, s.task) or []
+    before = {row["uuid"] for row in rows}
+    writes = marks(s, "hourly")
+    r.count("before-retry", len(rows))
+    r.count("writes", len(writes))
+    show_records(s, r, rows)
+    schedule_state(s, r, phase, "scheduled-task", s.task.split("/")[-1])
+    if phase == "Go":
+        r.count("matches-php-job", imported_task_record(s.ids) in before)
+        r.expect(len(rows) == 1, "unexpected-task-count")
+        r.expect(writes == ["entry"], "expected-one-write")
+    else:
+        r.expect(before == s.seen and writes == s.writes, "task-changed-on-return")
+    r.expect(all(row["status"] == "success" and row.get("finished_at") for row in rows), "task-incomplete")
+
+    r.step = "run the hourly task manually"
+    try:
+        parts._execute(bench, s.task, "success")
+    finally:
+        final = parts._executions(bench, s.task) or []
+        s.seen = {row["uuid"] for row in final}
+        s.writes = marks(s, "hourly")
+        r.count("after-retry", len(final))
+        r.count("writes-after", len(s.writes))
+        show_records(s, r, [row for row in final if row["uuid"] not in before])
+    r.expect(before <= s.seen and len(final) == len(rows) + 1, "retry-history")
+    r.expect(s.writes == writes + ["entry"], "expected-one-manual-write")
 
 
 CASES = {
@@ -834,5 +989,5 @@ CASES = {
     "MW-04": interrupted_backup, "MW-05": interrupted_import, "MW-06": clone,
     "MW-07": deletion, "MW-08": encrypted_storage, "MW-09": legacy_names,
     "MW-10": interrupted_volume, "MW-11": preview_update, "MW-12": stopped_backup,
-    "MW-13": scheduled_cleanup,
+    "MW-13": scheduled_cleanup, "MW-14": scheduled_once,
 }

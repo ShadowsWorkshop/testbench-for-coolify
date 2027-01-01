@@ -1,4 +1,4 @@
-"""One disposable installation per job. Only fixed labels, counts and states leave the runner."""
+"""One disposable installation per job. Only fixed labels, counts, states and dates leave the runner."""
 import os
 import re
 import signal
@@ -32,19 +32,19 @@ class Report:
         self.notes.append(f"{key}={int(number)}")
 
     def state(self, key, value):
-        known = {"queued", "pending", "running", "in_progress", "in progress", "success",
+        known = {"queued", "pending", "enqueued", "claimed", "running", "in_progress", "in progress", "success",
                  "finished", "failed", "skipped", "cancelled", "canceled", "missing",
                  "error", "killed", "closed", "waiting_for_approval"}
         self.notes.append(key + "=" + (value if value in known else "other"))
 
-    def finished_at(self, value):
+    def timestamp(self, key, value):
         if value is None:
-            self.notes.append("finished_at=null")
+            self.notes.append(key + "=null")
         elif isinstance(value, str) and re.fullmatch(
-                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z", value):
-            self.notes.append("finished_at=" + value)
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|\+00:00)?", value):
+            self.notes.append(key + "=" + value.replace(" ", "T"))
         else:
-            self.expect(False, "finished_at=invalid")
+            self.expect(False, key + "=invalid")
 
     def expect(self, condition, label):
         if not condition:
