@@ -2,11 +2,14 @@
 import os
 import re
 import json
+import sqlite3
 import subprocess
 import time
 from pathlib import Path
 
 import httpx
+
+from ci.security import postgres_query, sqlite_query
 
 from ..bench import CheckFailed, check, docker, name, wait
 from ..deployment import encoded
@@ -346,8 +349,8 @@ def _clone_queue(bench):
             rows = bench.api("GET", "workers/failed-jobs").get("failed_jobs") or []
         except (CheckFailed, httpx.HTTPError):
             return {"failed": "unavailable"}
-        return {"failed": sum((row.get("class") or "").endswith(("GoVolumeTransfer", "VolumeCloneJob"))
-                              for row in rows)}
+        failed = [row for row in rows if (row.get("class") or "").endswith(("GoVolumeTransfer", "VolumeCloneJob"))]
+        return {"failed": len(failed), "failure_classes": [_clone_error_kind(row.get("error")) for row in failed]}
     return _php_observation(
         r"$redis=\Illuminate\Support\Facades\Redis::connection(config('queue.connections.redis.connection')); "
         r"$reserved=array_filter($redis->zrange('queues:high:reserved',0,-1),"
@@ -355,6 +358,55 @@ def _clone_queue(bench):
         r"$failed=\Illuminate\Support\Facades\DB::table('failed_jobs')->where('payload','like','%VolumeCloneJob%')->count(); "
         r'echo "PRRT ".json_encode(["reserved"=>count($reserved),"failed"=>$failed,'
         r'"retry_after"=>config("queue.connections.redis.retry_after")]).PHP_EOL;')
+
+
+def _clone_error_kind(error):
+    text = (error or "").lower()
+    found = []
+    for category, phrases in (
+        ("worker shutdown", ("worker stopped before the job finished",)),
+        ("attempt budget", ("attempted too many times",)),
+        ("SQLite lock", ("sqlite_busy", "sqlite_locked", "database is locked", "database table is locked")),
+        ("database closed", ("database is closed",)),
+        ("context canceled", ("context canceled", "context cancelled")),
+        ("deadline", ("deadline exceeded", "timed out")),
+    ):
+        if any(phrase in text for phrase in phrases):
+            found.append(category)
+    return ", ".join(found) if found else "other" if text else "unavailable"
+
+
+def _go_clone_starts(source):
+    check(re.fullmatch(r"[a-zA-Z0-9-]+", source), "Unexpected fixture database identifier")
+    sql = f"""
+        SELECT id, created_at,
+               CASE WHEN properties->>'status' IN ('queued','in_progress','finished','failed')
+                    THEN properties->>'status' ELSE 'other' END,
+               CASE WHEN properties->>'error' = 'Interrupted by a Coolify restart.' THEN 'startup interrupted'
+                    WHEN properties->>'error' = 'Database start could not be queued.' THEN 'enqueue failed'
+                    WHEN properties->>'error' IS NOT NULL THEN 'other error' ELSE 'no error' END
+          FROM activity_log
+         WHERE properties->>'operation' = 'database-start' AND properties->>'type_uuid' = '{source}'
+         ORDER BY id DESC LIMIT 12
+    """
+    try:
+        rows = sqlite_query(sql) if os.environ["DATABASE"] == "sqlite" else postgres_query(sql, "coolify")
+        return {str(row[0]): tuple(row[1:]) for row in rows}
+    except (CheckFailed, RuntimeError, OSError, sqlite3.DatabaseError, subprocess.SubprocessError):
+        return None
+
+
+def _clone_notice_state(notices):
+    for notice in reversed(notices):
+        message = notice.get("message") or ""
+        if "volume data" not in message.lower() or "clone" not in message.lower():
+            continue
+        if "Start it manually." in message:
+            return "start refused; manual start requested"
+        if "Coolify started " in message and " again." in message:
+            return "reported source start"
+        return "clone failure without a restart result"
+    return "no clone notice"
 
 
 def _interrupted_clone(bench, capsys, abrupt):
@@ -374,6 +426,7 @@ def _interrupted_clone(bench, capsys, abrupt):
     check(volume, "The source database has no persistent data volume to clone")
     notice_path = webhook(bench)
     baseline = _clone_queue(bench)
+    starts_before = None if bench.php else _go_clone_starts(source)
     clone = _mv_clone(bench, route)
     bench.step = "Pause the copy helper while the source database is stopped"
     copier = None
@@ -404,6 +457,7 @@ def _interrupted_clone(bench, capsys, abrupt):
     bench.step = "Observe the source, clone and queue after Coolify returns"
     started = time.monotonic()
     detail = ""
+    last_notice = None
     for seconds in range(0, 361, 15):
         time.sleep(max(0, started + seconds - time.monotonic()))
         current = _container_state(source)
@@ -411,11 +465,16 @@ def _interrupted_clone(bench, capsys, abrupt):
         copied = bench.api("GET", clone).get("status")
         clone_state = _container_state(clone.split("/")[1])
         copy_state = _container_state(copier)
-        notices = messages(notice_path, "general")
-        notified = any("volume data" in msg.get("message", "") and "clone" in msg.get("message", "")
-                       for msg in notices)
+        notice = _clone_notice_state(messages(notice_path, "general"))
+        start_detail = ""
+        if not bench.php and (seconds in (0, 360) or notice != last_notice or current.startswith("running")):
+            starts = _go_clone_starts(source)
+            added = ("unavailable" if starts is None or starts_before is None else
+                     {key: value for key, value in starts.items() if key not in starts_before})
+            start_detail = f", new source start activities={added}"
+        last_notice = notice
         detail = (f"{seconds}s: source={current}, saved={saved}, clone={clone_state}/{copied}, "
-                  f"copy helper={copy_state}, queue={_clone_queue(bench)}, clone notice={notified}")
+                  f"copy helper={copy_state}, queue={_clone_queue(bench)}, clone notice={notice}{start_detail}")
         _say(capsys, detail)
         if current.startswith("running"):
             break
