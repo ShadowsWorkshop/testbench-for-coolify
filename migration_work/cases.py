@@ -10,8 +10,10 @@ import httpx
 from tests import deployment, running
 from tests.bench import check, docker, name, wait
 from tests.probes import test_copies as copies, test_import_restore as restores
+from tests.probes import test_previews as previews
 from tests.probes import test_queue as builds, test_running_backups as backups
 from tests.probes import test_running_parts as parts, test_storage_backups as storage
+from tests.probes import test_running_upkeep as upkeep
 from tests.probes import test_volume_restore as volumes
 from tests.workloads import postgres
 
@@ -533,22 +535,43 @@ def verify_archive(row, marker):
         check(entry and volumes._data(archive, entry) == marker.encode(), "Missing archived marker")
 
 
+def local_schedule(bench, route, *, stop=False):
+    path = storage._volume(bench, route, "/probe")
+    limits = dict(retention_amount_locally=0, retention_days_locally=0, retention_max_storage_locally=0)
+    saved = bench.api("PUT", path, 201, dict(frequency="0 0 * * *", enabled=False, save_s3=False,
+                                             stop_during_backup=stop, **limits))
+    check(all(float(saved[key]) == 0 for key in limits), "Unexpected retention limits")
+    return path
+
+
 def interrupted_volume(bench, s, phase, r):
     """MW-10. Interrupt a live local volume backup, then check its execution, lock and retries."""
     if phase == "PHP":
         r.step = "create live volume"
         route, s.app = volumes._app(bench)
+        s.schedule = local_schedule(bench, route)
+        r.step = "save an earlier good archive"
+        before = name()
+        copies._mv_put_file(s.app, before)
+        baseline = volumes._start(bench, s.schedule)
+        verify_archive(volumes._execution(bench, s.schedule, baseline), before)
+        s.keep = {baseline: before}
+        s.cleanup_allowed = False
+        wait(lambda: volume_ttl() == -2, "first backup lock released", 10)
+        # Archive names use whole seconds. Keep the next archive separate.
+        time.sleep(1.1)
         s.marker = name()
         copies._mv_put_file(s.app, s.marker)
         # Keep compression busy long enough to catch the real archive container.
         docker("exec", s.app["Id"], "dd", "if=/dev/urandom", "of=/probe/fixture", "bs=1M", "count=32")
-        s.schedule = volumes._schedule(bench, route, "/probe", stop=False)
         r.step = "pause active archive"
         s.old = volumes._start(bench, s.schedule)
         hold_archive(s)
         s.ids = capture("VolumeBackupJob", "reserved")
         row = volume_row(bench, s, s.old)
+        s.partial = volumes._archive_path(row["filename"])
         ttl = volume_ttl()
+        r.count("good-archives", len(s.keep))
         r.state("original", row.get("status", "missing"))
         r.count("reserved", len(s.ids))
         r.count("lock-ttl-s", ttl)
@@ -567,25 +590,39 @@ def interrupted_volume(bench, s, phase, r):
     while True:
         original = volume_row(bench, s, s.old)
         ttl = volume_ttl()
-        settled = original.get("status") in ("success", "failed") and bool(original.get("finished_at"))
+        settled = (not original and s.cleanup_allowed) or (
+            original.get("status") in ("success", "failed") and bool(original.get("finished_at")))
         if (settled and ttl == -2) or time.monotonic() >= end:
             break
         time.sleep(1)
     r.state("original", original.get("status", "missing"))
-    r.count("ended", bool(original.get("finished_at")))
+    if original:
+        r.count("ended", bool(original.get("finished_at")))
+    else:
+        r.count("expected-cleanup", s.cleanup_allowed)
     r.count("lock-ttl-s", ttl)
     r.expect(settled, "unsettled")
     r.expect(ttl == -2, "lock-remains")
     r.expect(copies._mv_get_file(s.app) == s.marker, "volume-changed")
+    if original.get("status") == "success":
+        s.keep[s.old] = s.marker
+    # Both versions remove a record without a remaining copy after a successful backup,
+    # even with all retention limits disabled. Verify the failed file was actually removed.
+    disposable = (original.get("status") == "failed" and settled and not original.get("s3_uploaded")
+                  and original.get("local_storage_deleted") is True and not backups._file_exists(s.partial))
+    if original.get("status") == "failed":
+        r.count("partial-removed", disposable)
+        r.expect(disposable, "failed-archive-remains")
 
     # A retry can be accepted but never create a record while the old lock survives.
     r.step = "retry volume backup"
     reply = bench.http.post(s.schedule + "/run", json={})
     r.count("retry-http", reply.status_code)
     retry = reply.json().get("execution_uuid") if reply.status_code == 200 else None
-    r.expect(retry and retry != s.old, "retry-not-created")
+    fresh = retry and retry != s.old and retry not in s.keep
+    r.expect(fresh, "retry-not-created")
     new = {}
-    if retry and retry != s.old:
+    if fresh:
         end = time.monotonic() + 32
         while True:
             new = volume_row(bench, s, retry)
@@ -593,21 +630,209 @@ def interrupted_volume(bench, s, phase, r):
                 break
             time.sleep(1)
     r.state("retry", new.get("status", "missing"))
-    r.expect(new.get("status") == "success" and new.get("finished_at"), "retry-incomplete")
+    succeeded = new.get("status") == "success" and bool(new.get("finished_at"))
+    r.expect(succeeded, "retry-incomplete")
+    if succeeded:
+        s.keep[retry] = s.marker
+        s.cleanup_allowed |= disposable
     after = volume_row(bench, s, s.old)
     r.state("original-after-retry", after.get("status", "missing"))
-    r.expect(after.get("status") in ("success", "failed") and after.get("finished_at"), "original-not-ended")
-    r.step = "verify local volume archive"
-    if original.get("status") == "success":
-        verify_archive(original, s.marker)
-    if new.get("status") == "success":
-        verify_archive(new, s.marker)
-        r.notes.append("retry-marker=1")
+    if after:
+        r.expect(after.get("status") == original.get("status") and after.get("finished_at"), "original-changed")
+    else:
+        r.count("failed-record-cleaned", s.cleanup_allowed)
+        r.expect(s.cleanup_allowed, "unexpected-history-loss")
+    r.step = "verify all successful backups"
+    for uuid, marker in s.keep.items():
+        row = volume_row(bench, s, uuid)
+        check(row.get("status") == "success" and row.get("finished_at"), "Lost successful backup")
+        verify_archive(row, marker)
+    r.count("good-archives", len(s.keep))
+
+
+def preview_change(bench, s):
+    before, s.marker = s.sha, name()
+    s.sha = s.repo.pull(s.marker, parent=before)
+    previews._pr(bench, s.repo, s.secret, "synchronize", s.sha, before=before)
+    s.commits.append(s.sha)
+
+
+def preview_update(bench, s, phase, r):
+    """MW-11. Upgrade with a new commit waiting to update an open pull request preview."""
+    if phase == "PHP":
+        r.step = "deploy production and preview"
+        s.repo = s.resources.enter_context(previews._repository(bench))
+        s.route, s.secret = previews._application(bench, s.repo)
+        s.live = previews._production(bench, s.route)
+        s.marker = name()
+        s.sha = s.repo.pull(s.marker)
+        s.commits = [s.sha]
+        previews._pr(bench, s.repo, s.secret, "opened", s.sha)
+        previews._deployed(bench, s.route, s.sha, 1)
+        previews._container(bench, s.route, 1, s.marker)
+        s.preview = previews._preview(bench, s.route, 1)["uuid"]
+        r.step = "queue preview update"
+        pause()
+        preview_change(bench, s)
+        s.ids = capture("ProcessGithubPullRequestWebhook")
+        r.notes.append("production=1 preview=1 queued-update=1")
+        return
+
+    r.step = "read preview after switch"
+    if phase == "Go":
+        drained(r, "ProcessGithubPullRequestWebhook", s.ids)
+        previews._deployed(bench, s.route, s.sha, 1)
+    previews._container(bench, s.route, 1, s.marker)
+    r.expect(previews._preview(bench, s.route, 1)["uuid"] == s.preview, "preview-replaced")
+    r.step = "publish next preview"
+    preview_change(bench, s)
+    previews._deployed(bench, s.route, s.sha, 1)
+    previews._container(bench, s.route, 1, s.marker)
+    r.expect(previews._preview(bench, s.route, 1)["uuid"] == s.preview, "new-preview-record")
+    rows = [row for row in previews._history(bench, s.route) if int(row.get("pull_request_id") or 0) == 1]
+    r.count("preview-deployments", len(rows))
+    r.expect(len(rows) == len(s.commits) and {row.get("commit") for row in rows} == set(s.commits)
+             and all(row["status"] == "finished" for row in rows), "missing-or-repeated-update")
+    if phase == "return-PHP":
+        r.step = "close preview"
+        previews._pr(bench, s.repo, s.secret, "closed", s.sha)
+        previews._closed(bench, s.route, 1)
+        r.notes.append("closed=1")
+    r.step = "check production"
+    live = previews._container(bench, s.route, 0, "production")
+    unchanged = live["Id"] == s.live["Id"] and live["State"]["StartedAt"] == s.live["State"]["StartedAt"]
+    r.count("production-unchanged", unchanged)
+    r.expect(unchanged, "production-restarted")
+
+
+def stop_app(bench, s):
+    bench.api("POST", s.route + "/stop", 200, {})
+    wait(lambda: not deployment.containers(s.app_id)
+         and bench.api("GET", s.route)["status"].startswith(("exited", "stopped")), "app stopped", 45)
+
+
+def stopped_backup(bench, s, phase, r):
+    """MW-12. A backup must leave an application stopped until the user starts it."""
+    if phase == "PHP":
+        r.step = "stop application with a saved file"
+        s.route, app = volumes._app(bench)
+        s.app_id = s.route.split("/")[1]
+        s.marker = name()
+        copies._mv_put_file(app, s.marker)
+        s.schedule = local_schedule(bench, s.route, stop=True)
+        stop_app(bench, s)
+        r.step = "queue backup of stopped application"
+        pause()
+        s.first = volumes._start(bench, s.schedule)
+        s.ids = capture("VolumeBackupJob")
+        s.keep = {s.first: s.marker}
+        check(not volume_row(bench, s, s.first) and not deployment.containers(s.app_id), "Backup started early")
+        r.notes.append("stopped=1 queued-backup=1")
+        return
+
+    r.step = "check stopped application"
+    r.expect(not deployment.containers(s.app_id), "started-during-switch")
+    if phase == "Go":
+        drained(r, "VolumeBackupJob", s.ids)
+        r.step = "read queued backup by original ID"
+        verify_archive(volumes._execution(bench, s.schedule, s.first), s.marker)
+        wait(lambda: volume_ttl() == -2, "backup lock released", 10)
+        time.sleep(1.1)
+    r.step = "back up stopped application again"
+    retry = volumes._start(bench, s.schedule)
+    check(retry not in s.keep, "Reused backup execution")
+    volumes._execution(bench, s.schedule, retry)
+    s.keep[retry] = s.marker
+    rows = volumes._history(bench, s.schedule)
+    r.count("backups", len(rows))
+    r.expect({row["uuid"] for row in rows} == set(s.keep), "changed-history")
+    for uuid, marker in s.keep.items():
+        verify_archive(volume_row(bench, s, uuid), marker)
+    stopped = (not deployment.containers(s.app_id)
+               and bench.api("GET", s.route)["status"].startswith(("exited", "stopped")))
+    r.count("still-stopped", stopped)
+    check(stopped, "Backup started the stopped application")
+    r.step = "start and read original volume"
+    result = bench.api("POST", s.route + "/start", 200, {})
+    deployment.wait_for_deployment(bench, result["deployment_uuid"])
+    app = wait(lambda: copies._mv_app_container(s.route), "running application", 25)
+    check(copies._mv_get_file(app) == s.marker, "Volume changed while stopped")
+    r.notes.append("started=1 file-intact=1")
+    if phase == "Go":
+        r.step = "write new file and stop before return"
+        s.marker = name()
+        copies._mv_put_file(app, s.marker)
+        stop_app(bench, s)
+
+
+def cleanup_records(bench, s):
+    return [row for row in bench.api("GET", s.route + "/executions") if row["uuid"] not in s.before]
+
+
+def cleanup_data(s, r):
+    r.expect(not upkeep._exists("network", s.network), "unused-network-remains")
+    check(upkeep._exists("volume", s.volume), "Unused volume removed")
+    text = docker("run", "--rm", "--pull", "never", "--network", "none", "--mount",
+                  f"type=volume,source={s.volume},target=/probe,readonly", running.IMAGE, "cat", "/probe/marker")
+    r.expect(text == s.marker, "volume-data-changed")
+
+
+def scheduled_cleanup(bench, s, phase, r):
+    """MW-13. Keep unused volumes when an hourly Docker cleanup is queued during the upgrade."""
+    if phase == "PHP":
+        r.step = "prepare cleanup on disposable runner"
+        s.route = "servers/" + bench.server + "/docker-cleanup"
+        # Keep both the return image and the fixture image in use during Docker cleanup.
+        image = docker("inspect", "-f", "{{.Config.Image}}", "coolify")
+        docker("create", "--network", "none", "--entrypoint", "/bin/true", image)
+        docker("run", "-d", "--name", "prup-fixture-image-guard", "--network", "none",
+               "-e", "TEST_MARKER=guard", running.IMAGE)
+        s.volume, s.network, s.marker = name(), name(), name()
+        docker("volume", "create", s.volume)
+        docker("run", "--rm", "--network", "none", "-v", s.volume + ":/probe", running.IMAGE,
+               "sh", "-ec", 'printf "%s" "$1" > /probe/marker', "fixture", s.marker)
+        docker("network", "create", s.network)
+        r.step = "queue hourly cleanup"
+        pause()
+        s.before = {row["uuid"] for row in bench.api("GET", s.route + "/executions")}
+        s.options = dict(docker_cleanup_frequency=f"{time.gmtime().tm_min} * * * *",
+                         force_docker_cleanup=True, delete_unused_volumes=False, delete_unused_networks=True)
+        bench.api("PATCH", s.route, 200, s.options)
+        # Let PHP decide whether the schedule is due and create its normal delivery record.
+        php(r'(new \App\Jobs\ScheduledJobManager("docker-cleanups"))->handle();')
+        s.ids = capture("DockerCleanupJob")
+        check(not cleanup_records(bench, s) and upkeep._exists("network", s.network), "Cleanup already ran")
+        s.seen = set()
+        r.notes.append("queued=1 unused-network=1 unused-volume=1")
+        return
+
+    r.step = "check scheduled cleanup"
+    if phase == "Go":
+        drained(r, "DockerCleanupJob", s.ids)
+        wait(lambda: any(row.get("finished_at") for row in cleanup_records(bench, s)), "scheduled cleanup", 50)
+    saved = bench.api("GET", s.route)
+    r.expect(all(saved.get(k) == v for k, v in s.options.items()), "changed-cleanup-options")
+    rows = cleanup_records(bench, s)
+    r.count("before-retry", len(rows))
+    r.expect(len(rows) == (1 if phase == "Go" else 2), "missing-or-repeated-cleanup")
+    r.expect(s.seen <= {row["uuid"] for row in rows}, "missing-cleanup-history")
+    cleanup_data(s, r)
+    r.step = "run cleanup again"
+    s.network = name()
+    docker("network", "create", s.network)
+    upkeep._cleanup(bench, s.route)
+    cleanup_data(s, r)
+    final = cleanup_records(bench, s)
+    s.seen = {row["uuid"] for row in final}
+    r.count("after-retry", len(final))
+    r.expect(len(final) == len(rows) + 1 and {row["uuid"] for row in rows} <= s.seen, "retry-history")
+    r.expect(all(row["status"] == "success" and row.get("finished_at") for row in final), "cleanup-incomplete")
 
 
 CASES = {
     "MW-01": deployments, "MW-02": pending_tasks, "MW-03": interrupted_task,
     "MW-04": interrupted_backup, "MW-05": interrupted_import, "MW-06": clone,
     "MW-07": deletion, "MW-08": encrypted_storage, "MW-09": legacy_names,
-    "MW-10": interrupted_volume,
+    "MW-10": interrupted_volume, "MW-11": preview_update, "MW-12": stopped_backup,
+    "MW-13": scheduled_cleanup,
 }

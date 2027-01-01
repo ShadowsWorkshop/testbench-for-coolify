@@ -107,7 +107,7 @@ def main(case_id):
     check(endpoint == "unix:///var/run/docker.sock", "Local Docker required")
     case = CASES[case_id]
     signal.signal(signal.SIGALRM, expired)
-    bench, data = Bench(), SimpleNamespace(after_switch=ExitStack())
+    bench, data = Bench(), SimpleNamespace(after_switch=ExitStack(), resources=ExitStack())
     failed = False
     prepared = False
     try:
@@ -141,6 +141,7 @@ def main(case_id):
             failed |= report.failed
     finally:
         data.after_switch.close()
+        data.resources.close()
         bench.http.close()
     return int(failed)
 
