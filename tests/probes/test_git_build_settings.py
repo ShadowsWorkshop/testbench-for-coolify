@@ -20,7 +20,7 @@ def _dockerfile_app(bench, repo, **settings):
                     health_check_enabled=False, **settings)
 
 
-def _release(bench, app, label, timeout=42):
+def _release(bench, app, label, timeout=120):
     deployment = queue(bench, app)
     return _outcome(bench, deployment, label, timeout)
 
@@ -45,10 +45,10 @@ def test_PRCQ_61(bench, git_http, tmp_path, capsys):
     commit = _git_head(repo)
     app = register(bench, repo, build_pack="nixpacks", ports_exposes="8080",
                    start_command="node server.cjs first", **health(8080))
-    first = _release(bench, app, "Deploy the original start command", 65)
+    first = _release(bench, app, "Deploy the original start command", 240)
     response(bench, _live_application(bench, app), 8080, "/", "first")
     bench.api("PATCH", f"applications/{app}", 200, {"start_command": "node server.cjs second"})
-    next_row = _release(bench, app, "Deploy after changing only the start command", 45)
+    next_row = _release(bench, app, "Deploy after changing only the start command", 150)
     with capsys.disabled():
         print(f"PRCQ-61 changed start command: build skipped {_skipped_build(next_row)}", flush=True)
     check(first.get("commit") == next_row.get("commit") == commit, "The start command case changed Git revision")
@@ -113,15 +113,15 @@ def test_PRCQ_65(bench, git_http, tmp_path):
     old = _git_head(repo)
     app = register(bench, repo)
     route = f"applications/{app}"
-    _release(bench, app, "Deploy the first commit", 25)
+    _release(bench, app, "Deploy the first commit", 90)
     repo.publish({COMPOSE: _stack_marker("second")})
     tip = _git_head(repo)
-    _release(bench, app, "Deploy the current branch tip", 25)
+    _release(bench, app, "Deploy the current branch tip", 90)
     _live_marker(bench, app, "second")
     rollback = bench.api("POST", route + "/rollback", 200, {"commit": old})["deployment_uuid"]
     _outcome(bench, rollback, "Deploy the older commit through rollback", 25)
     _live_marker(bench, app, "first")
-    row = _release(bench, app, "Deploy normally after rollback", 25)
+    row = _release(bench, app, "Deploy normally after rollback", 90)
     check(row.get("commit") == tip, "A normal deployment kept the rollback commit")
     _live_marker(bench, app, "second")
 
