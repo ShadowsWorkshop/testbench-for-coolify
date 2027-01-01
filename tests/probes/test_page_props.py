@@ -6,9 +6,10 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from playwright.sync_api import TimeoutError as BrowserTimeout
 
-from ..bench import CheckFailed, check, wait
-from ..deployment import create
+from ..bench import CheckFailed, check, name, wait
+from ..deployment import DOCKERFILE, create, encoded
 from ..running import host
+from .test_builds import repository
 from .test_page_forms import field, settle, visit
 from .test_page_settings import button, save_bar
 from .test_service_edits import _part
@@ -156,13 +157,11 @@ def test_PRPF_51(bench, page):
     route = _service(bench, where, "web")
     part = _part(bench, route, "web")
     service = route.split("/")[1]
-    part_uuid = part.split("/")[-1]
     path = f"/project/{where['project_uuid']}/environment/{where['environment_uuid']}/service/{service}"
 
     def open_part():
-        visit(bench, page, f"{path}/{part_uuid}/advanced" if bench.php else path)
-        if not bench.php:
-            button(page, "Resource settings").click(timeout=5000)
+        visit(bench, page, path)
+        button(page, "Resource settings").click(timeout=5000)
 
     open_part()
     bench.step = "Save Max restart count for the service application"
@@ -198,3 +197,93 @@ def test_PRPF_52(bench, page):
               "Notification interval showed a different value after reopening the server settings")
     finally:
         bench.api("PATCH", route, 201, {key: original})
+
+
+def _save_neighbor(bench, page, path, route, protected, label, changed, value):
+    before = bench.api("GET", route)
+    check(protected in before, f"The API did not return {protected}")
+    visit(bench, page, path)
+    bench.step = f"Change {label} without editing {protected}"
+    field(page, label).fill(value, timeout=5000)
+    save_bar(page)
+    bench.step = f"Check whether saving {label} changed {protected}"
+
+    def saved():
+        row = bench.api("GET", route)
+        return row if str(row.get(changed)) == value else None
+
+    after = wait(saved, f"the saved {label}", 12)
+    check(protected in after and before[protected] == after[protected],
+          f"Saving {label} changed the saved {protected}")
+
+
+def _inline_app(bench):
+    host(bench)
+    _, uuid, path, _ = create(bench, dockerfile=DOCKERFILE)
+    return path, f"applications/{uuid}"
+
+
+def _repo_app(bench, url, pack):
+    project = bench.project()
+    env = bench.api("GET", f"projects/{project}/environments")[0]["uuid"]
+    app = bench.api("POST", "applications/public", 201, {
+        "project_uuid": project, "environment_uuid": env, "server_uuid": bench.server, "name": name(),
+        "git_repository": url, "git_branch": "main", "build_pack": pack, "ports_exposes": "80",
+        "static_image": "nginx:alpine", "autogenerate_domain": False,
+    })["uuid"]
+    return f"/project/{project}/environment/{env}/application/{app}", f"applications/{app}"
+
+
+def test_PRPF_53(bench, page):
+    """Leave an unset Dockerfile location unset when renaming an application."""
+    host(bench)
+    with repository(bench, {"Dockerfile": DOCKERFILE}) as url:
+        path, route = _repo_app(bench, url, "dockerfile")
+        bench.api("PATCH", route, 200, {"dockerfile_location": None})
+        row = bench.api("GET", route)
+        check("dockerfile_location" in row and row["dockerfile_location"] is None,
+              "The API did not leave Dockerfile location unset")
+        _save_neighbor(bench, page, path, route, "dockerfile_location", "Name", "name", name())
+
+
+def test_PRPF_54(bench, page):
+    """Keep the saved custom Nginx text when renaming a static application."""
+    host(bench)
+    with repository(bench, {"index.html": "preview fixture"}) as url:
+        path, route = _repo_app(bench, url, "static")
+        config = "server {\r\n    listen 80;\r\n    root /usr/share/nginx/html;\r\n}\r\n\r\n"
+        bench.api("PATCH", route, 200, {"custom_nginx_configuration": encoded(config)})
+        check(bench.api("GET", route).get("custom_nginx_configuration") in (config, encoded(config)),
+              "The API did not retain the fixture Nginx text")
+        _save_neighbor(bench, page, path, route, "custom_nginx_configuration", "Name", "name", name())
+
+
+def test_PRPF_55(bench, page):
+    """Keep ordered Watch paths when renaming an application."""
+    host(bench)
+    with repository(bench, {"Dockerfile": DOCKERFILE}) as url:
+        path, route = _repo_app(bench, url, "dockerfile")
+        paths = "src/**\r\n!src/docs/**\r\nsrc/docs/index.md"
+        bench.api("PATCH", route, 200, {"watch_paths": paths})
+        check(bench.api("GET", route).get("watch_paths") == paths, "The API did not retain the Watch paths fixture")
+        _save_neighbor(bench, page, path, route, "watch_paths", "Name", "name", name())
+
+
+def test_PRPF_56(bench, page):
+    """Keep the saved memory unit when changing CPU weight."""
+    path, route = _inline_app(bench)
+    bench.api("PATCH", route, 200, {"limits_memory": "384M"})
+    check(bench.api("GET", route).get("limits_memory") == "384M", "The API did not retain the memory unit")
+    _save_neighbor(bench, page, path + "/resource-limits", route,
+                   "limits_memory", "CPU weight", "limits_cpu_shares", "768")
+
+
+def test_PRPF_57(bench, page):
+    """Keep a bracketed IPv6 health check host when changing retries."""
+    path, route = _inline_app(bench)
+    bench.api("PATCH", route, 200, {"health_check_enabled": True, "health_check_type": "http",
+                                    "health_check_host": "[::1]", "health_check_start_period": 3})
+    check(bench.api("GET", route).get("health_check_host") == "[::1]",
+          "The API did not retain the bracketed health check host")
+    _save_neighbor(bench, page, path + "/healthcheck", route,
+                   "health_check_host", "Retries", "health_check_retries", "6")
