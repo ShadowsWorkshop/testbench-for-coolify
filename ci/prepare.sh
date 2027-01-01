@@ -14,7 +14,7 @@ install_tools() {
   python -m pip install --only-binary=:all: --no-deps -r requirements.txt
   python -m pip check
   # The second-server module also has dashboard cases.
-  if [[ $BROWSER != true && ! " $CASES " =~ " PRSS-"(39|40|62|64|65)" " ]]; then return; fi
+  if [[ $BROWSER != true && ! " $CASES " =~ " PRSS-"(39|40|62|64|65|80|82)" " ]]; then return; fi
   # Hosted runners usually have the libraries needed by the headless shell.
   check_browser() {
     python -c 'from playwright.sync_api import sync_playwright
@@ -35,7 +35,7 @@ prepare_fixture() {
   fi
   if [[ "$CLUSTER" == deployment || "$CLUSTER" == applications || "$CLUSTER" == lifecycle ||
         " $CASES " == *" DEP-01 "* ||
-        " $CASES " =~ " PRSS-"(44|48|49|50|71|72|73|74|75|76)" " ||
+        " $CASES " =~ " PRSS-"(44|48|49|50|71|72|73|74|75|76|80)" " ||
         " $CASES " =~ " GO-0"[1245]" " || " $CASES " =~ " FZ-"(0[689]|10)" " ||
         " $CASES " =~ " PR"(AP|SV|RL|UP|CP|VR|PT|PV|BD|CD|DC|VB|CC|NT|CL|NF|PC|UX|GR|FM|TP|AC|SW|SC|VP|MC|OA|CG|MT|MV|CE|SQ|VS|RP|PA|GS|IR|MM|OP|PO|CH|EV|ST|PR|SY|CO|IM|LO|SR|GW|DN|KR|AE|DS|SU|IS|EM|PD|PN|SE|SD|SX|FB|PK|QU|SB|SM|BS|CQ|FP|RT)- ]]; then
     docker run -d --name fixture-registry -p 127.0.0.1:5000:5000 registry:2.8.3
