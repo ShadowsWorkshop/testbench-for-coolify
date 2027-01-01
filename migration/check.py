@@ -3,6 +3,7 @@ import os
 import re
 import subprocess
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from traceback import extract_tb
 from urllib.parse import urlsplit
@@ -11,13 +12,14 @@ from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTi
 
 from ci.images import IMAGE, PHP_VERSION
 from migration import seed
+from migration.browser_trace import FormTrace, route as public_route, title as public_title
 from migration.compare import differences
 from migration.snapshot import snapshot
 from migration.workloads import exercise, registry
 from tests.bench import BASE, EMAIL, CheckFailed, check, docker, name, wait
 from tests.conftest import browser, instance  # pytest fixtures
 from tests.probes.test_compose_apps import git_http  # pytest fixture
-from tests.probes.test_page_forms import field, visit as visit_form
+from tests.probes.test_page_forms import field, settle, visit as visit_form
 from tests.probes.test_page_settings import save_bar
 from tests.probes.test_pages import visit
 
@@ -170,7 +172,61 @@ def login(bench, page):
     shell.wait_for()
 
 
-def save_description(bench, page, path, route, report, label):
+def signed_in_page(bench, context):
+    page = context.new_page()
+    page.add_init_script("""if (location.origin === "http://127.0.0.1:8000") {
+        localStorage.setItem("popupSponsorship", String(Date.now()));
+        localStorage.setItem("popupNotification", String(Date.now()));
+        localStorage.setItem("popupRealtime", "disabled");
+    }""")
+    login(bench, page)
+    return page
+
+
+def keep_php_tab(stack, browser, bench, data):
+    """Keep the original PHP document open through the switch, separate from both Go logins."""
+    context = stack.enter_context(browser.new_context(base_url=BASE))
+    page = signed_in_page(bench, context)
+    visit_form(bench, page, f"/project/{data.project}/edit")
+    control = field(page, "Description")
+    control.click(timeout=5000)
+    control.press("Tab")
+    return stack.enter_context(FormTrace(page))
+
+
+def inspect_php_tab(trace, report):
+    """Inspect the retained tab without saving stale data. Then reload as a user would."""
+    page = trace.page
+    trace.start = time.monotonic()
+    main = page.locator("main.app-main")
+    control = main.get_by_label(re.compile(r"^\s*Description\s*\*?\s*$")).filter(visible=True).first
+    before = "Description is absent"
+    if control.count():
+        try:
+            trace.focus(control)
+            before = "Description accepts a click"
+        except BrowserError:
+            before = "Description cannot be clicked"
+    trace.publish(report, "open PHP tab after switch")
+    response = page.reload()
+    settle(page)
+    status = response.status if response else 0
+    url = public_route(page.url)
+    if url == "/login":
+        after = "the login page appears"
+    elif control.count():
+        try:
+            control.click(trial=True, timeout=3000)
+            after = "Description is clickable"
+        except BrowserError:
+            after = "Description is visible but cannot be clicked"
+    else:
+        after = "Description is absent"
+    report.line(f"browser open PHP tab {before}, after manual reload {after}. "
+                f"HTTP {status} URL {url} title {public_title(page.title())} dashboard {main.count()}")
+
+
+def save_description(bench, page, path, route, report, label, trace=None):
     """Save through the dashboard and verify the API and a full reload."""
     step = "read before edit"
     try:
@@ -196,7 +252,8 @@ def save_description(bench, page, path, route, report, label):
         else:
             # Keep focus on the Svelte input. Tab can move to another control.
             step = "focus Description"
-            control.click(timeout=5000)
+            trace.focus(control)
+            step = "type Description"
             control.press("ControlOrMeta+a")
             page.keyboard.insert_text(value)
             step = "Description edit lost"
@@ -231,6 +288,9 @@ def save_description(bench, page, path, route, report, label):
         step = "check unchanged fields"
         after = bench.api("GET", route)
         check(all(before.get(k) == after.get(k) for k in ("name", "uuid")), "Unrelated change")
+        if trace and trace.replay:
+            # Keep our own verification reload out of the ten-second comparison.
+            report.run("new login browser diagnosis", trace.publish, report, "new login " + label)
         step = "reload form"
         response = page.reload()
         check(response is not None and response.status == 200 and urlsplit(page.url).path == path, "Reload failed")
@@ -241,15 +301,27 @@ def save_description(bench, page, path, route, report, label):
         raise FormError(step) from exc
 
 
+def go_forms(bench, page, forms, report, session, replay=None):
+    """Trace the first failure and repeat that form first in the independent login."""
+    edited = set()
+    first_failure = None
+    for label in sorted(forms, key=lambda key: key != replay):
+        path, route = forms[label]
+        with FormTrace(page, replay=label == replay) as trace:
+            if report.run(session + " page and save " + label, save_description,
+                          bench, page, path, route, report, label, trace):
+                edited.add(label)
+            elif first_failure is None:
+                first_failure = label
+                if not trace.published:
+                    report.run(session + " browser diagnosis", trace.publish, report, session + " " + label)
+    report.line(f"{session} saved and reloaded {len(edited)} of {len(forms)} forms")
+    return edited, first_failure
+
+
 def open_pages(bench, data, report, browser):
     with browser.new_context(base_url=BASE) as context:
-        page = context.new_page()
-        page.add_init_script("""if (location.origin === "http://127.0.0.1:8000") {
-            localStorage.setItem("popupSponsorship", String(Date.now()));
-            localStorage.setItem("popupNotification", String(Date.now()));
-            localStorage.setItem("popupRealtime", "disabled");
-        }""")
-        login(bench, page)
+        page = signed_in_page(bench, context)
         report.line("original password accepted")
         project = "/project/" + data.project
         base = project + "/environment/" + data.production
@@ -268,6 +340,19 @@ def open_pages(bench, data, report, browser):
             problem = visit(page, path)
             if problem or urlsplit(page.url).path != path:
                 report.fail("page " + label + " " + (problem or "redirect"))
+        if not bench.php:
+            # Run 3 already used a new context after the switch. Repeat its five
+            # preceding visits here, then go directly to the form in a second login.
+            selected = {key: forms[key] for key in ("project", "environment", "server")}
+            edited, failed = go_forms(bench, page, selected, report, "first login")
+            with browser.new_context(base_url=BASE) as fresh:
+                clean = signed_in_page(bench, fresh)
+                report.line("new context and new login accepted, direct form visit")
+                retried, _ = go_forms(bench, clean, selected, report, "new login", failed)
+            if failed:
+                result = "saved after new login" if failed in retried else "failed in both Go logins"
+                report.line(f"browser comparison {failed} {result}")
+            return edited | retried
         edited = set()
         for label, (path, route) in forms.items():
             if report.run("page and save " + label, save_description, bench, page, path, route, report, label):
@@ -292,18 +377,24 @@ def test_MIG_01(request, tmp_path):
         report.line(f"created {len(data.routes)} resources")
         exercise(bench, data, report, seed=True)
         report.run("1001 additional deployments", seed.history)
+        chromium = report.run("Chromium", request.getfixturevalue, "browser")
         for php in (False, True):
-            before = snapshot(bench, data, report)
-            if php:
-                report.run("observe Go queues before return", observe_queues, bench, report)
-            report.phase = "return-PHP" if php else "Go"
-            report.line("replace only the Coolify image")
-            if not report.run("change image", change_image, bench, php):
-                break
-            report.run("startup", startup, bench)
-            report.run("old API tokens", original_tokens, bench, data)
-            report.compare(before, snapshot(bench, data, report))
-            chromium = report.run("Chromium", request.getfixturevalue, "browser")
+            with ExitStack() as stack:
+                old = None
+                if not php and chromium:
+                    old = report.run("keep PHP tab open", keep_php_tab, stack, chromium, bench, data)
+                before = snapshot(bench, data, report)
+                if php:
+                    report.run("observe Go queues before return", observe_queues, bench, report)
+                report.phase = "return-PHP" if php else "Go"
+                report.line("replace only the Coolify image")
+                if not report.run("change image", change_image, bench, php):
+                    break
+                report.run("startup", startup, bench)
+                report.run("old API tokens", original_tokens, bench, data)
+                report.compare(before, snapshot(bench, data, report))
+                if old:
+                    report.run("inspect open PHP tab", inspect_php_tab, old, report)
             edited = chromium and report.run("login and pages", open_pages, bench, data, report, chromium)
             exercise(bench, data, report, edited=edited or set())
         report.line(f"end, checks passed {report.checks}, failures {report.failed}, "
