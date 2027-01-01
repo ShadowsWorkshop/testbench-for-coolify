@@ -1,7 +1,8 @@
 """Edits of the Compose file of an existing service, through the API."""
 from ..bench import check, name, wait
 from ..deployment import encoded
-from ..running import IMAGE, host, inspect, running, service
+from ..running import IMAGE, host, inspect, proxy, running, service
+from .test_running_parts import _domain as _hostname, _reply, _restart, _web as _marked
 
 REDIS = "redis:7.4.7-alpine"
 POSTGRES = "postgres:17.6-alpine"
@@ -169,3 +170,34 @@ def test_PRSE_09(bench):
     _edit(bench, route, both)
     check(bench.api("GET", _part(bench, route, "api")).get("is_gzip_enabled") is False,
           "The part that was added again lost its gzip setting")
+
+
+def test_PRSE_10(bench):
+    """Move the domain of a removed service part with force_domain_override and serve it."""
+    proxy(bench)
+    hostname, first, second = _hostname(), name(), name()
+    url = f"http://{hostname}:8080"
+    route, (web, api) = service(bench, "services:\n" + _marked("web", first) + _marked("api", second), "web", "api")
+    _domain(bench, route, "api", url)
+    web, _ = _restart(bench, route, web, api)
+    _reply(hostname, "/", 200, second)
+    _edit(bench, route, "services:\n" + _marked("web", first))
+    bench.step = "Give the domain to the remaining part with force_domain_override"
+    bench.api("PATCH", route, 200, {"urls": [{"name": "web", "url": url}], "force_domain_override": True})
+    bench.step = "Read the saved domain"
+    saved = next(row["fqdn"] for row in _rows(bench, route) if row["name"] == "web")
+    check(saved == url, "The override did not save the domain")
+    _restart(bench, route, web)
+    _reply(hostname, "/", 200, first)
+
+
+def test_PRSE_11(bench):
+    """Save a domain again without force_domain_override after it was moved with it."""
+    url = _url()
+    route = _stopped(bench, _compose(_web("web"), _web("api")))
+    _domain(bench, route, "api", url)
+    _edit(bench, route, _compose(_web("web")))
+    bench.step = "Move the domain with force_domain_override"
+    bench.api("PATCH", route, 200, {"urls": [{"name": "web", "url": url}], "force_domain_override": True})
+    bench.step = "Save the same domain again without the override"
+    bench.api("PATCH", route, 200, {"urls": [{"name": "web", "url": url}]})
