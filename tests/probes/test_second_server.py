@@ -1,5 +1,6 @@
 """Compare a second SSH host with the runner's localhost server."""
 import ipaddress
+import json
 import os
 import re
 import subprocess
@@ -13,6 +14,7 @@ import pytest
 from ..bench import CheckFailed, check, docker, name, wait
 from ..deployment import containers, encoded, queue, response_at
 from ..running import host, running
+from .test_config_resources import _document
 from .test_connections import _key_pair
 from .test_copies import _mounted, _mv_db_ready, _storage
 from .test_import_restore import _import
@@ -20,7 +22,8 @@ from .test_mounts import _mount, _update
 from .test_notifications import channel, messages, one, webhook
 from .test_page_actions import _button, _named, _visible_dialog
 from .test_page_forms import settle, shown, visit
-from .test_page_server_keys import _server_key
+from .test_page_server_keys import _new_key, _server_key
+from .test_previews import MAIN, Repository
 from .test_queue import _queued, _status as _deployment_state
 from .test_running_backups import POSTGRES, _db, _executions, _file_exists, _host_output, _path, _query, _schedule, _successful
 from .test_running_databases import REDIS, _proxy as _db_proxy
@@ -2114,6 +2117,157 @@ def test_PRSS_62(bench, remote, page, request):
     _live_destination(bench, remote, request, page)
 
 
+@contextmanager
+def _authorize_on_box(entry):
+    docker("exec", BOX, "cp", "/etc/ssh/bench.pub", "/etc/ssh/bench.saved")
+    try:
+        subprocess.run(["docker", "exec", "-i", BOX, "sh", "-c", "cat >> /etc/ssh/bench.pub"],
+                       input=entry, text=True, capture_output=True, timeout=10, check=True)
+        yield
+    finally:
+        docker("exec", BOX, "mv", "/etc/ssh/bench.saved", "/etc/ssh/bench.pub")
+
+
+@contextmanager
+def _git_config_link(bench, remote, tmp_path, *, plan_on_localhost=False):
+    bench.step = "Prepare a private fixture repository on the disposable SSH host"
+    repo = Repository(tmp_path)
+    resource = {"type": "postgresql"}
+    if plan_on_localhost:
+        resource["server"] = bench.api("GET", "servers/" + bench.server)["name"]
+    document = _document({"sample": resource})
+    tip = repo.commit(MAIN, {"coolify.json": json.dumps(document)}, repo.base)
+    path = f"/root/{repo.slug}.git"
+    docker("cp", str(repo.git_dir), BOX + ":" + path)
+    private, public = _key_pair()
+    key = bench.api("POST", "security/keys", 201, {"name": name(), "private_key": private})["uuid"]
+    del private
+    # The deploy key may only read this one repository. Keep the server login key separate.
+    entry = f'restrict,command="git-upload-pack {path}" {public.strip()}\n'
+    with _authorize_on_box(entry):
+        bench.step = "Link coolify.json on the second server and wait for its first Git read"
+        data = dict(project=name(), environment="production", mode="git", auto_apply=False,
+                    repository=f"root@{ALIAS}:{path}", branch="main", source_type="deploy_key", source_uuid=key,
+                    server_uuid=remote, destination_uuid=_destination(bench, remote))
+        link = "config/links/" + bench.api("POST", "config/links", 201, data)["uuid"]
+        try:
+            first = wait(lambda: bench.api("GET", link + "/revisions"), "the initial Git revision", 45)[0]
+            error = (first.get("error") or "").lower()
+            check(first.get("commit_sha") == tip,
+                  f"Initial Git read failed. SSH refused={'permission denied' in error}, "
+                  f"host unresolved={'resolve hostname' in error}, repository missing={'not a git repository' in error}")
+            check(first["status"] == "waiting_approval", "The initial configuration plan did not wait for approval")
+            bench.step = "Confirm the same apply request works before deletion"
+            before = bench.api("POST", link + "/apply", 202, {})
+            check(before["uuid"] != first["uuid"] and before.get("commit_sha") == tip
+                  and before["status"] == "waiting_approval", "The control request did not read a new plan")
+            yield key, link, before["uuid"], tip
+        finally:
+            bench.http.delete(link)
+
+
+def _reread_config(bench, request, link, original, tip):
+    bench.step = "Read the same branch again without submitting a replacement file"
+    reply = bench.http.post(link + "/apply", json={}, timeout=60)
+    row = reply.json() if reply.status_code in (202, 422) else {}
+    fresh = bool(row.get("uuid")) and row["uuid"] != original
+    same = row.get("commit_sha") == tip
+    planned = row.get("status") == "waiting_approval"
+    error = (row.get("error") or "").lower()
+    _report(request, f"read HTTP={reply.status_code} new_revision={fresh} read_same_commit={same} "
+            f"waiting_approval={planned} failed={row.get('status') == 'failed'} "
+            f"missing_reader={'no server to read the repository' in error} SSH_refused={'permission denied' in error}")
+    return reply.status_code == 202 and fresh and same and planned
+
+
+def test_PRSS_63(bench, remote, request, tmp_path):
+    """Protect the deploy key that reads coolify.json on a second server before the first approval."""
+    with _git_config_link(bench, remote, tmp_path) as (key, link, original, tip):
+        bench.step = "Delete the key used only by the working Git configuration link"
+        code = bench.http.delete("security/keys/" + key).status_code
+        saved = any(row["uuid"] == key for row in bench.api("GET", "security/keys"))
+        linked = bench.api("GET", link)["server_uuid"] == remote
+        _report(request, f"key delete HTTP={code} key_present={saved} link_on_second_server={linked}")
+        readable = _reread_config(bench, request, link, original, tip)
+        check(code == 422 and saved and linked and readable,
+              f"Expected HTTP 422 for an in-use deploy key. Got HTTP {code}, key present={saved}, "
+              f"Git read after deletion succeeded={readable}")
+
+
+def test_PRSS_64(bench, remote, page, request, tmp_path):
+    """Delete unused SSH keys in the dashboard and keep a working coolify.json deploy key."""
+    with _git_config_link(bench, remote, tmp_path) as (key, link, original, tip):
+        unused = _new_key(bench)
+        login = _server_key(bench, remote)["uuid"]
+        keys = {item["uuid"]: item["name"] for item in bench.api("GET", "security/keys")}
+        check(len({unused, key, login}) == 3 and {unused, key, login} <= keys.keys(),
+              "Expected separate unused, Git and server keys before cleanup")
+        visit(bench, page, "/security/private-key")
+        bench.step = "Read the usage badge of the key which just fetched coolify.json"
+        edit = shown(_button(page, "Edit " + keys[key]), "the deploy key in the key list")
+        row = edit.locator("xpath=../..")
+        badge = shown(row.get_by_text(re.compile(r"^\s*(Unused|In use)\s*$", re.I)), "the key usage badge")
+        marked_unused = badge.inner_text().strip().lower() == "unused"
+        bench.step = "Confirm Delete unused keys and wait for the unused control key to disappear"
+        shown(_button(page, re.compile("^Delete unused( keys)?$", re.I)), "Delete unused keys").click()
+        dialog = shown(_visible_dialog(page), "the unused key confirmation dialog")
+        shown(_button(dialog, re.compile("^(Confirm|Continue)$", re.I)), "the cleanup confirmation").click()
+
+        def cleaned():
+            saved = {item["uuid"] for item in bench.api("GET", "security/keys")}
+            return (saved,) if unused not in saved else None
+
+        saved, = wait(cleaned, "removal of the unused control key", 25)
+        _report(request, f"deploy_key_marked_unused={marked_unused} unused_removed=True "
+                f"deploy_key_present={key in saved} server_key_present={login in saved}")
+        readable = _reread_config(bench, request, link, original, tip)
+        check(not marked_unused and key in saved and login in saved and readable,
+              f"After unused key cleanup, Git key marked unused={marked_unused}, key present={key in saved}, "
+              f"server key present={login in saved}, Git read after cleanup succeeded={readable}")
+
+
+def test_PRSS_65(bench, remote, page, request):
+    """Name the SFTP storage that still prevents key deletion after the second server changes keys."""
+    route = "servers/" + remote
+    original = _server_key(bench, remote)["uuid"]
+    title, storage_name = name(), name()
+    private, public = _key_pair()
+    key = bench.api("POST", "security/keys", 201, {"name": title, "private_key": private})["uuid"]
+    del private
+    bench.step = "Use one key for the second server and a saved SFTP backup destination"
+    with _authorize_on_box(public):
+        try:
+            bench.api("PATCH", route, 201, {"private_key_uuid": key})
+            check(_server_key(bench, remote)["uuid"] == key, "The second server did not select the shared key")
+            # Only save the reference. Do not validate the endpoint or send a backup.
+            data = dict(type="sftp", name=storage_name, endpoint=f"sftp://{S3_ADDRESS}", key="probe",
+                        private_key_uuid=key, is_usable=False)
+            storage = "s3-storages/" + bench.api("POST", "s3-storages", 201, data)["uuid"]
+        finally:
+            bench.api("PATCH", route, 201, {"private_key_uuid": original})
+
+    bench.step = "Check the only remaining use before trying to delete the old server key"
+    check(_server_key(bench, remote)["uuid"] == original and bench.api("GET", storage)["private_key_uuid"] == key,
+          "Expected only the SFTP storage to retain the key")
+    code = bench.http.delete("security/keys/" + key).status_code
+    check(code == 422, f"Expected HTTP 422 for the SFTP key. Got HTTP {code}")
+    visit(bench, page, "/security/private-key")
+    bench.step = "Compare the dashboard key list and the Used by section of the key editor"
+    edit = shown(_button(page, "Edit " + title), "the former server key")
+    marked = edit.locator("xpath=../..").get_by_text("In use", exact=True).is_visible()
+    edit.click()
+    editor = shown(page.get_by_role("dialog", name="Edit Private Key"), "the private key editor")
+    shown(editor.get_by_text("Used by", exact=True), "the key usage section")
+    disabled = shown(_button(editor, "Delete"), "the key delete button").is_disabled()
+    empty = editor.get_by_text("Nothing uses this key.", exact=True).is_visible()
+    listed = editor.get_by_text(storage_name, exact=True).is_visible()
+    _report(request, f"key delete HTTP={code} marked_in_use={marked} delete_disabled={disabled} "
+            f"nothing_uses_this_key={empty} storage_listed={listed}")
+    check(marked and disabled and listed and not empty,
+          f"HTTP 422 for the saved SFTP key. In use={marked}, Delete disabled={disabled}, "
+          f"'Nothing uses this key.'={empty}, storage listed={listed}")
+
+
 # The deletion cases must follow the cases that need the original server.
 def test_PRSS_24(bench, remote):
     """Force deletion removes the server's application and volume but preserves localhost."""
@@ -2203,3 +2357,27 @@ def test_PRSS_36(bench, second_server):
     for engine in (_inside, docker):
         check(not _app_ids(engine, waiting, stopped=True), "The queued application ran after server deletion")
         check(not _app_ids(engine, busy, stopped=True), "The active application survived server deletion")
+
+
+def test_PRSS_66(bench, second_server, request, tmp_path):
+    """Keep a working Git link when deleting the server used only to read coolify.json for localhost."""
+    remote = second_server
+    if bench.http.get("servers/" + remote).status_code == 404:
+        remote = _register(bench)
+    _validate(bench, remote, True)
+    route = "servers/" + remote
+    with _git_config_link(bench, remote, tmp_path, plan_on_localhost=True) as (key, link, original, tip):
+        bench.step = "Check the second server only reads the repository and has no deployed resources"
+        check(bench.api("GET", link)["server_uuid"] == remote, "The link did not select the second server")
+        check(not bench.api("GET", route + "/resources"), "This case needs a server with no other resources")
+        bench.step = "Delete the Git reader without force and inspect the existing link"
+        code = bench.http.delete(route).status_code
+        server = bench.http.get(route).status_code
+        reader = bench.api("GET", link)["server_uuid"]
+        saved = any(row["uuid"] == key for row in bench.api("GET", "security/keys"))
+        _report(request, f"server delete HTTP={code} server GET HTTP={server} link_has_reader={bool(reader)} "
+                f"key_present={saved} host_running={bool(_ready())}")
+        readable = _reread_config(bench, request, link, original, tip)
+        check(saved and reader and readable and (server == 200 or reader != remote),
+              f"Deleting the Git reader returned HTTP {code}, server GET HTTP {server}, "
+              f"link has a reader={bool(reader)}, key present={saved}, Git read after deletion succeeded={readable}")
