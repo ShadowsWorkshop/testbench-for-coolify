@@ -174,12 +174,13 @@ def test_PRSJ_27(bench):
     check(result.stdout == b"saved", "Recovery missed the edit made on shutdown")
 
 
-def _download(page, row, buckets):
+def _download(page, row, buckets, *, database=False):
     # The dashboard link needs the numeric record ID. The public history supplies its UUID.
     uid = _identifier(row["uuid"])
-    record = _sql(f"SELECT id FROM scheduled_volume_backup_executions WHERE uuid='{uid}'")
-    check(record.isdigit(), "No matching volume history record")
-    response = page.request.get(f"{BASE}/download/volume-backup/{record}", max_redirects=0, timeout=20000)
+    kind, route = ("database", "backup") if database else ("volume", "volume-backup")
+    record = _sql(f"SELECT id FROM scheduled_{kind}_backup_executions WHERE uuid='{uid}'")
+    check(record.isdigit(), f"No matching {kind} history record")
+    response = page.request.get(f"{BASE}/download/{route}/{record}", max_redirects=0, timeout=20000)
     if response.status not in (301, 302, 303, 307, 308):
         return response.status, response.body(), None
 
@@ -267,9 +268,7 @@ def test_PRSJ_29(bench, page):
     _recover(bench, page, app, marker, row, buckets, good, "Download did not return the complete archive")
 
 
-def test_PRSJ_30(bench, page):
-    """Keep the older volume backup downloadable when switching a saved S3 storage to another bucket."""
-    app, marker, row, storage, buckets = _stored(bench, page)
+def _change_bucket(bench, storage, buckets):
     bench.step = "Change the destination to another working bucket on the same storage"
     new = name()
     check(s3._s3("PUT", "/" + new).status_code == 200, "The new test bucket is unavailable")
@@ -281,6 +280,12 @@ def test_PRSJ_30(bench, page):
               "The new bucket did not validate")
         check(bench.api("GET", route)["bucket"] == new, "The storage did not save the new bucket")
         buckets.append(new)
+
+
+def test_PRSJ_30(bench, page):
+    """Keep the older volume backup downloadable when switching a saved S3 storage to another bucket."""
+    app, marker, row, storage, buckets = _stored(bench, page)
+    _change_bucket(bench, storage, buckets)
     good = s3._object(buckets[0], row["filename"])
     _recover(bench, page, app, marker, row, buckets, good, "Download lost track of the original bucket")
 
@@ -328,3 +333,114 @@ os.setxattr(p, 'user.xdg.tags', b'invoice,paid')
     bench.step = "Delete the document and recover it into an empty folder"
     docker("exec", docs["Id"], "rm", "/documents/" + filename)
     check(tags(_read(row)) == b"invoice,paid", "The document came back without its original file tags")
+
+
+def test_PRSJ_32(bench, page):
+    """Download and restore an older PostgreSQL backup after changing the bucket on its saved storage."""
+    storage, old = s3._valid_storage(bench)
+    route, server = files._db(bench)
+    files._write_row(server, "postgresql")
+    schedule = s3._schedule(bench, route, save_s3=True, s3_storage_uuid=storage, disable_local_backup=True)
+    row = s3._finished(bench, schedule)
+    bench.step = "Check the S3-only dump and the original download"
+    filename = files._path(row, "databases")
+    dump = s3._object(old, filename)
+    check(dump.startswith(b"PGDMP") and len(dump) == int(row["size"]), "S3 did not receive the full dump")
+    wait(lambda: not files._file_exists(filename), "the local database dump to expire", 20)
+    buckets = [old]
+    status, data, selected = _download(page, row, buckets, database=True)
+    check(status == 200 and data == dump and selected == old, f"The first download failed, HTTP {status}")
+    _change_bucket(bench, storage, buckets)
+    check(len(buckets) == 2, "The storage refused the bucket change before the download test")
+    bench.step = "Change a row and download the older backup from history"
+    files._change_row(server, "postgresql")
+    status, data, selected = _download(page, row, buckets, database=True)
+    check(s3._object(old, filename) == dump, "The dump in the original bucket changed")
+    bench.step = "Import the old file using the same saved storage and file path"
+    options = dict(source="s3", s3_storage_uuid=storage, path=filename.lstrip("/"), replace_existing=True)
+    response = bench.http.post(route + "/imports", json=options)
+    if response.status_code == 202:
+        activity = response.json()["id"]
+
+        def restored():
+            result = bench.api("GET", f"{route}/imports/{activity}")
+            if result["status"] in ("queued", "pending", "running", "in_progress"):
+                return False
+            check(result["status"] == "finished" and result["exit_code"] == 0, "The PostgreSQL import failed")
+            return True
+
+        wait(restored, "the PostgreSQL restore to finish", 60)
+    else:
+        # A working import of the very same path in the original bucket rules out a bad dump.
+        bench.step = "Check that the row survived and restore it through the original bucket"
+        check(files._query(server, "postgresql", files.READ) == files.AFTER, "The refused import changed the row")
+        storage_route = "s3-storages/" + storage
+        bench.api("PATCH", storage_route, 200, {"bucket": old})
+        check(bench.api("POST", storage_route + "/validate", 200, {}).get("valid") is True,
+              "The original bucket did not validate after switching back")
+        files._restore(bench, route, **options)
+    bench.step = "Check the original row and compare the two downloads"
+    check(files._query(server, "postgresql", files.READ) == files.BEFORE, "The original row did not come back")
+    destination = "original bucket" if selected == old else "new bucket" if selected else "server"
+    reason = "file missing" if "S3 backup was not found" in response.text else "refused"
+    imported = "accepted" if response.status_code == 202 else reason
+    result = "Restored after switching back" if response.status_code != 202 else "Import restored the row"
+    check(status == 200 and data == dump and response.status_code == 202,
+          f"Download via {destination} HTTP {status}, import HTTP {response.status_code} ({imported}). {result}")
+
+
+def _copy_state(kind, row):
+    # The database history API omits the deletion flags. Keep local files so the records remain.
+    uid = _identifier(row["uuid"])
+    return _sql("SELECT CASE WHEN r.s3_storage_deleted AND x.s3_storage_deleted THEN 'deleted' "
+                "WHEN r.s3_uploaded AND NOT r.s3_storage_deleted THEN 'kept' ELSE 'other' END "
+                f"FROM {kind}_backup_s3_replicas r JOIN scheduled_{kind}_backup_executions x "
+                f"ON r.execution_id=x.id WHERE x.uuid='{uid}'")
+
+
+def test_PRSJ_33(bench):
+    """Remove expired database and volume copies from their original bucket after a storage edit."""
+    storage, old = s3._valid_storage(bench)
+    route, server = files._db(bench)
+    files._write_row(server, "postgresql")
+    schedule = s3._schedule(bench, route, save_s3=True, s3_storage_uuid=storage,
+                            database_backup_retention_amount_s3=1, database_backup_retention_amount_locally=2)
+    first_db = s3._finished(bench, schedule)
+    app, path, _ = _application(bench)
+    s3._volume_schedule(bench, path, storage, retention_amount_s3=1, retention_amount_locally=2)
+    first_volume = _backup(bench, path)
+    first = {"database": first_db, "volume": first_volume}
+    bench.step = "Verify two local archives and two matching objects in the original bucket"
+    for kind, row in first.items():
+        local = files._backup_file(row, kind + "s")
+        check(_copy_state(kind, row) == "kept" and s3._object(old, local) == files._host_output("cat", "--", local),
+              f"The first {kind} copy did not match its local file")
+
+    buckets = [old]
+    _change_bucket(bench, storage, buckets)
+    check(len(buckets) == 2, "The storage refused the bucket change before retention")
+    new = buckets[1]
+    files._change_row(server, "postgresql")
+    _mv_put_file(app, name())
+    bench.step = "Run both schedules again with an S3 limit of one each"
+    bench.api("PATCH", schedule, 200, {"backup_now": True})
+    second_volume = _backup(bench, path)
+    second_db = s3._finished(bench, schedule, [first_db["uuid"]])
+    second = {"database": second_db, "volume": second_volume}
+    bench.step = "Check the deletion flags, both buckets and all four local archives"
+    for kind, row in second.items():
+        check(row["filename"] != first[kind]["filename"], f"The {kind} backup reused the first filename")
+        wait(lambda: _copy_state(kind, first[kind]) == "deleted", f"the first {kind} copy to expire", 25)
+        check(_copy_state(kind, row) == "kept", f"Retention marked the newest {kind} copy as deleted")
+        check(files._file_exists(first[kind]["filename"]), f"The earlier local {kind} archive disappeared")
+        local = files._backup_file(row, kind + "s")
+        check(s3._object(new, local) == files._host_output("cat", "--", local),
+              f"The newest {kind} copy is missing or incomplete")
+    remaining = s3._keys(old)
+    left = []
+    for kind, row in first.items():
+        if row["filename"].lstrip("/") in remaining:
+            check(s3._object(old, row["filename"]) == files._host_output("cat", "--", row["filename"]),
+                  f"The expired {kind} object remains but its contents changed")
+            left.append(kind)
+    check(not left, f"Retention marked old copies deleted but the original bucket still contains {', '.join(left)}")
