@@ -1,10 +1,15 @@
 """Check which Compose service values reach the running containers after edits."""
 
+from urllib.parse import urlsplit
+
 from ..bench import check, name, wait
 from ..deployment import encoded
 from ..running import host, inspect, service
 from .test_running_parts import _part
 from .test_running_services import environment, save, web
+from .test_templates import compose_config, compose_text
+from .test_templates import create as create_template
+from .test_templates import location as template_location
 
 
 def _edit(bench, route, compose):
@@ -137,3 +142,87 @@ def test_PRRT_86(bench):
     value = environment(row).get("PROBE_RESULT")
     check(value == "second", "The container kept the old Compose default" if value == "first"
           else "The container did not receive the changed Compose default")
+
+
+
+def _template_values(bench, template):
+    route = create_template(bench, template_location(bench), template)
+    bench.step = "Read the saved variables of the stopped template"
+    values = {row["key"]: row["value"] for row in bench.api("GET", route + "/envs")
+              if isinstance(row.get("value"), str)}
+    return route, values
+
+
+def test_PRRT_87(bench):
+    """Generate a 64-character session key when creating the New API template."""
+    _, values = _template_values(bench, "newapi")
+    check(bool(values.get("SERVICE_PASSWORD_POSTGRES")), "The PostgreSQL control password was not generated")
+    check(len(values.get("SERVICE_BASE64_64_SESSION_SECRET", "")) == 64,
+          "New API did not receive a 64-character session key")
+
+
+def test_PRRT_88(bench):
+    """Generate the encryption key when creating the Redis Insight template."""
+    _, values = _template_values(bench, "redis-insight")
+    check(bool(values.get("SERVICE_URL_REDISINSIGHT_5540")), "The Redis Insight control URL was not generated")
+    check(len(values.get("SERVICE_PASSWORD_RI_ENCRYPTION_KEY", "")) == 32,
+          "Redis Insight did not receive its generated encryption key")
+
+
+def test_PRRT_89(bench):
+    """Generate the initial admin token when creating the InfluxDB template."""
+    _, values = _template_values(bench, "influxdb")
+    check(bool(values.get("SERVICE_USER_INFLUXDB") and values.get("SERVICE_PASSWORD_INFLUXDB")),
+          "The InfluxDB control username or password was not generated")
+    check(bool(values.get("SERVICE_PASSWORD_INFLUXDB_TOKEN")),
+          "InfluxDB did not receive its generated initial admin token")
+
+
+def _check_template_url(values, key, port, path, title):
+    value = values.get(key, "")
+    try:
+        url = urlsplit(value)
+        paths = {path} if path else {"", "/"}
+        matches = url.scheme in {"http", "https"} and url.hostname and url.port == port and url.path in paths
+        misplaced = url.path == f"{path}:{port}"
+    except ValueError:
+        matches = misplaced = False
+    check(matches, f"{title} has its port after its path" if misplaced
+          else f"{title} does not have the expected scheme, host, port and path")
+
+
+def test_PRRT_91(bench):
+    """Put the port before the API path in the generated MindsDB URL."""
+    _, values = _template_values(bench, "mindsdb")
+    _check_template_url(values, "SERVICE_URL_MINDSDB_47334", 47334, "", "MindsDB control URL")
+    _check_template_url(values, "SERVICE_URL_API_47335", 47335, "/api", "MindsDB API URL")
+
+
+def test_PRRT_92(bench):
+    """Put the port before the backend path in the generated Rybbit URL."""
+    _, values = _template_values(bench, "rybbit")
+    _check_template_url(values, "SERVICE_URL_RYBBIT_3002", 3002, "", "Rybbit frontend control URL")
+    _check_template_url(values, "SERVICE_URL_RYBBIT_3001", 3001, "/api", "Rybbit backend URL")
+
+
+def test_PRRT_93(bench):
+    """Give Open Archiver the database name that its PostgreSQL service creates."""
+    route, values = _template_values(bench, "open-archiver")
+    bench.step = "Read Compose configuration without starting the service"
+    row = bench.api("GET", route)
+    source = compose_text(row.get("docker_compose"))
+    check(source, "The generated Open Archiver Compose file is missing")
+    config = compose_config(source, values)
+    check(isinstance(config, dict), "Docker Compose did not render the stopped Open Archiver service")
+    services = config.get("services", {})
+    app = services.get("open-archiver", {}).get("environment", {})
+    postgres = services.get("postgres", {}).get("environment", {})
+    database = postgres.get("POSTGRES_DB")
+    check(database and app.get("POSTGRES_DB") and app.get("DATABASE_URL"),
+          "Open Archiver or PostgreSQL has a missing database setting")
+    try:
+        url_path = urlsplit(app["DATABASE_URL"]).path
+    except ValueError:
+        url_path = ""
+    check(url_path == "/" + database, "The connection URL uses a database that PostgreSQL does not create")
+    check(app["POSTGRES_DB"] == database, "Open Archiver and PostgreSQL use different default database names")
