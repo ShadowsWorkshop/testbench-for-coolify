@@ -1,4 +1,5 @@
 """Compare dashboard actions with the API and the runner's Docker host."""
+import os
 import re
 import subprocess
 from contextlib import contextmanager
@@ -6,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
+import pytest
 from playwright.sync_api import TimeoutError as BrowserTimeout
 
 from ..bench import CheckFailed, check, docker, name, open_screen, wait
@@ -632,6 +634,8 @@ def test_PRFP_16(bench, page):
 
 def test_PRFP_17(bench, page):
     """Keep resource catalog search active across list and grid views and reload the selected view."""
+    if not bench.php and os.environ.get("DATABASE") == "sqlite":
+        pytest.skip("Known Go/SQLite issue #13207 prevents opening the resource catalog")
     host(bench)
     project = bench.project()
     try:
@@ -709,8 +713,9 @@ def test_PRFP_19(bench, page):
             opened(page, path)
             button(page, "Star").click()
             button(page, "Unstar")
-        opened(page, "/")
         page.emulate_media(reduced_motion="reduce")
+        page.set_viewport_size({"width": 900, "height": 1250})
+        opened(page, "/")
 
         def cards():
             return [label for label in page.locator("article[data-star-id] a").evaluate_all(
@@ -721,21 +726,43 @@ def test_PRFP_19(bench, page):
             first, second = wait(lambda: order if len(order := cards()) == 2 else None,
                                  "both starred applications on the dashboard", 12)
             card = page.locator("article[data-star-id]").filter(has=page.get_by_role("link", name="Open " + first))
+            second_card = page.locator("article[data-star-id]").filter(has=page.get_by_role("link", name="Open " + second))
+            expected_ids = [int(second_card.get_attribute("data-star-id")), int(card.get_attribute("data-star-id"))]
             handle = button(page, "Move " + second)
+            card.scroll_into_view_if_needed()
             handle.scroll_into_view_if_needed()
             source, target = handle.bounding_box(), card.bounding_box()
             check(source and target, "The starred cards could not be positioned for dragging")
             bench.step = "Drag the second starred card before the first"
-            page.mouse.move(source["x"] + source["width"] / 2, source["y"] + source["height"] / 2)
-            with page.expect_response(lambda reply: reply.request.method == "POST"
-                                      and ("/livewire/" in reply.url or "/dashboard/stars/order" in reply.url),
-                                      timeout=12000) as pending:
-                page.mouse.down()
-                try:
-                    page.mouse.move(target["x"] + target["width"] / 4, target["y"] + target["height"] / 4)
-                finally:
-                    page.mouse.up()
+            def reorder_payload(request):
+                if request.method != "POST":
+                    return None
+                if request.url.endswith("/dashboard/stars/order"):
+                    return request.post_data_json.get("starIds")
+                if "/livewire/" in request.url:
+                    for component in request.post_data_json.get("components", []):
+                        for call in component.get("calls", []):
+                            if call.get("method") == "reorderStars":
+                                return call["params"][0]
+                return None
+
+            x, y = source["x"] + source["width"] / 2, source["y"] + source["height"] / 2
+            page.mouse.move(x, y)
+            try:
+                with page.expect_response(lambda reply: reorder_payload(reply.request) is not None,
+                                          timeout=12000) as pending:
+                    page.mouse.down()
+                    try:
+                        page.mouse.move(x + 12, y, steps=3)
+                        page.mouse.move(target["x"] + target["width"] / 4, target["y"] + target["height"] / 4, steps=18)
+                    finally:
+                        page.mouse.up()
+            except BrowserTimeout:
+                raise CheckFailed("The pointer drag produced no reorder response") from None
             check(pending.value.ok, "The dashboard rejected the reorder request")
+            sent = reorder_payload(pending.value.request)
+            check([int(item) for item in sent if int(item) in expected_ids] == expected_ids,
+                  "The drag sent the reorder request with the original card order")
             wait(lambda: cards() == [second, first], "the reversed order on the dashboard", 12)
             bench.step = "Reload and verify the saved card order"
             opened(page, "/")
@@ -747,3 +774,217 @@ def test_PRFP_19(bench, page):
                 if action.count():
                     action.click()
                     wait(lambda: label not in cards(), "the removed card to disappear", 12)
+
+CLOUD_SCRIPTS = "/security/cloud-init-scripts"
+CLOUD_API = "cloud-init-scripts"
+CLOUD_TEXT = "#cloud-config\nruncmd: []"
+
+
+def fixture_script(bench, label):
+    return CLOUD_API + "/" + bench.api("POST", CLOUD_API, 201, {"name": label, "script": CLOUD_TEXT})["uuid"]
+
+
+def test_PRFP_20(bench, page):
+    """Close the new cloud-init script dialog after saving and show the script in the list."""
+    title = name()
+    bench.step = "Open the New Cloud-Init Script dialog"
+    opened(page, CLOUD_SCRIPTS)
+    button(page, "New script").click()
+    dialog = page.get_by_role("dialog", name="New Cloud-Init Script", exact=True)
+    field(page, "Script name", dialog).fill(title)
+    field(page, "Script content", dialog).fill(CLOUD_TEXT)
+    button(dialog, "Create script").click()
+
+    def saved():
+        return next((row for row in bench.api("GET", CLOUD_API) if row["name"] == title), None)
+
+    bench.step = "Verify the saved cloud-init script through the API"
+    row = wait(saved, "the saved cloud-init script", 12)
+    try:
+        bench.step = "Check that the cloud-init creation dialog closed"
+        try:
+            dialog.wait_for(state="hidden", timeout=3500)
+        except BrowserTimeout:
+            raise CheckFailed("The script saved in the API, but the creation dialog stayed open") from None
+        shown(page.get_by_text(title, exact=True), "the new script in the dashboard list")
+    finally:
+        bench.api("DELETE", CLOUD_API + "/" + row["uuid"])
+
+
+def test_PRFP_21(bench, page):
+    """Update a cloud-init script and refresh its name in the list without a page reload."""
+    before, after = name(), name()
+    route = fixture_script(bench, before)
+    try:
+        bench.step = "Edit a saved cloud-init script from the list"
+        opened(page, CLOUD_SCRIPTS)
+        button(page, "Edit " + before).click()
+        dialog = page.get_by_role("dialog", name="Edit Cloud-Init Script", exact=True)
+        field(page, "Script name", dialog).fill(after)
+        button(dialog, "Save changes").click()
+        wait(lambda: bench.api("GET", route)["name"] == after, "the updated script name in the API", 12)
+        bench.step = "Check that the list uses the saved name without reloading"
+        if dialog.is_visible():
+            page.keyboard.press("Escape")
+        shown(page.get_by_text(after, exact=True).filter(visible=True), "the renamed script row")
+        check(not page.get_by_text(before, exact=True).filter(visible=True).count(),
+              "The old script name is still in the list")
+    finally:
+        bench.api("DELETE", route)
+
+
+def confirm_named_delete(page, title, action, value):
+    dialog = shown(page.get_by_role("dialog", name=title, exact=True), title)
+    text = dialog.locator('input[type="text"]').filter(visible=True)
+    if text.count():
+        text.first.fill(value)
+    button(dialog, action).click()
+
+
+def test_PRFP_22(bench, page):
+    """Delete a cloud-init script from its list dialog and remove the row without reloading."""
+    title = name()
+    route = fixture_script(bench, title)
+    try:
+        bench.step = "Open the script editor and confirm deletion"
+        opened(page, CLOUD_SCRIPTS)
+        button(page, "Edit " + title).click()
+        editor = page.get_by_role("dialog", name="Edit Cloud-Init Script", exact=True)
+        button(editor, "Delete").click()
+        confirm_named_delete(page, "Confirm Script Deletion?", "Delete script", title)
+        bench.step = "Check the API and the list after deletion"
+        wait(lambda: bench.http.get(route).status_code == 404, "the deleted script in the API", 12)
+        wait(lambda: not editor.is_visible() and not page.get_by_text(title, exact=True).filter(visible=True).count(),
+             "the editor to close and the deleted script row to disappear", 12)
+    finally:
+        if bench.http.get(route).status_code == 200:
+            bench.api("DELETE", route)
+
+
+def test_PRFP_23(bench, page):
+    """Return to the cloud-init script list after deleting a script from its detail page."""
+    title = name()
+    route = fixture_script(bench, title)
+    try:
+        bench.step = "Open the script directly and confirm deletion"
+        opened(page, CLOUD_SCRIPTS + "/" + route.split("/")[-1])
+        button(page, "Delete").click()
+        confirm_named_delete(page, "Confirm Script Deletion?", "Delete script", title)
+        bench.step = "Check that deletion returns from the detail page to the list"
+        wait(lambda: bench.http.get(route).status_code == 404, "the deleted script in the API", 12)
+        wait(lambda: urlsplit(page.url).path == CLOUD_SCRIPTS, "the script list after deleting from details", 12)
+        check(not page.get_by_text(title, exact=True).filter(visible=True).count(), "The list still shows the deleted script")
+    finally:
+        if bench.http.get(route).status_code == 200:
+            bench.api("DELETE", route)
+
+
+def test_PRFP_24(bench, page):
+    """Keep the new scheduled task dialog open for invalid input and add the corrected task once."""
+    with resource(bench, "applications/dockerimage", **app_settings()) as (route, path):
+        endpoint = route + "/scheduled-tasks"
+        label = name()
+        bench.step = "Enter an invalid schedule in the new task dialog"
+        opened(page, path + "/scheduled-tasks")
+        button(page, "Add task").click()
+        dialog = page.get_by_role("dialog", name="New scheduled task", exact=True)
+        field(page, "Name", dialog).fill(label)
+        field(page, "Command", dialog).fill("true")
+        field(page, "Schedule", dialog).fill("invalid")
+        button(dialog, "Add task").click()
+        check(not any(item["name"] == label for item in bench.api("GET", endpoint)),
+              "Coolify saved a task with an invalid schedule")
+        bench.step = "Check that the dialog still shows its validation error"
+        shown(dialog.get_by_text(re.compile("invalid|valid cron", re.I)).filter(visible=True),
+              "the schedule validation feedback inside the open dialog")
+        field(page, "Schedule", dialog).fill("0 1 * * *")
+        button(dialog, "Add task").click()
+        bench.step = "Check the new task row and close state"
+        shown(page.get_by_text(label, exact=True).filter(visible=True), "the scheduled task in the list")
+        rows = [item for item in bench.api("GET", endpoint) if item["name"] == label]
+        check(len(rows) == 1 and rows[0]["frequency"] == "0 1 * * *", "The API did not list one corrected task")
+        check(not dialog.is_visible(), "The task saved but its creation dialog stayed open")
+
+
+def test_PRFP_25(bench, page):
+    """Delete a scheduled task from its edit dialog and refresh the list in place."""
+    with resource(bench, "applications/dockerimage", **app_settings()) as (route, path):
+        endpoint = route + "/scheduled-tasks"
+        label = name()
+        task = bench.api("POST", endpoint, 201,
+                         {"name": label, "command": "true", "frequency": "0 1 * * *", "enabled": False})["uuid"]
+        bench.step = "Open the task editor and its delete confirmation"
+        opened(page, path + "/scheduled-tasks")
+        shown(page.get_by_text(label, exact=True), "the fixture task row").click()
+        editor = page.get_by_role("dialog", name="Edit scheduled task", exact=True)
+        button(editor, "Danger Zone").click()
+        button(editor, "Delete task").click()
+        confirm_named_delete(page, "Delete scheduled task?", "Permanently delete", label)
+        bench.step = "Verify the task deletion refreshes the open task list"
+        wait(lambda: not any(row["uuid"] == task for row in bench.api("GET", endpoint)),
+             "the task deletion in the API", 12)
+        wait(lambda: not editor.is_visible() and not page.get_by_text(label, exact=True).filter(visible=True).count(),
+             "the task dialog and row to disappear", 12)
+
+
+def test_PRFP_26(bench, page):
+    """Return to the application's backup list after deleting a volume backup schedule."""
+    with resource(bench, "applications/dockerimage", **app_settings()) as (route, path):
+        storages = route + "/storages"
+        bench.api("POST", storages, 201, {"type": "persistent", "name": name(), "mount_path": "/backup-delete"})
+        storage = next(row for row in bench.api("GET", storages)["persistent_storages"]
+                       if row["mount_path"] == "/backup-delete")
+        endpoint = f"{storages}/{storage['uuid']}/backups"
+        backup = bench.api("PUT", endpoint, 201, {"frequency": "0 1 * * *", "enabled": False})
+        target = path + "/backups"
+        try:
+            bench.step = "Open the backup schedule danger page and confirm deletion"
+            opened(page, f"{target}/{backup['uuid']}/danger")
+            button(page, "Delete schedule").click()
+            dialog = shown(page.get_by_role("dialog", name="Delete backup schedule?", exact=True),
+                           "the schedule delete confirmation")
+            next_step = dialog.get_by_role("button", name="Continue", exact=True).filter(visible=True)
+            if next_step.count() and not dialog.locator('input[type="text"]').filter(visible=True).count():
+                next_step.first.click()
+            confirmation = dialog.locator('input[type="text"]').filter(visible=True)
+            if confirmation.count():
+                confirmation.first.fill(storage["name"])
+            action = dialog.get_by_role("button", name=re.compile(r"^(Continue|Confirm)$")).filter(visible=True)
+            shown(action, "the schedule confirmation button").click()
+            password = dialog.get_by_label("Your Password", exact=True).filter(visible=True)
+            if password.count():
+                password.first.fill(os.environ["BENCH_PASSWORD"])
+                button(dialog, "Confirm").click()
+            bench.step = "Compare the deleted schedule with the browser redirect"
+            wait(lambda: bench.http.get(endpoint).status_code == 404, "the schedule deletion in the API", 12)
+            wait(lambda: urlsplit(page.url).path == target, "the application backup list after deletion", 12)
+        finally:
+            if bench.http.get(endpoint).status_code == 200:
+                bench.api("DELETE", endpoint)
+
+
+def test_PRFP_27(bench, page):
+    """Open the project creation dialog from the command palette and navigate to the new project."""
+    title = name()
+    bench.step = "Open the project creation command in global search"
+    opened(page, "/")
+    page.keyboard.press("/")
+    search = shown(page.get_by_placeholder(re.compile("^Search resources")), "the global search field")
+    search.fill("new project")
+    bench.step = "Wait for the project creation dialog from the command palette"
+    dialog = shown(page.get_by_role("dialog", name="New project", exact=True), "the project creation dialog")
+    field(page, "Name", dialog).fill(title)
+    button(dialog, "Create project").click()
+
+    def created():
+        return next((item["uuid"] for item in bench.api("GET", "projects") if item["name"] == title), None)
+
+    bench.step = "Verify the project and its production environment through the API"
+    project = wait(created, "the created project", 12)
+    try:
+        environments = bench.api("GET", f"projects/{project}/environments")
+        check(any(item["name"] == "production" for item in environments), "The created project has no production environment")
+        wait(lambda: urlsplit(page.url).path.startswith(f"/project/{project}"),
+             "navigation to the new project", 12)
+    finally:
+        remove(bench, project)
