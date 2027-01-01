@@ -4,6 +4,7 @@ import os
 import subprocess
 from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import httpx
 import pytest
@@ -12,8 +13,11 @@ from ..bench import CheckFailed, check, docker, name, wait
 from ..deployment import containers, queue, response_at
 from ..running import host
 from .test_connections import _key_pair
-from .test_copies import _mounted, _storage
-from .test_running_backups import POSTGRES, _file_exists, _path, _schedule, _successful
+from .test_copies import _mounted, _mv_db_command, _mv_db_ready, _storage
+from .test_import_restore import _import
+from .test_mounts import _mount, _update
+from .test_queue import _queued, _status as _deployment_state
+from .test_running_backups import POSTGRES, _db, _file_exists, _path, _query, _schedule, _successful
 from .test_running_databases import REDIS
 from .test_schedules import _outcome, _task
 from .test_status import NGINX, _app, _deployment, _listed, _location, _service, _status, _uuid
@@ -73,18 +77,22 @@ def second_server(instance, request):
     try:
         daemon = wait(_ready, "Docker on the second server", 25)
         check(daemon != docker("info", "--format", "{{.ID}}"), "Both servers use the same Docker daemon")
-        instance.step = "Create the second server key through the API"
-        private, public = _key_pair()
-        key = instance.api("POST", "security/keys", 201, {"name": name(), "private_key": private})
-        subprocess.run(["docker", "exec", "-i", BOX, "sh", "-c", "cat > /etc/ssh/bench.pub"],
-                       input=public, text=True, capture_output=True, timeout=10, check=True)
-        del private, public
-        instance.step = "Register the second server without automatic validation"
-        data = dict(name=name(), ip=_address(), port=22, user="root", private_key_uuid=key["uuid"],
-                    instant_validate=False, proxy_type="none")
-        yield instance.api("POST", "servers", 201, data)["uuid"]
+        yield _register(instance)
     finally:
         docker("rm", "-fv", BOX)
+
+
+def _register(bench):
+    bench.step = "Create the second server key through the API"
+    private, public = _key_pair()
+    key = bench.api("POST", "security/keys", 201, {"name": name(), "private_key": private})
+    subprocess.run(["docker", "exec", "-i", BOX, "sh", "-c", "cat > /etc/ssh/bench.pub"],
+                   input=public, text=True, capture_output=True, timeout=10, check=True)
+    del private, public
+    bench.step = "Register the second server without automatic validation"
+    data = dict(name=name(), ip=_address(), port=22, user="root", private_key_uuid=key["uuid"],
+                instant_validate=False, proxy_type="none")
+    return bench.api("POST", "servers", 201, data)["uuid"]
 
 
 def _validate(bench, server, online):
@@ -380,17 +388,16 @@ def test_PRSS_11(bench, remote):
     _remote_container(bench, "cache-" + uuid)
 
 
-def test_PRSS_12(bench, remote):
-    """Route an HTTP domain through Traefik on the second server."""
+def _proxy(bench, remote):
     bench.step = "Start Traefik through the second server API"
     route = f"servers/{remote}/proxy"
     bench.api("PATCH", route, 200, {"proxy_type": "TRAEFIK"})
     wait(lambda: "coolify-proxy" in _inside("ps", "--format", "{{.Names}}").splitlines(),
          "Traefik on the second Docker host", 45)
-    domain, marker = name() + ".example.com", name()
-    _, _, container = _deploy(bench, remote, domain)
+
+
+def _request_page(bench, domain, marker):
     bench.step = "Request the unique application page through the second server proxy"
-    _inside("exec", container, "sh", "-c", 'printf %s "$1" > /usr/share/nginx/html/index.html', "sh", marker)
     url = "http://" + _address() + "/"
 
     def serves():
@@ -403,23 +410,36 @@ def test_PRSS_12(bench, remote):
     wait(serves, "the application marker through the second server proxy", 25)
 
 
+def test_PRSS_12(bench, remote):
+    """Route an HTTP domain through Traefik on the second server."""
+    _proxy(bench, remote)
+    domain, marker = name() + ".example.com", name()
+    _, _, container = _deploy(bench, remote, domain)
+    _inside("exec", container, "sh", "-c", 'printf %s "$1" > /usr/share/nginx/html/index.html', "sh", marker)
+    _request_page(bench, domain, marker)
+
+
 def _destination(bench, server):
     rows = bench.api("GET", f"servers/{server}/destinations")
     return next(row["uuid"] for row in rows if row["network"] == "coolify")
 
 
-def _both_hosts(bench, remote):
-    app = _app(bench, _location(bench))
+def _deploy_copy(bench, target):
+    bench.step = "Deploy to the second destination only"
+    result = bench.api("POST", target + "/deploy", 200, {})
+    _finish(bench, result["deployment_uuid"])
+
+
+def _both_hosts(bench, remote, app=None):
+    app = app or _app(bench, _location(bench))
     _deployment(bench, app)
     primary = _one(docker, app)
     bench.step = "Attach the second destination to the running application"
     dest = _destination(bench, remote)
     route = app + "/destinations"
     bench.api("POST", route, 201, {"destination_uuid": dest})
-    bench.step = "Deploy to the second destination only"
     target = route + "/" + dest
-    result = bench.api("POST", target + "/deploy", 200, {})
-    _finish(bench, result["deployment_uuid"])
+    _deploy_copy(bench, target)
     bench.step = "Compare the primary and additional application containers"
     check(_one(docker, app) == primary, "Deploying to the second server replaced the primary container")
     return app, target, primary, _one(_inside, app)
@@ -486,20 +506,25 @@ def _volume_app(bench, server, engine):
     return route, marker
 
 
-def _clone_across(bench, source, target):
-    first, second = (docker, _inside) if source == bench.server else (_inside, docker)
-    app, marker = _volume_app(bench, source, first)
+def _copy_volume(bench, app, target, second, mount):
     _status(bench, app, "running", 20)
     bench.step = "Clone the application and its volume data to the other server"
     data = dict(destination_uuid=_destination(bench, target), name=name(), clone_volumes=True)
     result = bench.api("POST", app + "/clone", 201, data)
     copy = "applications/" + result["uuid"]
-    volumes = _mounted(bench, copy, "/bench-data")
+    volumes = _mounted(bench, copy, mount)
     check(len(volumes) == 1, "The cloned application is missing its persistent storage")
     # The clone job transfers an archive over SSH before creating the destination volume.
     bench.step = "Wait for the background volume copy on the target server"
     wait(lambda: volumes[0]["name"] in second("volume", "ls", "-q").splitlines(), "the destination volume", 45)
     _deployment(bench, copy)
+    return copy
+
+
+def _clone_across(bench, source, target):
+    first, second = (docker, _inside) if source == bench.server else (_inside, docker)
+    app, marker = _volume_app(bench, source, first)
+    copy = _copy_volume(bench, app, target, second, "/bench-data")
     bench.step = "Read the copied file and change only the clone"
     cloned = _one(second, copy)
     wait(lambda: second("exec", cloned, "sh", "-c", "cat /bench-data/value 2>/dev/null || true") == marker,
@@ -521,8 +546,13 @@ def test_PRSS_19(bench, remote):
     _clone_across(bench, remote, bench.server)
 
 
-def test_PRSS_20(bench, remote):
-    """Keep a PostgreSQL backup and its test row on the database server."""
+def _pg_query(db, sql):
+    return _inside("exec", db, "sh", "-ec",
+                   'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -XAtq -v ON_ERROR_STOP=1 '
+                   '-U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"', "sh", sql)
+
+
+def _second_backup(bench, remote):
     data = _where(bench, remote) | {"image": POSTGRES}
     bench.step = "Start PostgreSQL on the second server"
     uuid = bench.api("POST", "databases/postgresql", 201, data)["uuid"]
@@ -533,14 +563,18 @@ def test_PRSS_20(bench, remote):
     bench.step = "Write a unique row before requesting the backup"
     marker = name()
     sql = f"CREATE TABLE probe_data (value text); INSERT INTO probe_data VALUES ('{marker}');"
-    _inside("exec", db, "sh", "-ec",
-            'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -Xq -v ON_ERROR_STOP=1 '
-            '-U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"', "sh", sql)
+    _pg_query(db, sql)
     schedule = _schedule(bench, route)
     [record] = _successful(bench, schedule)
     bench.step = "Verify the backup filename on both servers and read only the test table"
     path = _path(record, "databases")
     check(not _file_exists(path), "The second server backup was written to localhost")
+    return db, marker, path
+
+
+def test_PRSS_20(bench, remote):
+    """Keep a PostgreSQL backup and its test row on the database server."""
+    db, marker, path = _second_backup(bench, remote)
     try:
         table = docker("exec", BOX, "sh", "-ec",
                        'docker exec -i "$1" pg_restore --data-only --table=probe_data -f - < "$2"', "sh", db, path)
@@ -689,7 +723,255 @@ def test_PRSS_26(bench, remote):
         _one(_inside, other)
 
 
-# This case consumes the session's second server. Keep it last in discovery order.
+def test_PRSS_27(bench, remote):
+    """Serve the original domain and volume from a clone after deleting the localhost application."""
+    _proxy(bench, remote)
+    mount, domain, marker = "/usr/share/nginx/html", name() + ".example.com", name()
+    app = _app(bench, _location(bench), domains="http://" + domain)
+    _storage(bench, app, mount)
+    _deployment(bench, app)
+    bench.step = "Write the source page and verify its domain on localhost"
+    docker("exec", _one(docker, app), "sh", "-ec", 'printf %s "$1" > /usr/share/nginx/html/index.html', "sh", marker)
+    check(domain in _domains(bench, bench.server), "The original domain is missing on localhost")
+    copy = _copy_volume(bench, app, remote, _inside, mount)
+    bench.step = "Check the page in the copied volume before deleting the source"
+    cloned = _one(_inside, copy)
+    wait(lambda: _inside("exec", cloned, "sh", "-c", "cat /usr/share/nginx/html/index.html 2>/dev/null || true")
+         == marker, "the page in the copied volume", 10)
+    wait(lambda: _app_ids(docker, app), "the source to resume after copying", 25)
+    bench.step = "Delete the original application and wait for its container to disappear"
+    bench.api("DELETE", app + "?delete_volumes=true&docker_cleanup=false")
+    wait(lambda: bench.http.get(app).status_code == 404 and not _app_ids(docker, app, stopped=True),
+         "removal of the original application and container", 40)
+    bench.step = "Assign the original domain to the clone and redeploy it"
+    bench.api("PATCH", copy, 200, {"domains": "http://" + domain, "is_force_https_enabled": False})
+    _deployment(bench, copy)
+    check(domain not in _domains(bench, bench.server) and _domains(bench, remote).get(domain) == _address(),
+          "The domain did not move to the second server")
+    check(not _app_ids(docker, copy, stopped=True), "A clone container appeared on localhost")
+    _request_page(bench, domain, marker)
+
+
+def test_PRSS_28(bench, remote):
+    """Copy a Redis volume to localhost and keep writes on the two servers independent."""
+    bench.step = "Start Redis on the second server"
+    data = _where(bench, remote) | {"image": REDIS}
+    uuid = bench.api("POST", "databases/redis", 201, data)["uuid"]
+    route = "databases/" + uuid
+    bench.api("POST", route + "/start", 200, {})
+    _remote_container(bench, uuid)
+    _status(bench, route, "running", 75)
+
+    def redis(*args):
+        try:
+            return _inside("exec", uuid, "sh", "-ec", 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli --raw -e "$@"',
+                           "probe", *args)
+        except subprocess.CalledProcessError:
+            raise CheckFailed("The second server Redis query failed") from None
+
+    bench.step = "Persist a marker on the source before copying Redis"
+    marker, changed = name(), name()
+    wait(lambda: _inside("inspect", "-f", "{{.State.Health.Status}}", uuid) == "healthy", "healthy Redis", 35)
+    check(redis("SET", "probe", marker) == "OK" and redis("SAVE") == "OK", "Redis did not save the test key")
+    started = _inside("inspect", "-f", "{{.State.StartedAt}}", uuid)
+    bench.step = "Clone Redis to localhost and wait for the source to resume"
+    data = dict(destination_uuid=_destination(bench, bench.server), name=name(), clone_volumes=True)
+    copy = "databases/" + bench.api("POST", route + "/clone", 201, data)["uuid"]
+
+    def resumed():
+        return uuid in _helpers(_inside) and _inside("inspect", "-f", "{{.State.StartedAt}}", uuid) != started
+
+    wait(resumed, "Redis to resume on the second server after the copy", 55)
+    bench.api("POST", copy + "/start", 200, {})
+    local = _mv_db_ready(bench, copy, "redis")
+    bench.step = "Read and change the cloned key only on localhost"
+    check(_mv_db_command("redis", local, ("GET", "probe")) == marker, "The local clone lost the Redis key")
+    check(_mv_db_command("redis", local, ("SET", "probe", changed)) == "OK" and
+          _mv_db_command("redis", local, ("GET", "probe")) == changed, "The local clone did not keep its update")
+    check(redis("GET", "probe") == marker, "Updating the copy changed Redis on the second server")
+
+
+def test_PRSS_29(bench, remote):
+    """Restore a second-server PostgreSQL backup on localhost without changing the source database."""
+    db, marker, path = _second_backup(bench, remote)
+    bench.step = "Change the source row after the backup"
+    changed = name()
+    _pg_query(db, f"UPDATE probe_data SET value = '{changed}'")
+    target, local = _db(bench)
+    with TemporaryDirectory() as directory:
+        bench.step = "Transfer the completed archive to localhost for a server file import"
+        archive = Path(directory) / Path(path).name
+        docker("cp", BOX + ":" + path, str(archive))
+        check(archive.is_file() and archive.stat().st_size > 0, "The transferred backup is empty")
+        check(_import(bench, target, str(archive)) == "finished", "The import on localhost failed")
+    bench.step = "Compare the restored snapshot with the later row on the second server"
+    sql = "SELECT value FROM probe_data"
+    check(_query(local, "postgresql", sql) == marker, "Localhost did not restore the row from the backup")
+    check(_pg_query(db, sql) == changed, "The import replaced data on the source server")
+
+
+def test_PRSS_30(bench, remote):
+    """Run a scheduled task only in the second server's worker when both services have a worker."""
+    compose = f"""services:
+  web:
+    image: {NGINX}
+  worker:
+    image: {NGINX}
+"""
+    _, local_id = _service(bench, _location(bench), compose)
+    other, other_id = _service(bench, _where(bench, remote), compose)
+    wait(lambda: {"web-" + local_id, "worker-" + local_id} <= _helpers(docker),
+         "both localhost service containers", 35)
+    _status(bench, other, "running", 75)
+    worker = _remote_container(bench, "worker-" + other_id)
+    sibling = _remote_container(bench, "web-" + other_id)
+    marker = name()
+    task = _task(bench, other, f"echo {marker} > /tmp/worker-task", container="worker")
+    try:
+        bench.step = "Wait for the scheduled minute and compare the two services"
+        _outcome(bench, task, timeout=78)
+        read = ("sh", "-c", "cat /tmp/worker-task 2>/dev/null || true")
+        check(_inside("exec", worker, *read) == marker, "The second server worker did not run its task")
+        check(not _inside("exec", sibling, *read), "The web container ran the worker task")
+        for part in ("worker-", "web-"):
+            check(not docker("exec", part + local_id, *read), "The second server task also ran on localhost")
+    finally:
+        bench.api("DELETE", task)
+
+
+def test_PRSS_31(bench, remote):
+    """Recover a build slot after the second server goes offline during a deployment."""
+    app, marker = _slow_app(bench, remote, 15)
+    control = _app(bench, _location(bench))
+    with _limits(bench, remote, 1) as pending:
+        interrupted = queue(bench, _uuid(app))
+        pending.append(interrupted)
+        bench.step = "Wait for the deployment to run on the second server before stopping it"
+        wait(lambda: interrupted in _helpers(_inside) and _deployment_state(bench, interrupted) == "in_progress",
+             "an active deployment and its second server helper", 35)
+        with _outage(bench, remote):
+            bench.step = "Deploy a control application while the second server is down"
+            pending.append(queue(bench, _uuid(control)))
+            _finish(bench, pending[-1])
+            primary = _one(docker, control)
+        bench.step = "Check the interrupted deployment after SSH and Docker recover"
+        wait(lambda: _deployment_state(bench, interrupted) not in ("queued", "pending", "in_progress"),
+             "a final state for the interrupted deployment", 45)
+        check(_deployment_state(bench, interrupted) == "failed",
+              "The interrupted deployment did not end as failed")
+        check(not _app_ids(_inside, app), "The interrupted first build left a running application")
+        pending.append(queue(bench, _uuid(app)))
+        _finish(bench, pending[-1])
+        bench.step = "Read the new build on the recovered server and verify the control container"
+        page = _inside("exec", _one(_inside, app), "wget", "-qO-", "http://127.0.0.1/")
+        check(page == marker, "The recovered server did not serve the new deployment")
+        check(_one(docker, control) == primary and not _app_ids(docker, app, stopped=True),
+              "The retry changed localhost or ran on the wrong host")
+
+
+def test_PRSS_32(bench, remote):
+    """Change SSH address and port with a live volume and redeploy on the same Docker host."""
+    app, marker = _volume_app(bench, remote, _inside)
+    original = _one(_inside, app)
+    route = f"servers/{remote}"
+    before = bench.api("GET", route)
+    try:
+        bench.step = "Switch to the second SSH port and the server's Docker network alias"
+        bench.api("PATCH", route, 201, {"ip": ALIAS, "port": 2222})
+        current = _validate(bench, remote, True)
+        check(current["ip"] == ALIAS and int(current["port"]) == 2222, "The new SSH endpoint was not saved")
+        check(_one(_inside, app) == original, "Editing the SSH endpoint replaced the live application")
+        _deployment(bench, app)
+        bench.step = "Read the original volume from the replacement container on the second host"
+        replacement = _remote_container(bench, _uuid(app) + "-.*", 15)
+        check(replacement != original, "The application was not redeployed through the new endpoint")
+        check(_inside("exec", replacement, "sh", "-c", "cat /bench-data/value 2>/dev/null || true") == marker,
+              "The redeployed container lost its data after the SSH change")
+        _status(bench, app, "running", 25)
+        rows = bench.api("GET", route + "/resources")
+        check(sum(row["uuid"] == _uuid(app) for row in rows) == 1, "The SSH change lost or duplicated the application")
+    finally:
+        step = bench.step
+        bench.api("PATCH", route, 201, {"ip": before["ip"], "port": before["port"]})
+        _validate(bench, remote, True)
+        bench.step = step
+
+
+def test_PRSS_33(bench, remote):
+    """Redeploy an edited file mount to the additional server and keep the primary container."""
+    app = _app(bench, _location(bench))
+    path = "/usr/share/nginx/html/fixture.txt"
+    original, edited = name(), name()
+    storage = _mount(bench, _uuid(app), path, content=original)
+    _, target, primary, other = _both_hosts(bench, remote, app)
+    read = ("sh", "-c", 'cat "$1" 2>/dev/null || true', "sh", path)
+    bench.step = "Check the initial managed file in both containers"
+    for engine, container in ((docker, primary), (_inside, other)):
+        check(engine("exec", container, *read) == original,
+              "The managed file is absent or wrong before the edit")
+    _update(bench, _uuid(app), storage, content=edited)
+    _deploy_copy(bench, target)
+    bench.step = "Read the edited mount inside the replacement container on the second server"
+    replacement = _one(_inside, app)
+    check(_one(docker, app) == primary and replacement != other, "The wrong destination was redeployed")
+    check(_inside("exec", replacement, *read) == edited, "The additional server did not mount the edited file")
+
+
+def test_PRSS_34(bench, remote):
+    """Refresh the additional server's .env and runtime value without redeploying localhost."""
+    app = _app(bench, _location(bench))
+    original, edited = name(), name()
+    data = dict(key="PRSS_VALUE", value=original, is_runtime=True, is_buildtime=False)
+    bench.api("POST", app + "/envs", 201, data)
+    _, target, primary, other = _both_hosts(bench, remote, app)
+    path = "/data/coolify/applications/" + _uuid(app) + "/.env"
+    read = ("sh", "-c", 'printf %s "$PRSS_VALUE"')
+    bench.step = "Verify the original runtime value on both servers"
+    for engine, container in ((docker, primary), (_inside, other)):
+        check(engine("exec", container, *read) == original,
+              "The original variable did not reach both servers")
+    bench.api("PATCH", app + "/envs", 201, data | {"value": edited})
+    _deploy_copy(bench, target)
+    bench.step = "Compare the two running values and the second server's .env file"
+    replacement = _one(_inside, app)
+    check(replacement != other and _one(docker, app) == primary, "The wrong container was replaced")
+    check(docker("exec", primary, *read) == original,
+          "The additional deployment changed the primary container's environment")
+    check(_inside("exec", replacement, *read) == edited,
+          "The second server kept the old runtime variable")
+    # Only read the generated test value. Never include the environment file in a report.
+    line = docker("exec", BOX, "sh", "-c", 'grep "^PRSS_VALUE=" "$1" || true', "sh", path)
+    check(edited in line and original not in line, "The generated .env file did not replace the old value")
+
+
+def test_PRSS_35(bench, remote):
+    """Free one of two busy servers and start only that server's queued build."""
+    with _limits(bench, remote, 1) as pending:
+        local, _ = _slow_app(bench, bench.server, 2)
+        other, _ = _slow_app(bench, remote, 8)
+        _parallel(bench, remote, pending, 35)
+        local_busy, second_busy = pending
+        local_next = _queued(bench, pending, _uuid(local))
+        second_next = _queued(bench, pending, _uuid(other))
+        bench.step = "Cancel the second server build while localhost still has a full queue"
+        bench.api("POST", f"deployments/{second_busy}/cancel", 200, {})
+
+        def admitted():
+            active = _helpers(docker)
+            check(local_busy in active, "The localhost build ended before the queue comparison")
+            check(local_next not in active and _deployment_state(bench, local_next) == "queued",
+                  "Freeing the second server also released a busy localhost slot")
+            return second_next in _helpers(_inside)
+
+        wait(admitted, "only the second server to start its next build", 25)
+        _finish(bench, local_busy, local_next, second_next)
+        bench.step = "Check the cancelled job and the two completed applications"
+        check(_deployment_state(bench, second_busy) == "cancelled-by-user", "The cancelled build restarted")
+        _one(docker, local)
+        _one(_inside, other)
+
+
+# The deletion cases must follow the cases that need the original server.
 def test_PRSS_24(bench, remote):
     """Force deletion removes the server's application and volume but preserves localhost."""
     app, _ = _volume_app(bench, remote, _inside)
@@ -716,3 +998,47 @@ def test_PRSS_24(bench, remote):
     finally:
         if volume in docker("volume", "ls", "-q").splitlines():
             docker("volume", "rm", volume)
+
+
+def test_PRSS_36(bench, second_server):
+    """Delete a server with a queued deployment while a localhost build continues."""
+    remote = second_server
+    # PRSS-24 can have removed the registration in a full run. Reuse the same Docker daemon.
+    if "PRSS-24" in os.environ["CASES"].split() and bench.http.get(f"servers/{remote}").status_code == 404:
+        remote = _register(bench)
+    _validate(bench, remote, True)
+    route = f"servers/{remote}"
+    bench.step = "Give the second server one slot and prepare a waiting application"
+    bench.api("PATCH", route, 201, {"concurrent_builds": 1})
+    waiting = _app(bench, _where(bench, remote))
+    pending = []
+    (control, marker), (busy, _) = _parallel(bench, remote, pending, 30)
+    local_job, remote_job = pending
+    queued = _queued(bench, pending, _uuid(waiting))
+    bench.step = "Delete the second server while the first build runs and the second waits"
+    check(remote_job in _helpers(_inside) and _deployment_state(bench, queued) == "queued",
+          "The second server was no longer busy with one deployment waiting")
+    bench.api("DELETE", route + "?force=true&remove_resources_from_server=true")
+    bench.step = "Wait for the deleted server and its applications to disappear"
+    wait(lambda: all(bench.http.get(path).status_code == 404 for path in (route, busy, waiting)),
+         "removal of the server and both applications", 65)
+    _finish(bench, local_job)
+    bench.step = "Verify the independent localhost build and both deleted deployments"
+    page = docker("exec", _one(docker, control), "wget", "-qO-", "http://127.0.0.1/")
+    check(page == marker, "Deleting the second server interrupted the localhost deployment")
+
+    def ended(job):
+        response = bench.http.get("deployments/" + job)
+        if response.status_code == 404:
+            return True
+        check(response.status_code == 200, "Could not read the deployment after server deletion")
+        status = response.json()["status"]
+        check(status != "finished", "A deployment succeeded after its server was deleted")
+        return status in ("failed", "cancelled-by-user", "skipped")
+
+    wait(lambda: ended(queued), "the queued deployment to disappear or end after server deletion", 20)
+    wait(lambda: ended(remote_job), "the active deployment to disappear or end after server deletion", 20)
+    for engine in (_inside, docker):
+        check(not {remote_job, queued} & _helpers(engine), "A build helper survived deletion of its server")
+        check(not _app_ids(engine, waiting, stopped=True), "The queued application ran after server deletion")
+        check(not _app_ids(engine, busy, stopped=True), "The active application survived server deletion")
