@@ -9,6 +9,7 @@ from ..bench import CheckFailed, check, docker, name, wait
 from ..deployment import containers
 from ..running import database, host, inspect
 from .test_queue import _app
+from .test_running_backups import _path, _size
 from .test_schedules import POSTGRES, _backup, _history, _setup_cleanup
 
 
@@ -269,8 +270,14 @@ def test_PRSJ_13(bench):
 
     bench.step = "Check the saved backup execution"
     row = wait(completed, "a completed scheduled database backup", 45)
-    check(row["status"] == "success" and row.get("filename") and int(row.get("size") or 0) > 0,
-          "The scheduled backup did not save a nonempty file")
+    check(row["status"] == "success", "The scheduled backup execution reported failure")
+    reported = row.get("size")
+    check(reported is not None, "The successful backup execution is missing its size field")
+    check(str(reported).isdigit() and int(reported) > 0, "The successful backup execution has no positive size")
+    filename = _path(row, "databases")
+    actual = _size(filename)
+    check(actual > 0, "The scheduled backup file exists but is empty")
+    check(actual == int(reported), "The scheduled backup file size differs from the execution size")
 
 
 def test_PRSJ_14(bench):

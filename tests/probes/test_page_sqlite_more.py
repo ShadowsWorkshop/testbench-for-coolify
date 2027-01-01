@@ -16,10 +16,13 @@ def _place(bench):
     return project, environment
 
 
-def _json(bench, page, path, **query):
+def _json(bench, page, path, *, canvas_team=None, **query):
     bench.step = f"Read {path.split('?')[0]}"
+    headers = {"Accept": "application/json"}
+    if canvas_team is not None:
+        headers["X-Canvas-Team"] = str(canvas_team)
     response = page.request.get(path, params=query, timeout=8000, max_redirects=0,
-                                headers={"Accept": "application/json"})
+                                headers=headers)
     check(response.status == 200, f"Expected HTTP 200, got {response.status}")
     check("application/json" in response.headers.get("content-type", ""), "Expected a JSON response")
     return response.json()
@@ -117,16 +120,18 @@ def test_PRSM_13(bench, page):
     check(isinstance(status, dict) and status, "The server status has no data")
 
 
-def _write(bench, page, method, path, data=None):
+def _write(bench, page, method, path, data=None, *, canvas_team=None):
     if page.url == "about:blank":
         page.goto("/", timeout=10000)
     cookies = {cookie["name"]: cookie["value"] for cookie in page.context.cookies([page.url])}
     token = cookies.get("XSRF-TOKEN-HTTP") or cookies.get("XSRF-TOKEN")
     check(token, "The dashboard CSRF cookie is missing")
     bench.step = f"Send {method} to {path}"
+    headers = {"X-XSRF-TOKEN": unquote(token), "Accept": "application/json", "Referer": page.url}
+    if canvas_team is not None:
+        headers["X-Canvas-Team"] = str(canvas_team)
     response = page.request.fetch(path, method=method, data=data, timeout=10000, max_redirects=0,
-                                  headers={"X-XSRF-TOKEN": unquote(token), "Accept": "application/json",
-                                           "Referer": page.url})
+                                  headers=headers)
     check(response.status in (200, 201, 204, 302, 303), f"Dashboard write returned HTTP {response.status}")
 
 
@@ -167,9 +172,8 @@ def test_PRSM_18(bench, page):
     label = name()
     _write(bench, page, "POST", f"/project/{project}/environment/{env}/edit",
            {"name": label, "description": "Saved in the dashboard"})
-    rows = bench.api("GET", f"projects/{project}/environments")
-    saved = next(row for row in rows if row["uuid"] == env)
-    check(saved["name"] == label and saved["description"] == "Saved in the dashboard",
+    saved = bench.api("GET", f"projects/{project}/{env}")
+    check(saved.get("name") == label and saved.get("description") == "Saved in the dashboard",
           "The environment edit did not persist")
 
 
@@ -212,7 +216,8 @@ def test_PRSM_21(bench, page):
         "docker_registry_image_tag": "1.29.4-alpine", "ports_exposes": "80", "autogenerate_domain": False,
     })["uuid"]
     description = name()
-    _write(bench, page, "PATCH", f"/canvas/api/applications/{app}", {"description": description})
+    team = bench.api("GET", "teams/current")["id"]
+    _write(bench, page, "PATCH", f"/canvas/api/applications/{app}", {"description": description}, canvas_team=team)
     check(bench.api("GET", f"applications/{app}")["description"] == description,
           "The canvas edit did not save the description")
 
@@ -230,5 +235,6 @@ def test_PRSM_23(bench, page):
     bench.api("POST", f"projects/{project}/envs", 201, {"key": "BENCH_CANVAS", "value": "saved"})
     path = f"/shared-variables/project/{project}/canvas"
     _open(bench, page, [("project variable canvas", path)])
-    graph = _json(bench, page, f"/canvas/api/shared-variables/project/{project}/canvas")
+    team = bench.api("GET", "teams/current")["id"]
+    graph = _json(bench, page, f"/canvas/api/shared-variables/project/{project}/canvas", canvas_team=team)
     check("BENCH_CANVAS" in json.dumps(graph), "The project variable is missing from the canvas")
