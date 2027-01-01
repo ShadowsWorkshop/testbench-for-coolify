@@ -3,6 +3,8 @@ import os
 import re
 import subprocess
 import time
+from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -10,9 +12,10 @@ from ..bench import CheckFailed, check, docker, name, wait
 from ..deployment import create, encoded, queue, set_marker
 from ..running import database, host, inspect, proxy, service, skipped_start
 from ..workloads import healthy
+from .test_compose_apps import deploy as _compose_deploy, part as _compose_part, register as _compose_register
 from .test_maintenance import _http as _proxy_http
 from .test_mounts import _matches, _mount
-from .test_running_parts import _part, _restart, _web
+from .test_running_parts import _cache, _part, _redis_port, _restart, _web
 from .test_static_sites import _git_site, repository
 
 SECOND = 10 ** 9
@@ -82,8 +85,30 @@ def _read(bench, route, fields):
     row = bench.api("GET", route)
     settings = row.get("settings") or {}
     for key, expected in fields.items():
-        actual = row.get("fqdn", row.get(key)) if key in ("domains", "url") else row.get(key, settings.get(key))
+        if key == "domains":
+            wanted = _domain_ports(expected)
+            saved = _domain_ports(row.get("fqdn"))
+            check(saved.keys() == wanted.keys(), "API readback differs for the domain set")
+            overrides = row.get("domain_port_overrides")
+            if isinstance(overrides, dict):
+                saved.update(_domain_ports(",".join(overrides), overrides))
+            for domain, port in saved.items():
+                check(domain in wanted and (str(port) == str(wanted[domain])
+                      or (port is None and not isinstance(overrides, dict))),
+                      "API readback differs for a domain port")
+            continue
+        actual = row.get("fqdn", row.get(key)) if key == "url" else row.get(key, settings.get(key))
         check(str(actual) == str(expected), f"API readback differs for {key}")
+
+
+def _domain_ports(value, overrides=None):
+    domains = {}
+    for domain in (value or "").split(","):
+        if domain.strip():
+            parts = urlsplit(domain.strip())
+            domains[parts.scheme, parts.hostname, parts.path or "/"] = (
+                overrides[domain] if overrides is not None else parts.port)
+    return domains
 
 
 def _save(bench, route, **fields):
@@ -446,15 +471,20 @@ def test_PRRT_22(bench):
     first = "services:\n" + _web("web", name(), "    restart: unless-stopped\n")
     route, (old,) = service(bench, first, "web")
     next_compose = first.replace("unless-stopped", "on-failure:3")
-    bench.step = "Save the changed service restart policy"
-    bench.api("PATCH", route, 200, {"docker_compose_raw": encoded(next_compose)})
-    bench.step = "Read the saved service Compose file through the API"
-    saved = bench.api("GET", route).get("docker_compose_raw")
-    check(isinstance(saved, str) and ("on-failure:3" in saved or saved == encoded(next_compose)),
-          "The saved Compose file does not show the new restart policy")
+    _save_compose(bench, route, next_compose, "on-failure:3")
     row, = _restart(bench, route, old)
     check(row["HostConfig"]["RestartPolicy"] == {"Name": "on-failure", "MaximumRetryCount": 3},
           "Docker did not apply the changed restart policy")
+
+
+def _save_compose(bench, route, compose, fragment=None):
+    bench.step = "Save the changed service Compose file"
+    bench.api("PATCH", route, 200, {"docker_compose_raw": encoded(compose)})
+    bench.step = "Read the saved service Compose file through the API"
+    saved = bench.api("GET", route).get("docker_compose_raw")
+    check(isinstance(saved, str) and (saved in (compose, encoded(compose)) or
+                                     (fragment is not None and fragment in saved)),
+          "The saved Compose file does not show the change")
 
 
 def test_PRRT_23(bench):
@@ -559,3 +589,127 @@ def test_PRRT_28(bench):
     _healthy(old)
     _save(bench, route, health_check_host="localhost")
     _healthy(_deploy(bench, route, old["Id"], health_port=8080))
+
+
+def test_PRRT_29(bench):
+    """Connect an existing Compose application to its predefined network on redeploy."""
+    compose = "services:\n" + _web("web", name())
+    with repository(bench, {"docker-compose.yaml": compose}) as url:
+        app = _compose_register(bench, SimpleNamespace(url=url))
+        route = "applications/" + app
+        _save(bench, route, connect_to_docker_network=False)
+        _compose_deploy(bench, app)
+        row = _compose_part(bench, app)
+        check("coolify" not in row["NetworkSettings"]["Networks"], "The predefined network was already connected")
+        _save(bench, route, connect_to_docker_network=True)
+        _compose_deploy(bench, app)
+        row = _compose_part(bench, app)
+        check("coolify" in row["NetworkSettings"]["Networks"], "The application did not join the predefined network")
+
+
+def test_PRRT_30(bench):
+    """Run the saved quoted post-deployment command on the named Compose service only."""
+    compose = "services:\n" + _web("web", name()) + _web("worker", name())
+    with repository(bench, {"docker-compose.yaml": compose}) as url:
+        app = _compose_register(bench, SimpleNamespace(url=url))
+        route = "applications/" + app
+        _compose_deploy(bench, app)
+        _save(bench, route, post_deployment_command_container="worker",
+              post_deployment_command="""printf '%s' 'worker "$PRRT_ONLY"' > /tmp/prrt-target.txt""")
+        _compose_deploy(bench, app)
+        worker, web = (_compose_part(bench, app, part) for part in ("worker", "web"))
+        bench.step = "Check that only the named service part has the hook file"
+        check(_matches(worker, "/tmp/prrt-target.txt", 'worker "$PRRT_ONLY"'), "The named part lacks the hook marker")
+        check(docker("exec", web["Id"], "sh", "-c", "test ! -e /tmp/prrt-target.txt && printf absent || printf present") == "absent",
+              "The sibling part also ran the hook")
+
+
+def test_PRRT_31(bench):
+    """Make an existing service volume read-only without hiding its saved file."""
+    mount = "    volumes:\n      - probe:/probe\n"
+    compose = "services:\n" + _web("web", name(), mount) + "volumes:\n  probe:\n"
+    route, (old,) = service(bench, compose, "web")
+    docker("exec", old["Id"], "sh", "-c", "printf '%s' kept > /probe/prrt.txt")
+    changed = compose.replace("probe:/probe", "probe:/probe:ro")
+    _save_compose(bench, route, changed, "probe:/probe:ro")
+    row, = _restart(bench, route, old)
+    bench.step = "Read the retained file and the Docker mount mode"
+    volume = next((entry for entry in row["Mounts"] if entry["Destination"] == "/probe"), {})
+    check(volume.get("RW") is False, "Docker did not mount the volume read-only")
+    check(_matches(row, "/probe/prrt.txt", "kept"), "The read-only mount lost its existing file")
+
+
+def test_PRRT_32(bench):
+    """Use the changed public timeout on a running service database proxy."""
+    route, (cache,) = service(bench, "services:\n" + _cache(), "cache")
+    part = _part(bench, route, "cache", "databases")
+    port = 18774
+    _save(bench, part, is_public=True, public_port=port)
+    wait(lambda: _redis_port(port), "a Redis reply through the public proxy", 20)
+    _save(bench, part, public_port_timeout=7)
+    proxy_name = part.rsplit("/", 1)[1] + "-proxy"
+    bench.step = "Read the changed timeout in the running proxy"
+
+    def configured():
+        try:
+            return "proxy_timeout 7s;" in docker("exec", proxy_name, "cat", "/etc/nginx/nginx.conf")
+        except subprocess.CalledProcessError:
+            return False
+
+    wait(configured, "the saved timeout in the proxy file", 25)
+    check(_redis_port(port), "The changed public proxy does not answer Redis requests")
+
+
+def test_PRRT_33(bench):
+    """Remove generated Coolify metadata variables from the next application container."""
+    route, _, old = _app(bench, include_coolify_default_variables=True)
+    prefixes = ("COOLIFY_APP_NAME=", "COOLIFY_PROJECT_NAME=", "COOLIFY_ENVIRONMENT_NAME=", "COOLIFY_SERVER_IP=")
+    check(any(item.startswith(prefixes) for item in old["Config"]["Env"]),
+          "The first release did not have generated Coolify metadata variables")
+    _save(bench, route, include_coolify_default_variables=False)
+    row = _deploy(bench, route, old["Id"])
+    bench.step = "Read generated keys from the new Docker environment"
+    check(not any(item.startswith(prefixes) for item in row["Config"]["Env"]),
+          "The new release still has generated Coolify metadata variables")
+
+
+def test_PRRT_34(bench):
+    """Apply a new HTTP basic auth username through the application proxy."""
+    proxy(bench)
+    hostname = name() + ".127.0.0.1.sslip.io"
+    password = name()
+    route, marker, old = _app(bench, domains="http://" + hostname, is_http_basic_auth_enabled=True,
+                              http_basic_auth_username="old-reader", http_basic_auth_password=password)
+
+    def answered(user, status):
+        reply = _proxy_http(hostname, auth=(user, password))
+        return reply is not None and reply.status_code == status and (status != 200 or reply.text == marker)
+
+    bench.step = "Verify the original account through the proxy"
+    wait(lambda: answered("old-reader", 200), "an authenticated response with the old user", 15)
+    _save(bench, route, http_basic_auth_username="new-reader")
+    _deploy(bench, route, old["Id"])
+    bench.step = "Check both usernames through the proxy"
+    wait(lambda: answered("new-reader", 200) and answered("old-reader", 401),
+         "the new user to work and the old user to be refused", 15)
+
+
+def test_PRRT_35(bench):
+    """Turn Docker init on for an existing application on redeploy."""
+    route, _, old = _app(bench, custom_docker_run_options="--init=false")
+    check(not old["HostConfig"].get("Init"), "Docker init was already enabled")
+    _save(bench, route, custom_docker_run_options="--init=true")
+    row = _deploy(bench, route, old["Id"])
+    check(row["HostConfig"].get("Init") is True, "Docker did not enable init")
+
+
+def test_PRRT_36(bench):
+    """Remove an explicit retry limit after deleting the service restart policy."""
+    base = "services:\n" + _web("web", name())
+    route, (old,) = service(bench, base + "    restart: on-failure:3\n", "web")
+    check(old["HostConfig"]["RestartPolicy"] == {"Name": "on-failure", "MaximumRetryCount": 3},
+          "The initial restart policy is missing")
+    _save_compose(bench, route, base)
+    row, = _restart(bench, route, old)
+    check(row["HostConfig"]["RestartPolicy"]["MaximumRetryCount"] == 0,
+          "Docker kept the retry limit from the removed restart policy")
