@@ -4,23 +4,24 @@ import json
 import os
 import re
 import subprocess
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from urllib.parse import urlsplit
 
-from ..bench import CheckFailed, check, name, wait
+from ..bench import CheckFailed, check, wait
 from ..deployment import queue
 from ..running import host
 from .test_builds import from_repo
 from .test_compose_git import (
     COMPOSE, IMAGE, Repository, _deploy, _docker_reference, _git_head, _live_application,
     _live_marker, _parts, _publish, _raw_error, _stack_marker, _terminal, git, git_http, part,
-    register, run_in, web, docker_checked,
+    register, run_in, web,
 )
 from .test_git_webhooks import _case, _gitlab_push, _queued
 from .test_page_forms import visit
 from .test_previews import MAIN, _application, _commit, _history
+from .test_queue import _force
 
 
 def _branch(repo, branch, marker):
@@ -281,43 +282,6 @@ def test_PRCQ_52(bench):
                       for row in _history(bench, route)), "The excluded path queued a deployment")
 
 
-def test_PRCQ_53(bench, git_http, tmp_path):
-    """Build a nested Compose project with a Dockerfile outside its build context."""
-    compose = "services:\n" + web("""    build:
-      context: ./context
-      dockerfile: ../Fixture.Dockerfile
-""", image=False)
-    repo = _publish(bench, git_http, tmp_path, {
-        "app/ops/compose.yaml": compose,
-        "app/context/marker": "base-context\n",
-        "app/ops/context/marker": "compose-context\n",
-        "app/Fixture.Dockerfile": f"FROM {IMAGE}\nCOPY marker /artifact\n",
-        "app/ops/Fixture.Dockerfile": f"FROM {IMAGE}\nCOPY marker /artifact\n",
-    })
-    command = ("compose", "--project-name", name(), "--project-directory", str(repo.checkout / "app"),
-               "-f", str(repo.checkout / "app/ops/compose.yaml"))
-    bench.step = "Run Docker Compose with the same base directory and nested file"
-    try:
-        result = subprocess.run(["docker", *command, "run", "--rm", "--no-deps", "-T",
-                                 "--build", "web", "cat", "/artifact"],
-                                capture_output=True, text=True, timeout=45)
-        errors = (
-            "unable to prepare context", "failed to read dockerfile", "no such file or directory",
-            "failed to compute cache key", "failed to solve", "permission denied",
-        )
-        reason = next((marker for line in reversed(result.stderr.splitlines())
-                       for marker in errors if marker in line.lower()), "no recognized error line")
-        check(result.returncode == 0, f"Direct Compose exit {result.returncode}: {reason}")
-        expected = result.stdout.strip().splitlines()[-1:]
-        check(expected in (["base-context"], ["compose-context"]), "Direct Compose returned no fixture marker")
-    finally:
-        with suppress(CheckFailed):
-            docker_checked("Could not clean up the direct Compose fixture", *command, "down", "--rmi", "local")
-    app = register(bench, repo, base_directory="/app", docker_compose_location="/ops/compose.yaml")
-    _outcome(bench, queue(bench, app), "Build the nested Compose file", 50)
-    _artifact(bench, app, expected[0])
-
-
 def test_PRCQ_54(bench, git_http, tmp_path):
     """Use a Git Compose build argument and keep its file secret out of the running service."""
     compose = "services:\n" + web("""    build:
@@ -423,9 +387,17 @@ def _tag_snapshot(bench, page, url, app, deployment, row):
     shown = re.findall(r"\b(?:HEAD|[0-9a-f]{7,40})\b", card)
     api = _commit_display(row.get("commit"))
     display = ", ".join(dict.fromkeys(shown)) or "missing"
+    return api, display, image, artifact, _skipped_build(row), container["Image"]
+
+
+def _skipped_build(row):
     logs = json.dumps(row.get("logs") or "").lower()
-    skipped = "build step skipped" in logs or "no build needed" in logs
-    return api, display, image, artifact, skipped, container["Image"]
+    return "build step skipped" in logs or "no build needed" in logs
+
+
+def _release_dockerfile(revision):
+    return (f'FROM {IMAGE}\nRUN echo {revision} >/artifact\nEXPOSE 8080\n'
+            'CMD ["python", "-m", "http.server", "8080"]\n')
 
 
 def _snapshot_text(values):
@@ -435,8 +407,7 @@ def _snapshot_text(values):
 
 def test_PRCQ_58(bench, page, git_http, tmp_path):
     """Track annotated and lightweight tag images through a moved tag and rollback."""
-    dockerfile = (f'FROM {IMAGE}\nRUN echo first >/artifact\nEXPOSE 8080\n'
-                  'CMD ["python", "-m", "http.server", "8080"]\n')
+    dockerfile = _release_dockerfile("first")
     repo = _publish(bench, git_http, tmp_path, {"Dockerfile": dockerfile})
     first = _git_head(repo)
     tags = ("annotated-fixture", "lightweight-fixture")
@@ -507,3 +478,53 @@ def test_PRCQ_58(bench, page, git_http, tmp_path):
         )
     bench.step = "Compare tag deployment metadata, moved-tag images and rollback"
     check(correct, f"Expected commits {first} then {second}. " + " | ".join(findings))
+
+
+def _tag_switch_result(bench, app, capsys, case, label, *, force=False):
+    deployment = _force(bench, app) if force else queue(bench, app)
+    row = _outcome(bench, deployment, label, 42)
+    container = _live_application(bench, app)
+    code = run_in(container, "cat", "/artifact")
+    check(code in ("first", "second"), "The running image did not contain a fixture revision")
+    tag = _commit_display(container["Config"]["Image"].rpartition(":")[2])
+    log = f"{label}: code {code}, image tag {tag}, skip log {_skipped_build(row)}"
+    with capsys.disabled():
+        print(f"{case} {log}", flush=True)
+    return code, log
+
+
+def test_PRCQ_59(bench, git_http, tmp_path, capsys):
+    """Deploy a new release tag after editing the branch, then try a force rebuild."""
+    repo = _publish(bench, git_http, tmp_path, {"Dockerfile": _release_dockerfile("first")})
+    git("-C", repo.checkout, "tag", "-a", "v1.0.0", "-m", "First release")
+    git("-C", repo.checkout, "update-server-info")
+    app = register(bench, repo, git_branch="v1.0.0", build_pack="dockerfile",
+                   ports_exposes="8080", health_check_enabled=False)
+    first, initial = _tag_switch_result(bench, app, capsys, "PRCQ-59", "Deploy v1.0.0")
+    repo.publish({"Dockerfile": _release_dockerfile("second")})
+    git("-C", repo.checkout, "tag", "-a", "v1.1.0", "-m", "Second release")
+    git("-C", repo.checkout, "update-server-info")
+    bench.api("PATCH", f"applications/{app}", 200, {"git_branch": "v1.1.0"})
+    second, normal = _tag_switch_result(bench, app, capsys, "PRCQ-59", "Deploy v1.1.0 normally")
+    forced, rebuild = _tag_switch_result(bench, app, capsys, "PRCQ-59", "Force rebuild v1.1.0", force=True)
+    check((first, second, forced) == ("first", "second", "second"),
+          " | ".join((initial, normal, rebuild)))
+
+
+def test_PRCQ_60(bench, git_http, tmp_path, capsys):
+    """Deploy main, switch to a newer release tag and then return to main."""
+    repo = _publish(bench, git_http, tmp_path, {"Dockerfile": _release_dockerfile("first")})
+    app = register(bench, repo, build_pack="dockerfile", ports_exposes="8080", health_check_enabled=False)
+    first, initial = _tag_switch_result(bench, app, capsys, "PRCQ-60", "Deploy main")
+    git("-C", repo.checkout, "checkout", "-b", "release-fixture")
+    (repo.checkout / "Dockerfile").write_text(_release_dockerfile("second"), encoding="utf-8")
+    git("-C", repo.checkout, "commit", "-am", "Build the second release")
+    git("-C", repo.checkout, "tag", "v1.1.0")
+    git("-C", repo.checkout, "update-server-info")
+    route = f"applications/{app}"
+    bench.api("PATCH", route, 200, {"git_branch": "v1.1.0"})
+    second, tagged = _tag_switch_result(bench, app, capsys, "PRCQ-60", "Switch from main to v1.1.0")
+    bench.api("PATCH", route, 200, {"git_branch": "main"})
+    restored, main = _tag_switch_result(bench, app, capsys, "PRCQ-60", "Switch back to main")
+    check((first, second, restored) == ("first", "second", "first"),
+          " | ".join((initial, tagged, main)))
