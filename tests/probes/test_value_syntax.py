@@ -1,13 +1,16 @@
 """Verify ordinary punctuation through generated configuration and live resources."""
-from subprocess import CalledProcessError, TimeoutExpired
+import re
+from subprocess import CalledProcessError, TimeoutExpired, run
 from urllib.parse import unquote, urlsplit
+
+import httpx
 
 from ..bench import CheckFailed, check, docker, name, wait
 from ..deployment import DOCKERFILE, containers, create, encoded, queue
 from ..running import database, host, inspect, proxy
 from ..workloads import healthy
 from .test_builds import from_repo, repository, response, save
-from .test_maintenance import _hostname, _reply
+from .test_maintenance import _hostname, _http
 
 POSTGRES = "postgres:15.15-alpine"
 MYSQL = "mysql:8.4.7"
@@ -58,9 +61,7 @@ def _runtime_var(bench, route, key, value, *, method="POST"):
                                             "is_multiline": False, "is_runtime": True, "is_buildtime": False})
 
 
-def _connection(bench, engine, image, scheme, **fields):
-    route, container = database(bench, engine, image, **fields)
-    healthy(container["Id"])
+def _connection(bench, route, scheme):
     bench.step = "Read the generated internal database URL"
     value = bench.api("GET", route).get("internal_db_url")
     check(isinstance(value, str) and value, "The API did not return an internal database URL")
@@ -72,7 +73,7 @@ def _connection(bench, engine, image, scheme, **fields):
     check(unquote(parsed.username or "") == "bench_user", "The generated URL changed the database user")
     check(unquote(parsed.password or "") == PASSWORD, "The generated URL changed the database password")
     check(unquote(parsed.path) == "/bench_syntax", "The generated URL changed the database name")
-    return container["Id"], value, parsed
+    return value, parsed
 
 
 def test_PRPF_38(bench):
@@ -103,23 +104,51 @@ def test_PRPF_39(bench):
 
 def test_PRPF_40(bench):
     """Connect to PostgreSQL using its generated URL for a password with URL punctuation."""
-    container, value, _ = _connection(bench, "postgresql", POSTGRES, "postgres",
-                                      postgres_db="bench_syntax", postgres_user="bench_user",
-                                      postgres_password=PASSWORD)
+    route, row = database(bench, "postgresql", POSTGRES, postgres_db="bench_syntax",
+                          postgres_user="bench_user", postgres_password=PASSWORD)
+    container = row["Id"]
+    healthy(container)
+    value, _ = _connection(bench, route, "postgres")
     bench.step = "Use the generated PostgreSQL URL with psql"
     check(_exec(container, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-d", value, "-c", "SELECT 1") == "1",
           "The generated PostgreSQL URL did not authenticate")
 
 
+def _mysql(container, host, port, user, password, db):
+    try:
+        result = run(["docker", "exec", "-e", "MYSQL_PWD=" + password, container,
+                      "mysql", "--protocol=TCP", "--connect-timeout=3", "-h", host, "-P", str(port),
+                      "-u", user, db, "-Nse", "SELECT 1"], capture_output=True, text=True, timeout=7)
+    except TimeoutExpired:
+        return "client timed out"
+    if result.returncode == 0 and result.stdout.strip() == "1":
+        return None
+    error = re.search(r"(?m)^ERROR ([0-9]{4,5})\b", result.stderr)
+    return f"MySQL error {error[1]}" if error else "no MySQL error code"
+
+
 def test_PRPF_41(bench):
     """Connect to MySQL with the credentials decoded from its generated URL."""
-    container, _, parsed = _connection(bench, "mysql", MYSQL, "mysql",
-                                       mysql_database="bench_syntax", mysql_user="bench_user",
-                                       mysql_password=PASSWORD)
+    route, _ = database(bench, "mysql", MYSQL, mysql_database="bench_syntax",
+                        mysql_user="bench_user", mysql_password=PASSWORD)
+    container = route.split("/")[1]
+    bench.step = "Wait for MySQL to accept a TCP query with the fixture password"
+    failure = None
+
+    def ready():
+        nonlocal failure
+        failure = _mysql(container, "127.0.0.1", 3306, "bench_user", PASSWORD, "bench_syntax")
+        return failure is None
+
+    try:
+        wait(ready, "a successful MySQL TCP query", 100)
+    except CheckFailed:
+        raise CheckFailed(f"MySQL did not become ready. Last result: {failure}") from None
+    _, parsed = _connection(bench, route, "mysql")
     bench.step = "Use the decoded MySQL URL with the client"
-    check(_exec(container, "mysql", "--protocol=TCP", "-h", parsed.hostname, "-P", str(parsed.port),
-                "-u", unquote(parsed.username), "--password=" + unquote(parsed.password),
-                "bench_syntax", "-Nse", "SELECT 1") == "1", "The MySQL URL credentials did not authenticate")
+    failure = _mysql(container, parsed.hostname, parsed.port, unquote(parsed.username), unquote(parsed.password),
+                     unquote(parsed.path.removeprefix("/")))
+    check(failure is None, f"The decoded MySQL URL query failed after the plain query passed: {failure}")
 
 
 def test_PRPF_42(bench):
@@ -176,15 +205,75 @@ def test_PRPF_45(bench):
 
 
 def test_PRPF_46(bench):
-    """Route a domain path containing an encoded space through the proxy."""
+    """Compare Traefik's route for an encoded space with a plain path."""
     proxy(bench)
-    hostname = _hostname()
-    path = "/release%20notes"
-    route, marker = _app(bench, domains=f"http://{hostname}{path}",
-                         is_stripprefix_enabled=True, health_check_enabled=False)
-    _deploy(bench, route)
-    bench.step = "Request the path with the saved URL encoding"
-    _reply(hostname, path + "/index.html", 200, marker)
+    check("traefik" in inspect("coolify-proxy")["Config"]["Image"], "Expected the Traefik proxy")
+    encoded_path, decoded_path, plain_path = "/release%20notes", "/release notes", "/release-notes"
+    fixture = DOCKERFILE + """
+RUN mkdir -p '/tmp/release notes' /tmp/release-notes && \\
+    printf nested > '/tmp/release notes/index.html' && printf nested > /tmp/release-notes/index.html
+"""
+    same_target = (httpx.URL("http://127.0.0.1" + encoded_path).raw_path
+                   == httpx.URL("http://127.0.0.1" + decoded_path).raw_path)
+    observations = ["decoded input uses the same wire path" if same_target else "decoded input uses a different wire path"]
+    all_work = True
+
+    def path_kind(path):
+        return {encoded_path: "literal %20", decoded_path: "space", plain_path: "plain",
+                None: "absent"}.get(path, "other")
+
+    for strip in (True, False):
+        mode = "Strip Prefix on" if strip else "Strip Prefix off"
+        encoded_host, plain_host = _hostname(), _hostname()
+        route, marker = _app(bench, fixture, health_check_enabled=False)
+        domains = f"http://{encoded_host}{encoded_path},http://{plain_host}{plain_path}"
+        bench.step = f"Save both domains with {mode}"
+        saved = bench.http.patch(route, json={"domains": domains, "is_stripprefix_enabled": strip})
+        if saved.status_code != 200:
+            observations.append(f"{mode}: domain save HTTP {saved.status_code}")
+            all_work = False
+            continue
+        body = saved.json()
+        warning = bool(saved.headers.get("Warning") or body.get("warning") or body.get("warnings"))
+        stored = bench.api("GET", route).get("fqdn") or ""
+        kept = set(stored.split(",")) == set(domains.split(","))
+        row = _deploy(bench, route)
+        labels = row["Config"]["Labels"] or {}
+        matches = [(key.removeprefix("traefik.http.routers.").removesuffix(".rule"), value)
+                   for key, value in labels.items() if key.startswith("traefik.http.routers.") and key.endswith(".rule")
+                   and f"Host(`{encoded_host}`)" in value]
+        rules = set()
+        prefixes = set()
+        for router, rule in matches:
+            path = re.search(r"PathPrefix\(`([^`]*)`\)", rule)
+            rules.add(path_kind(path[1] if path else None))
+            prefixes.add(path_kind(labels.get(f"traefik.http.middlewares.{router}-stripprefix.stripprefix.prefixes")))
+
+        bench.step = f"Read the Traefik responses with {mode}"
+        expected = marker if strip else "nested"
+        try:
+            wait(lambda: (reply := _http(plain_host, plain_path + "/index.html")) is not None
+                 and reply.status_code == 200 and reply.text == expected, "the plain path control", 20)
+        except CheckFailed:
+            pass  # Report the actual response for every request below.
+        results = []
+        for title, host_name, path in (("plain", plain_host, plain_path), ("encoded", encoded_host, encoded_path),
+                                       ("decoded input", encoded_host, decoded_path)):
+            reply = _http(host_name, path + "/index.html")
+            ok = reply is not None and reply.status_code == 200 and reply.text == expected
+            all_work &= ok
+            status = f"HTTP {reply.status_code}" if reply is not None else "no response"
+            if reply is not None and reply.status_code == 404 and reply.text == "404 page not found\n":
+                status += " (Traefik default 404 body)"
+            if reply is not None and reply.status_code == 200 and not ok:
+                status += " with wrong body"
+            results.append(f"{title} {status}")
+        all_work &= kept and not warning
+        observations.append(f"{mode}: HTTP 200, {'saved' if kept else 'changed'} domains, "
+                            f"{'warning' if warning else 'no warning'}, PathPrefix {'/'.join(sorted(rules)) or 'absent'}, "
+                            f"middleware prefix {'/'.join(sorted(prefixes)) or 'absent'}, " + ", ".join(results))
+    bench.step = "Compare the saved domains, Traefik rules and HTTP responses"
+    check(all_work, ". ".join(observations))
 
 
 def test_PRPF_47(bench):

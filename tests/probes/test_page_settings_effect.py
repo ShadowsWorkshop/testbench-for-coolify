@@ -5,7 +5,7 @@ import re
 from email.utils import parseaddr
 
 import pytest
-from playwright.sync_api import expect
+from playwright.sync_api import Error as BrowserError, expect
 
 from ..bench import CheckFailed, check, docker, name, wait
 from ..deployment import DOCKERFILE, create, queue
@@ -314,23 +314,26 @@ def test_PRPF_37(bench, page):
         enabled = control.is_enabled()
         visit(bench, page, path)
         bench.step = f"Change the {scope} variable in Developer view"
-        button(page, "Developer view").click(timeout=5000)
-        editor = page.locator("textarea#variables")
-        expect(editor).to_have_count(1, timeout=8000)
-        content = editor.input_value(timeout=5000)
-        changed, count = re.subn(rf"^{re.escape(key)}=.*$", f"{key}=after", content, flags=re.MULTILINE)
-        check(count == 1, "The fixture variable is missing from Developer view")
-        editor.fill(changed, timeout=5000)
-        save_bar(page)
         try:
+            button(page, "Developer view").click(timeout=5000)
+            editor = page.locator('textarea[name="variables"]')
+            editor.wait_for(state="visible", timeout=8000)
+            check(editor.is_editable(), "editor disabled")
+            content = editor.input_value(timeout=5000)
+            changed, count = re.subn(rf"^{re.escape(key)}=.*$", f"{key}=after", content, flags=re.MULTILINE)
+            check(count == 1, "variable missing from editor")
+            editor.fill(changed, timeout=5000)
+            save_bar(page)
             wait(lambda: any(item["key"] == key and item.get("value") == "after"
                              for item in bench.api("GET", scopes[scope] + "/envs")),
                  "the value saved from Developer view", 8)
-            saved = True
-        except CheckFailed:
-            saved = False
-        problems |= not enabled or not saved
+            outcome = "saved"
+        except BrowserError:
+            outcome = "editor or save unavailable"
+        except CheckFailed as error:
+            outcome = str(error) if str(error) in ("editor disabled", "variable missing from editor") else "did not save"
+        problems |= not enabled or outcome != "saved"
         observations.append(f"{scope}: Value {'enabled' if enabled else 'disabled'}, "
-                            f"Developer view {'saved' if saved else 'did not save'}")
+                            f"Developer view {outcome}")
     bench.step = "Compare the shared variable editors"
     check(not problems, ". ".join(observations))
