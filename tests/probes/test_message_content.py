@@ -64,7 +64,7 @@ def _mail_for(*titles):
     return rows
 
 
-def test_PRSX_100(bench):
+def test_PRSX_03(bench):
     """Email a failed task with its link and suppress the successful task email."""
     app, page, _, _ = active_application(bench)
     route = "applications/" + app
@@ -97,7 +97,7 @@ def test_PRSX_100(bench):
         channel(bench, "email", smtp_enabled=False)
 
 
-def test_PRSX_101(bench):
+def test_PRSX_83(bench):
     """Keep the task name and task link in a Slack-compatible message."""
     app, page, _, _ = active_application(bench)
     receiver(bench)
@@ -121,7 +121,7 @@ def test_PRSX_101(bench):
         channel(bench, "slack", slack_enabled=False)
 
 
-def test_PRSX_102(bench):
+def test_PRSX_84(bench):
     """Send cleanup success only to channels with that event enabled."""
     hook = webhook(bench, "docker_cleanup_success")
     server_name = bench.api("GET", "servers/" + bench.server)["name"]
