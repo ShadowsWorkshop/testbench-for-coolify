@@ -440,15 +440,24 @@ def test_PRSS_15(bench, remote):
 
 def test_PRSS_16(bench, remote):
     """Removing a live destination stops and removes only its copy of the application."""
-    app, target, primary, _ = _both_hosts(bench, remote)
+    app, target, primary, other = _both_hosts(bench, remote)
     bench.step = "Remove the live additional destination through the API"
     bench.api("DELETE", target)
     rows = bench.api("GET", app + "/destinations")
     check(len(rows) == 1 and rows[0]["server_uuid"] == bench.server and rows[0]["is_primary"],
           "The application did not keep just the primary destination")
-    bench.step = "Compare Docker with the dashboard action that stops and detaches the copy"
-    wait(lambda: not _app_ids(_inside, app, stopped=True), "no container on the detached server", 20)
+    bench.step = "Wait for removal of the original container on the detached server"
+    # Allow one full minute between server checks and ten seconds of margin.
+    state = ""
+    try:
+        wait(lambda: not _inside("ps", "-aq", "--filter", f"id={other}"), "the second container to disappear", 70)
+    except CheckFailed:
+        bench.step = "Check both servers and the original container state after 70 seconds"
+        state = _inside("ps", "-a", "--filter", f"id={other}", "--format", "{{.State}}")
     check(_one(docker, app) == primary, "The primary container changed when the other server was detached")
+    check(state != "running", "The original application container still runs on the detached server after 70s")
+    check(not state, f"The original container remains on the detached server after 70s with Docker state {state}")
+    check(not _app_ids(_inside, app, stopped=True), "Another application container remains on the detached server")
 
 
 def test_PRSS_17(bench, remote):
