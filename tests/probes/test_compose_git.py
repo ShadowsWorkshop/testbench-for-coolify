@@ -1,12 +1,13 @@
 """Exercise Compose applications from a local Git repository on the runner."""
 import json
+import re
 from contextlib import contextmanager, suppress
 
 import httpx
 
 from ..bench import CheckFailed, check, name, wait
-from ..deployment import queue
-from ..running import inspect, proxy
+from ..deployment import encoded, queue
+from ..running import host, inspect, proxy
 from .test_compose_apps import (
     COMPOSE, IMAGE, Repository, docker_checked, git_http, part, read_env, register, run_in, web,
 )
@@ -19,23 +20,22 @@ def _publish(bench, git_http, tmp_path, files):
     return repo
 
 
-def _finish(bench, deployment, expected="finished", timeout=65):
+def _terminal(bench, deployment, timeout=65):
     def terminal():
         row = bench.api("GET", f"deployments/{deployment}")
         state = row["status"]
-        bench.step = f"Wait for deployment {expected}, last state {state}"
-        if state in ("queued", "in_progress", "pending"):
-            return False
-        if state != expected:
-            raise CheckFailed(f"Expected deployment {expected}, got {state}{_failure_hint(row)}")
-        return True
+        bench.step = f"Wait for a terminal deployment, last state {state}"
+        return row if state not in ("queued", "in_progress", "pending") else False
 
-    wait(terminal, "the terminal deployment state", timeout)
+    return wait(terminal, "the terminal deployment state", timeout)
 
 
-def _deploy(bench, app, expected="finished", timeout=65):
+def _deploy(bench, app, expected="finished", timeout=65, *, raw=False):
     deployment = queue(bench, app)
-    _finish(bench, deployment, expected, timeout)
+    row = _terminal(bench, deployment, timeout)
+    state = row["status"]
+    if state != expected:
+        raise CheckFailed(f"Expected deployment {expected}, got {state}{_failure_hint(row, raw=raw)}")
     return deployment
 
 
@@ -46,7 +46,7 @@ def _parts(app, service, *, all_states=False):
     return [row for container in ids if (row := inspect(container)) is not None]
 
 
-def _failure_hint(deployment):
+def _failure_hint(deployment, *, raw=False):
     # Report recognized diagnostics without publishing log content or file paths.
     logs = json.dumps(deployment.get("logs") or "").lower()
     markers = (
@@ -69,7 +69,50 @@ def _failure_hint(deployment):
     stage = next((label for marker, label in markers if marker in logs), "")
     error = next((label for marker, label in errors if marker in logs), "")
     hint = ", ".join(filter(None, (stage, error)))
-    return f" ({hint})" if hint else ""
+    stage_hint = f" ({hint})" if hint else ""
+    last_error = _raw_error(deployment) if raw else ""
+    return stage_hint + (f" | deployment error: {last_error}" if last_error else "")
+
+
+_ERROR_WORDS = frozenset("""
+a access add address allocated already an and api application argument as assigned bash be bind
+by cannot check cli command compose configuration connect connection container could daemon denied
+directory docker does engine error exist exists expected failed file flag for found from get
+has invalid is it json listen local mapping mode must name named network no not of on operation
+or permission port project provided refused required resource running service shell source start
+supported syntax that the this to type unable undefined unix unknown unsupported use valid value
+version was with wrong yaml --env-file --project-directory --project-name
+""".split())
+_PATH = re.compile(r"(?<![\w.])/(?:[\w.\-]+/)*[\w.\-]+")
+_TOKEN = re.compile(r"[^\s:,.!?()\[\]'\x22]+")
+_START_ERROR_LIMIT = 200
+
+
+def _raw_error(deployment):
+    logs = deployment.get("logs") or []
+    if isinstance(logs, str):
+        try:
+            logs = json.loads(logs)
+        except ValueError:
+            return ""
+    if isinstance(logs, dict):
+        logs = list(logs.values())
+    if not isinstance(logs, list):
+        return ""
+    outputs = [entry.get("output", "") for entry in logs if isinstance(entry, dict)]
+    failures = [output for output in outputs if isinstance(output, str) and "Deployment failed:" in output]
+    if not failures:
+        return ""
+    failure = failures[-1]
+    _, separator, reason = failure.partition("\nError: ")
+    if not separator:
+        _, _, reason = failure.partition("Deployment failed: ")
+    line = next((text.strip() for text in reason.splitlines() if text.strip()), "")
+    if not line or len(line) > _START_ERROR_LIMIT or any(symbol in line for symbol in ("=", "@", "://", "$")):
+        return ""
+    line = _PATH.sub("[path]", line)
+    return _TOKEN.sub(lambda match: match[0] if match[0].lower() in _ERROR_WORDS or match[0] == "path"
+                      else "[redacted]", line)
 
 
 @contextmanager
@@ -395,7 +438,7 @@ def _raw_network(bench, git_http, tmp_path, *, network=False, alias=False):
         check(target in _network_addresses(worker), "Direct Docker Compose resolved an unexpected address")
 
     app = register(bench, repo, is_raw_compose_deployment_enabled=True)
-    _deploy(bench, app)
+    _deploy(bench, app, raw=True)
     web_part, worker = part(bench, app), part(bench, app, "worker")
     bench.step = "Resolve the worker from the other raw Compose service"
     target = run_in(web_part, *lookup)
@@ -419,3 +462,67 @@ def test_PRCQ_16(bench, git_http, tmp_path):
 def test_PRCQ_17(bench, git_http, tmp_path):
     """Resolve a service on the default raw Git Compose network."""
     _raw_network(bench, git_http, tmp_path)
+
+
+def _minimal_compose(service="web"):
+    return f"services:\n  {service}:\n    image: {IMAGE}\n    command: [sleep, '3600']\n"
+
+
+def test_PRCQ_18(bench, git_http, tmp_path):
+    """Start one image-based service in a raw Git Compose application."""
+    repo = _publish(bench, git_http, tmp_path, {COMPOSE: _minimal_compose()})
+    _docker_reference(bench, repo, "true")
+    app = register(bench, repo, is_raw_compose_deployment_enabled=True)
+    _deploy(bench, app, raw=True)
+    part(bench, app)
+
+
+def test_PRCQ_19(bench, git_http, tmp_path):
+    """Build and start one service in a raw Git Compose application."""
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: "services:\n  web:\n    build: .\n    command: [sleep, '3600']\n",
+        "Dockerfile": f"FROM {IMAGE}\nRUN echo raw-build > /marker.txt\n",
+    })
+    _docker_reference(bench, repo, 'test "$(cat /marker.txt)" = raw-build', build=True)
+    app = register(bench, repo, is_raw_compose_deployment_enabled=True)
+    _deploy(bench, app, raw=True)
+    container = part(bench, app)
+    bench.step = "Read the file from the raw Compose build"
+    check(run_in(container, "cat", "/marker.txt") == "raw-build", "The raw Compose container did not use its built image")
+
+
+def test_PRCQ_20(bench):
+    """Start the equivalent Docker Compose Empty service without Git."""
+    project = bench.project()
+    server = host(bench)
+    bench.step = "Create a service from the supplied Compose file without a repository"
+    service = bench.api("POST", "services", 201, dict(
+        project_uuid=project, environment_name="production", server_uuid=server,
+        name=name(), docker_compose_raw=encoded(_minimal_compose()), instant_deploy=False))["uuid"]
+    bench.step = "Start the service created from the supplied Compose file"
+    bench.api("POST", f"services/{service}/start", 200, {})
+    bench.step = "Wait for the image-based container outside the application deployment path"
+
+    def started():
+        return any(row["State"]["Running"] for row in _parts(service, "web"))
+
+    wait(started, "the Docker Compose Empty container to run", 45)
+
+
+def test_PRCQ_21(bench, git_http, tmp_path):
+    """Compare the first raw Git Compose deployment with a forced redeployment."""
+    repo = _publish(bench, git_http, tmp_path, {COMPOSE: _minimal_compose()})
+    app = register(bench, repo, is_raw_compose_deployment_enabled=True)
+    rows = []
+    for attempt in ("first", "second"):
+        bench.step = f"Queue the {attempt} raw Compose deployment"
+        deployments = bench.api("POST", "deploy", 200, {"uuid": app, "force": True})["deployments"]
+        check(len(deployments) == 1 and deployments[0].get("deployment_uuid"),
+              "The deploy API did not return a deployment")
+        rows.append(_terminal(bench, deployments[0]["deployment_uuid"], timeout=38))
+    bench.step = "Compare the results after both manual deployments"
+    check(rows[0]["deployment_uuid"] != rows[1]["deployment_uuid"], "The redeploy reused the first deployment")
+    if any(row["status"] != "finished" for row in rows):
+        states = [row["status"] + _failure_hint(row, raw=True) for row in rows]
+        raise CheckFailed(f"First deployment: {states[0]}. Second deployment: {states[1]}.")
+    part(bench, app)
