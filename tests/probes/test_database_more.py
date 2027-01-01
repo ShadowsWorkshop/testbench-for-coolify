@@ -1,9 +1,9 @@
 """Check TLS, first start, limits and backups of databases that other probes do not reach."""
 
-from ..bench import check, name, wait
+from ..bench import CheckFailed, check, name, wait
 from ..running import host, inspect
 from ..workloads import healthy
-from .test_running_backups import _backup_file, _restore, _schedule, _successful
+from .test_running_backups import _backup_file, _executions, _restore, _schedule, _successful
 from .test_running_engines import PASSWORD, _command, _create, _start, _ui_settings
 
 
@@ -103,10 +103,16 @@ def test_PRSD_06(bench):
                                clickhouse_admin_password=PASSWORD)
     _start(bench, route, container)
     bench.step = "Wait for the admin user to answer"
-    wait(lambda: _shell(container, 'clickhouse-client --user "$CLICKHOUSE_USER" '
+    # The temporary server of the first start listens only on 127.0.0.1, so ask over the container address.
+    wait(lambda: _shell(container, 'clickhouse-client --host "$(hostname -i | cut -d" " -f1)" --user "$CLICKHOUSE_USER" '
                         '--password "$CLICKHOUSE_PASSWORD" --query "SELECT 1"') == "1",
          "a reply for the admin user", 120)
     _shown_running(bench, route)
     schedule = _schedule(bench, route)
-    [row] = _successful(bench, schedule)
+    try:
+        [row] = _successful(bench, schedule)
+    except CheckFailed as error:
+        messages = [str(row.get("message")).replace(PASSWORD, "***").replace(container, "<container>")[-300:]
+                    for row in _executions(bench, schedule)]
+        raise CheckFailed(f"{error}. Coolify reports: {messages}") from None
     _backup_file(row)
