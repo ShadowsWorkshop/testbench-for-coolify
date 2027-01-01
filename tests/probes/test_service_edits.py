@@ -186,7 +186,8 @@ def test_PRSE_10(bench):
     bench.api("PATCH", route, 200, {"urls": [{"name": "web", "url": url}], "force_domain_override": True})
     bench.step = "Read the saved domain"
     saved = next(row["fqdn"] for row in _rows(bench, route) if row["name"] == "web")
-    check(saved == url, "The override did not save the domain")
+    # Coolify keeps the port of a domain in another field.
+    check(saved in (url, f"http://{hostname}"), "The override did not save the domain")
     _restart(bench, route, web)
     _reply(hostname, "/", 200, first)
 
