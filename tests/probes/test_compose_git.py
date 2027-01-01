@@ -6,10 +6,10 @@ from contextlib import contextmanager, suppress
 import httpx
 
 from ..bench import CheckFailed, check, name, wait
-from ..deployment import encoded, queue
+from ..deployment import containers, encoded, queue
 from ..running import host, inspect, proxy
 from .test_compose_apps import (
-    COMPOSE, IMAGE, Repository, docker_checked, git_http, part, read_env, register, run_in, web,
+    COMPOSE, IMAGE, Repository, docker_checked, git, git_http, part, read_env, register, run_in, web,
 )
 
 
@@ -558,3 +558,184 @@ def test_PRCQ_22(bench, git_http, tmp_path):
     if row["status"] != "finished":
         raise CheckFailed(f"The instant deployment got {row['status']}{_failure_hint(row, raw=True)}")
     part(bench, app)
+
+
+
+def _stack_marker(marker):
+    return "services:\n" + web(f"    environment: {{PRCQ_REVISION: {marker}}}\n")
+
+
+def _live_marker(bench, app, expected):
+    container = part(bench, app)
+    bench.step = "Check the Git revision marker in the live container"
+    check(read_env(container, "PRCQ_REVISION") == expected, "The running service used a different Git revision or file")
+
+
+def _git_head(repo):
+    return git("-C", repo.checkout, "rev-parse", "HEAD")
+
+
+def test_PRCQ_23(bench, git_http, tmp_path):
+    """Use a new Compose file location on the deployment immediately after the edit."""
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: _stack_marker("default"),
+        "alternate.yaml": _stack_marker("alternate"),
+    })
+    app = register(bench, repo)
+    _deploy(bench, app, timeout=38)
+    _live_marker(bench, app, "default")
+    bench.step = "Save a different Compose location"
+    bench.api("PATCH", f"applications/{app}", 200, {"docker_compose_location": "/alternate.yaml"})
+    _deploy(bench, app, timeout=38)
+    _live_marker(bench, app, "alternate")
+
+
+def test_PRCQ_24(bench, git_http, tmp_path):
+    """Use the Dockerfile location saved just before the first Git deployment."""
+    repo = _publish(bench, git_http, tmp_path, {
+        "Dockerfile": f"FROM {IMAGE}\nRUN echo default >/marker\nCMD [\"sleep\", \"3600\"]\n",
+        "Alternate.Dockerfile": f"FROM {IMAGE}\nRUN echo alternate >/marker\nCMD [\"sleep\", \"3600\"]\n",
+    })
+    project = bench.project()
+    server = host(bench)
+    bench.step = "Create a Dockerfile application from the Git repository"
+    app = bench.api("POST", "applications/public", 201, dict(
+        name=name(), project_uuid=project, environment_name="production", server_uuid=server,
+        git_repository=repo.url, git_branch="main", build_pack="dockerfile", ports_exposes="8080",
+        autogenerate_domain=False, instant_deploy=False, is_git_shallow_clone_enabled=False,
+        health_check_enabled=False))["uuid"]
+    bench.step = "Save the alternate Dockerfile location just before deploying"
+    bench.api("PATCH", f"applications/{app}", 200, {"dockerfile_location": "/Alternate.Dockerfile"})
+    _deploy(bench, app)
+
+    def running():
+        active = containers(app)
+        return inspect(active[0]) if len(active) == 1 else None
+
+    container = wait(running, "the running Dockerfile application", 15)
+    bench.step = "Read the file from the built image"
+    check(run_in(container, "cat", "/marker") == "alternate", "The deployment built the original Dockerfile")
+
+
+def test_PRCQ_25(bench, git_http, tmp_path):
+    """Build a Compose service with a file from a pinned Git submodule."""
+    bench.step = "Publish a local repository to use as the submodule"
+    child = Repository(git_http, tmp_path / "submodule")
+    child.publish({"marker.txt": "from-submodule\n"})
+    bench.step = "Add the submodule and publish the parent Compose repository"
+    repo = Repository(git_http, tmp_path / "checkout")
+    git("-C", repo.checkout, "submodule", "add", child.url, "vendor/fixture")
+    repo.publish({
+        COMPOSE: "services:\n" + web("    build: .\n", image=False),
+        "Dockerfile": f"FROM {IMAGE}\nCOPY vendor/fixture/marker.txt /marker\n",
+    })
+    app = register(bench, repo, is_git_submodules_enabled=True)
+    _deploy(bench, app)
+    container = part(bench, app)
+    bench.step = "Read the file copied from the submodule at build time"
+    check(run_in(container, "cat", "/marker") == "from-submodule", "The image did not include the Git submodule file")
+
+
+def test_PRCQ_26(bench, git_http, tmp_path):
+    """Keep a tracked LFS pointer when Git LFS downloads are disabled."""
+    pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:" + "a" * 64 + "\nsize 12\n"
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: "services:\n" + web("    build: .\n", image=False),
+        ".gitattributes": "artifact.bin filter=lfs diff=lfs merge=lfs -text\n",
+        "artifact.bin": pointer,
+        "Dockerfile": f"FROM {IMAGE}\nCOPY artifact.bin /artifact.bin\n",
+    })
+    app = register(bench, repo, is_git_lfs_enabled=False)
+    _deploy(bench, app)
+    container = part(bench, app)
+    bench.step = "Compare the file in the image with the committed LFS pointer"
+    check(run_in(container, "cat", "/artifact.bin") == pointer.strip(),
+          "The image did not contain the committed LFS pointer with downloads disabled")
+
+
+def test_PRCQ_27(bench, git_http, tmp_path):
+    """Deploy a Git commit through the API when it changes only an unwatched Compose env file."""
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: "services:\n" + web("    env_file: [./revision.env]\n"),
+        "revision.env": "PRCQ_REVISION=original\n",
+    })
+    app = register(bench, repo, is_auto_deploy_enabled=True, watch_paths=COMPOSE)
+    _deploy(bench, app, timeout=38)
+    _live_marker(bench, app, "original")
+    bench.step = "Commit a change outside the automatic deployment watch path"
+    repo.publish({"revision.env": "PRCQ_REVISION=manual\n"})
+    _deploy(bench, app, timeout=38)
+    _live_marker(bench, app, "manual")
+
+
+def test_PRCQ_28(bench, git_http, tmp_path):
+    """Deploy the pinned Git commit after the branch has moved forward."""
+    repo = _publish(bench, git_http, tmp_path, {COMPOSE: _stack_marker("pinned")})
+    first = _git_head(repo)
+    repo.publish({COMPOSE: _stack_marker("tip")})
+    app = register(bench, repo, git_commit_sha=first)
+    _deploy(bench, app)
+    _live_marker(bench, app, "pinned")
+
+
+def test_PRCQ_29(bench, git_http, tmp_path):
+    """Deploy the Compose file from a Git tag after the branch has moved."""
+    repo = _publish(bench, git_http, tmp_path, {COMPOSE: _stack_marker("tagged")})
+    git("-C", repo.checkout, "tag", "release-fixture")
+    repo.publish({COMPOSE: _stack_marker("tip")})
+    bench.step = "Check that the local Git server advertises the tag"
+    check(git("ls-remote", repo.url, "refs/tags/release-fixture"), "The fixture Git server did not advertise the tag")
+    app = register(bench, repo, git_branch="release-fixture")
+    _deploy(bench, app)
+    _live_marker(bench, app, "tagged")
+
+
+def test_PRCQ_30(bench, git_http, tmp_path):
+    """Deploy a Git branch whose name contains a slash."""
+    repo = _publish(bench, git_http, tmp_path, {COMPOSE: _stack_marker("main")})
+    git("-C", repo.checkout, "checkout", "-b", "fixture/alternate")
+    (repo.checkout / COMPOSE).write_text(_stack_marker("branch"), encoding="utf-8")
+    git("-C", repo.checkout, "commit", "-am", "Change the slash branch fixture")
+    git("-C", repo.checkout, "update-server-info")
+    bench.step = "Check that the local Git server advertises the slash branch"
+    advertised = git("ls-remote", repo.url, "refs/heads/fixture/alternate")
+    check(advertised.partition("\t")[0] == _git_head(repo), "The fixture server did not advertise the slash branch")
+    app = register(bench, repo, git_branch="fixture/alternate")
+    _deploy(bench, app)
+    _live_marker(bench, app, "branch")
+
+
+def test_PRCQ_31(bench, git_http, tmp_path):
+    """Roll a Git Compose application back to its earlier deployed commit."""
+    repo = _publish(bench, git_http, tmp_path, {COMPOSE: _stack_marker("first")})
+    first = _git_head(repo)
+    app = register(bench, repo)
+    _deploy(bench, app, timeout=27)
+    _live_marker(bench, app, "first")
+    repo.publish({COMPOSE: _stack_marker("second")})
+    _deploy(bench, app, timeout=27)
+    _live_marker(bench, app, "second")
+    bench.step = "Request rollback to the first successful Git commit"
+    row = bench.api("POST", f"applications/{app}/rollback", 200, {"commit": first})
+    check(row.get("deployment_uuid"), "The rollback did not return a deployment")
+    result = _terminal(bench, row["deployment_uuid"], timeout=27)
+    check(result["status"] == "finished", f"The rollback ended as {result['status']}")
+    _live_marker(bench, app, "first")
+
+
+def test_PRCQ_32(bench, git_http, tmp_path):
+    """Keep two applications on one Git repository independent when each uses a different Compose file."""
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: _stack_marker("one"),
+        "other.yaml": _stack_marker("two"),
+    })
+    first = register(bench, repo)
+    second = register(bench, repo, docker_compose_location="/other.yaml")
+    _deploy(bench, first, timeout=38)
+    before = part(bench, first)
+    _deploy(bench, second, timeout=38)
+    _live_marker(bench, second, "two")
+    current = part(bench, first)
+    bench.step = "Check that deploying the second application left the first container intact"
+    check(current["Id"] == before["Id"] and read_env(current, "PRCQ_REVISION") == "one",
+          "The second application replaced the first application container")
