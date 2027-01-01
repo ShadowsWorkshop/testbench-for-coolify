@@ -33,12 +33,29 @@ Mosquitto's two MQTT proxy entry points. The template supplies the labels at
 templates/compose/mosquitto.yaml:46–48 and links to upstream Mosquitto docs.
 The stock proxy defines HTTP and HTTPS entry points at PHP
 bootstrap/helpers/proxy.php:816–822 and Go backend/internal/proxy/config.go:294–300.
+
+PRTE-05 reads the bundled catalog (PHP and Go docker/production/Dockerfile:197
+and :306 respectively) and checks declared volume paths against template mounts.
+An unmatched image declaration is a lead. Data paths that the image does not
+declare, inherited service sections, and mounts with unresolved variables need
+separate checks.
+
+PRTE-06 Drupal PostgreSQL (templates/compose/drupal-with-postgresql.yaml:43–55),
+PRTE-07 Cryptgeon Redis (templates/compose/cryptgeon.yaml:32–42) and PRTE-08
+OneTimeSecret Redis (templates/compose/onetimesecret.yaml:17,35–45) omit mounts
+for their database parts. The probes keep each original database section and
+exercise the same service-wide Restart as PRTE-01. The Redis probes check data
+saved to disk.
 """
 
+from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import PurePosixPath
+import platform
 import re
 import subprocess
+import time
 
 import pytest
 
@@ -111,12 +128,12 @@ def _data_mount(row):
     return max(mounts, key=lambda mount: len(mount["Destination"])).get("Name")
 
 
-def _langflow(bench, capsys, action):
-    route = _create(bench, "langflow")
-    bench.step = "Keep the original PostgreSQL part and omit the Langflow app image"
+def _postgres_restart(bench, capsys, action, template="langflow"):
+    route = _create(bench, template)
+    bench.step = "Keep the original PostgreSQL part and omit the app image"
     _keep_parts(bench, route, "postgres")
     container = "postgres-" + route.split("/")[1]
-    bench.step = "Start the Langflow service through Coolify"
+    bench.step = "Start the service through Coolify"
     start = bench.api("POST", route + "/start", 200, {})
     check(_activity(bench, route, start) == "finished", "Coolify could not start the template database")
     wait(lambda: _postgres_ready(container), "the initial PostgreSQL listener", 45)
@@ -157,17 +174,17 @@ def _langflow(bench, capsys, action):
 
 def test_PRRT_99(bench, capsys):
     """Keep the Langflow database row after Coolify Stop and Start."""
-    _langflow(bench, capsys, "stop/start")
+    _postgres_restart(bench, capsys, "stop/start")
 
 
 def test_PRTE_01(bench, capsys):
     """Keep the Langflow database row after Coolify Restart."""
-    _langflow(bench, capsys, "restart")
+    _postgres_restart(bench, capsys, "restart")
 
 
 def test_PRTE_02(bench, capsys):
     """Keep the Langflow database row after Coolify Pull Latest Images."""
-    _langflow(bench, capsys, "pull latest")
+    _postgres_restart(bench, capsys, "pull latest")
 
 
 def test_PRTE_03(bench, capsys):
@@ -271,3 +288,178 @@ def test_PRTE_04(bench, capsys):
     if not (auth_error and fixed and not new_auth_error):
         pytest.skip("The readiness comparison did not isolate a Redis authentication failure")
     check(False, "The original template API did not answer until Redis accepted its password. " + detail)
+
+
+
+# Parse bundled YAML as data. The runner's Ruby standard library supplies YAML
+# support without adding a dependency or asking Compose to resolve env files.
+_CATALOG_PARTS = """
+require "base64"
+require "json"
+require "yaml"
+
+rows = []
+unreadable = 0
+JSON.parse(STDIN.read).each do |template, entry|
+  begin
+    document = YAML.safe_load(Base64.strict_decode64(entry.fetch("compose")), aliases: true)
+    document.fetch("services").each do |part, config|
+      next unless config.is_a?(Hash) && config["image"].is_a?(String)
+      mounts = Array(config["volumes"]).map do |mount|
+        if mount.is_a?(Hash)
+          mount["target"]
+        elsif mount.is_a?(String)
+          # Colons in a \${VAR:-default} source do not split the mount.
+          fields = mount.gsub(/\\$\\{[^{}]*\\}/, "VARIABLE").split(":")
+          fields[0].start_with?("/") && fields.length == 1 ? fields[0] : fields[1]
+        end
+      end
+      mounts += Array(config["tmpfs"]).map { |mount| mount.to_s.split(":", 2).first }
+      rows << [template, part, config["image"], config["platform"], mounts.compact]
+    end
+  rescue Psych::Exception, ArgumentError, KeyError, TypeError, NoMethodError
+    unreadable += 1
+  end
+end
+puts JSON.generate([rows, unreadable])
+"""
+
+
+def _catalog_parts():
+    try:
+        catalog = docker("exec", "coolify", "cat", "/var/www/html/templates/service-templates-latest.json")
+        parsed = subprocess.run(["ruby", "-e", _CATALOG_PARTS], input=catalog, text=True,
+                                capture_output=True, check=True, timeout=25)
+        return json.loads(parsed.stdout)
+    except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        raise CheckFailed("Could not read the bundled catalog on the runner") from None
+
+
+def _registry_config(reference, deadline):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9./_:@-]*", reference) or time.monotonic() >= deadline:
+        return None
+    try:
+        reply = subprocess.run(
+            ["docker", "buildx", "imagetools", "inspect", "--format", "{{json .Image}}", reference],
+            capture_output=True, text=True, check=True,
+            timeout=max(0.1, min(5, deadline - time.monotonic())),
+        )
+        result = json.loads(reply.stdout)
+        return result if isinstance(result, dict) else None
+    except (ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return None
+
+
+def _image_volumes(metadata, target):
+    if metadata is None:
+        return None
+    image = metadata.get(target)
+    if not isinstance(image, dict):
+        # For a single-platform manifest Buildx returns one image configuration.
+        image = metadata
+        arch = image.get("architecture")
+        os_name = image.get("os")
+        if arch and os_name and not target.startswith(f"{os_name}/{arch}"):
+            return None
+    config = image.get("config")
+    if not isinstance(config, dict):
+        return None
+    volumes = config.get("Volumes") or {}
+    return volumes if isinstance(volumes, dict) else None
+
+
+def test_PRTE_05(bench, capsys):
+    """Report declared image volume paths that the one-click templates do not mount."""
+    if os.environ.get("CLUSTER") != "php" and os.environ.get("DATABASE") == "sqlite":
+        pytest.skip("The Go/PostgreSQL job scans the same bundled Go catalog")
+    _runner()
+    bench.step = "Read the bundled catalog and request registry image metadata"
+    rows, unreadable = _catalog_parts()
+    refs = sorted({row[2] for row in rows})
+    check(refs, "The bundled catalog contained no image references")
+    deadline = time.monotonic() + 205
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = dict(zip(refs, pool.map(lambda ref: _registry_config(ref, deadline), refs)))
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine(), platform.machine())
+    unanswered = set()
+    findings = set()
+    for template, part, image, target, mounts in rows:
+        volumes = _image_volumes(results[image], target or f"linux/{arch}")
+        if volumes is None:
+            unanswered.add(image)
+            continue
+        if (template, part) in {("faraday", "postgresql"), ("langflow", "postgres")}:
+            continue  # Confirmed in drafts 262 and 263.
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", template) or not re.fullmatch(r"[A-Za-z0-9_.-]+", part):
+            continue
+        for path in volumes:
+            if re.fullmatch(r"/[A-Za-z0-9_./ -]+", path) and not any(
+                    mount.startswith("/") and PurePosixPath(path).is_relative_to(mount) for mount in mounts):
+                findings.add((template, part, path))
+    for template, part, path in sorted(findings):
+        _say(capsys, f"{template}\t{part}\t{path}")
+    _say(capsys, f"Images without usable metadata: {len(unanswered)}/{len(refs)}; unreadable templates: {unreadable}")
+    check(len(unanswered) < len(refs), "The registry audit received no usable image metadata")
+
+
+def test_PRTE_06(bench, capsys):
+    """Keep a row in Drupal's template PostgreSQL database after Coolify Restart."""
+    _postgres_restart(bench, capsys, "restart", template="drupal-with-postgresql")
+
+
+def _redis_command(container, password, *args):
+    try:
+        result = subprocess.run(
+            ["docker", "exec", "-i", container, "sh", "-ec",
+             'IFS="" read -r password; if [ -n "$password" ]; then export REDISCLI_AUTH="$password"; '
+             'else unset REDISCLI_AUTH; fi; exec redis-cli --raw "$@"', "sh", *args],
+            input=password + "\n", text=True, capture_output=True, check=True, timeout=8,
+        )
+        return result.stdout.strip()
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return None
+
+
+def _redis_restart(bench, capsys, template, password_key=None):
+    route = _create(bench, template)
+    bench.step = "Keep the original Redis part and omit the app image"
+    _keep_parts(bench, route, "redis")
+    password = ""
+    if password_key:
+        rows = bench.api("GET", route + "/envs")
+        password = next((row.get("value") for row in rows if row["key"] == password_key), None)
+        check(password, "The template did not provide its generated Redis password")
+    container = "redis-" + route.split("/")[1]
+    bench.step = "Start Redis using the saved service"
+    start = bench.api("POST", route + "/start", 200, {})
+    check(_activity(bench, route, start, timeout=70) == "finished", "Coolify did not start the template Redis part")
+    wait(lambda: _redis_command(container, password, "PING") == "PONG", "the original Redis listener", 30)
+    before = inspect(container)
+    bench.step = "Write a test key and force Redis to save it to disk"
+    check(_redis_command(container, password, "SET", "prte:probe", "present") == "OK", "Redis did not write the test key")
+    check(_redis_command(container, password, "SAVE") == "OK", "Redis did not save its data to disk")
+    check(_redis_command(container, password, "GET", "prte:probe") == "present", "The initial test key is missing")
+    bench.step = "Restart the same service through Coolify"
+    restart = bench.api("POST", route + "/restart", 200, {})
+    check(_activity(bench, route, restart, timeout=70) == "finished", "Coolify did not complete Restart")
+    wait(lambda: _redis_command(container, password, "PING") == "PONG", "Redis to answer after Restart", 30)
+    after = inspect(container)
+    bench.step = "Read the key after Restart"
+    value = _redis_command(container, password, "GET", "prte:probe")
+    check(value in {"", "present"}, "Redis did not return a valid result for the key")
+    old_volume = next((mount.get("Name") for mount in before["Mounts"] if mount["Destination"] == "/data"), None)
+    new_volume = next((mount.get("Name") for mount in after["Mounts"] if mount["Destination"] == "/data"), None)
+    same_volume = old_volume == new_volume if old_volume and new_volume else "unknown"
+    detail = f"same Redis volume={same_volume}, saved key present={value == 'present'}"
+    _say(capsys, detail)
+    check(value == "present", "The Redis key saved to disk disappeared after Restart. " + detail)
+
+
+def test_PRTE_07(bench, capsys):
+    """Keep Cryptgeon's saved Redis data after Coolify Restart."""
+    _redis_restart(bench, capsys, "cryptgeon")
+
+
+def test_PRTE_08(bench, capsys):
+    """Keep OneTimeSecret's saved Redis data after Coolify Restart."""
+    _redis_restart(bench, capsys, "onetimesecret", "SERVICE_PASSWORD_REDIS")
