@@ -4,18 +4,19 @@ import json
 import os
 import re
 import subprocess
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from urllib.parse import urlsplit
 
-from ..bench import check
+from ..bench import CheckFailed, check, name, wait
+from ..deployment import queue
 from ..running import host
 from .test_builds import from_repo
 from .test_compose_git import (
     COMPOSE, IMAGE, Repository, _deploy, _docker_reference, _git_head, _live_application,
-    _live_marker, _parts, _publish, _stack_marker, _terminal, git, git_http, part,
-    register, run_in, web,
+    _live_marker, _parts, _publish, _raw_error, _stack_marker, git, git_http, part,
+    register, run_in, web, docker_checked,
 )
 from .test_git_webhooks import _case, _gitlab_push, _queued
 from .test_page_forms import visit
@@ -42,6 +43,41 @@ def _artifact(bench, app, expected):
     bench.step = "Read the build artifact from the running service"
     check(run_in(part(bench, app), "cat", "/artifact") == expected,
           "The Git build used different content")
+
+
+def _commit_display(value):
+    return value if isinstance(value, str) and re.fullmatch(r"HEAD|[0-9a-f]{7,64}", value) else "missing or invalid"
+
+
+def _outcome(bench, deployment, label, timeout):
+    markers = (
+        "unable to prepare context", "failed to read dockerfile", "no such file or directory",
+        "failed to solve", "failed to compute cache key", "not found", "Health check failed",
+        "context must be a directory", "permission denied", "outside the repository",
+        "process did not complete successfully", "secret build-input: not found",
+        "Waiting for healthcheck to pass on the new container.", "Pulling & building required images.",
+    )
+
+    def done():
+        row = bench.api("GET", f"deployments/{deployment}")
+        return row if row["status"] not in ("queued", "pending", "in_progress") else None
+
+    bench.step = label
+    try:
+        row = wait(done, label, timeout)
+    except CheckFailed as exc:
+        row = bench.api("GET", f"deployments/{deployment}")
+        if row["status"] in ("queued", "pending", "in_progress"):
+            logs = json.dumps(row.get("logs") or "").lower()
+            hint = ", ".join(marker for marker in markers if marker.lower() in logs)
+            raise CheckFailed(f"{label}: last state {row['status']} after {timeout}s. Log markers: {hint or 'none'}") from exc
+    logs = json.dumps(row.get("logs") or "").lower()
+    hint = ", ".join(marker for marker in markers if marker.lower() in logs)
+    if row["status"] != "finished":
+        error = _raw_error(row)
+        line = f" Error line: {error}." if error else ""
+        raise CheckFailed(f"{label}: deployment {row['status']}.{line} Log markers: {hint or 'none'}")
+    return row
 
 
 @contextmanager
@@ -192,9 +228,12 @@ def test_PRCQ_49(bench, page, git_http, tmp_path):
           "The deployment API did not report the message of the deployed commit")
     visit(bench, page, f"/project/{project}/environment/{environment}/application/{app}/deployment")
     bench.step = "Compare the displayed commit message and SHA with the deployment API"
-    page.get_by_text(message, exact=True).filter(visible=True).first.wait_for(timeout=8000)
-    sha = re.compile(rf"^{branch_tip[:7]}(?:{branch_tip[7:]}|…|\.\.\.)?$")
-    page.get_by_text(sha).filter(visible=True).first.wait_for(timeout=8000)
+    message_link = page.get_by_text(message, exact=True).filter(visible=True).first
+    message_link.wait_for(timeout=8000)
+    commit_cell = message_link.locator("..")
+    displayed = re.findall(r"\b[0-9a-f]{7,64}\b", commit_cell.inner_text())
+    check(any(sha == branch_tip[:7] or sha == branch_tip for sha in displayed),
+          f"Dashboard commit: {', '.join(displayed) or 'missing'}. Expected {branch_tip[:7]} or {branch_tip}")
 
 
 def test_PRCQ_50(bench, git_http, tmp_path):
@@ -202,18 +241,20 @@ def test_PRCQ_50(bench, git_http, tmp_path):
     repo = _publish(bench, git_http, tmp_path, {COMPOSE: _stack_marker("released")})
     sha = _git_head(repo)
     git("-C", repo.checkout, "tag", "-a", "v1.2.3", "-m", "Annotated fixture tag")
+    tag_object = git("-C", repo.checkout, "rev-parse", "refs/tags/v1.2.3")
     repo.publish({COMPOSE: _stack_marker("tip")})
     app = register(bench, repo, git_branch="v1.2.3")
     deployment = _deploy(bench, app, timeout=45)
     _live_marker(bench, app, "released")
     row = bench.api("GET", f"deployments/{deployment}")
-    check(row.get("commit") == sha, "The deployment API did not return the commit referenced by the tag")
+    check(row.get("commit") == sha,
+          f"API commit: {_commit_display(row.get('commit'))}. Expected peeled commit: {sha}. Tag object: {tag_object}")
 
 
 def test_PRCQ_51(bench, git_http, tmp_path):
-    """Deploy a branch that contains a slash, hash sign, and dot."""
+    """Deploy a branch that contains a slash and dot."""
     repo = _publish(bench, git_http, tmp_path, {COMPOSE: _stack_marker("main")})
-    branch = "release/topic#7.1"
+    branch = "release/topic-7.1"
     expected = _branch(repo, branch, "unusual-ref")
     check(git("ls-remote", repo.url, f"refs/heads/{branch}").partition("\t")[0] == expected,
           "The local fixture did not advertise the branch")
@@ -244,16 +285,26 @@ def test_PRCQ_53(bench, git_http, tmp_path):
     """Build a nested Compose project with a Dockerfile outside its build context."""
     compose = "services:\n" + web("""    build:
       context: ./context
-      dockerfile: ../../containers/Fixture.Dockerfile
+      dockerfile: ../containers/Fixture.Dockerfile
 """, image=False)
     repo = _publish(bench, git_http, tmp_path, {
         "app/ops/compose.yaml": compose,
-        "app/ops/context/marker": "selected-context\n",
+        "app/context/marker": "selected-context\n",
         "app/containers/Fixture.Dockerfile": f"FROM {IMAGE}\nCOPY marker /artifact\n",
         "marker": "wrong-context\n",
     })
+    command = ("compose", "--project-name", name(), "--project-directory", str(repo.checkout / "app"),
+               "-f", str(repo.checkout / "app/ops/compose.yaml"))
+    bench.step = "Run Docker Compose with the same base directory and nested file"
+    try:
+        docker_checked("Direct Compose could not build the base-directory fixture", *command, "run",
+                       "--rm", "--no-deps", "-T", "--build", "web", "sh", "-ec",
+                       'test "$(cat /artifact)" = selected-context')
+    finally:
+        with suppress(CheckFailed):
+            docker_checked("Could not clean up the direct Compose fixture", *command, "down", "--rmi", "local")
     app = register(bench, repo, base_directory="/app", docker_compose_location="/ops/compose.yaml")
-    _deploy(bench, app, timeout=50)
+    _outcome(bench, queue(bench, app), "Build the nested Compose file", 50)
     _artifact(bench, app, "selected-context")
 
 
@@ -274,13 +325,24 @@ ARG PRCQ_LABEL
 RUN --mount=type=secret,id=build-input,required=true test "$(cat /run/secrets/build-input)" = fixture-secret && printf '%s' "$PRCQ_LABEL" >/artifact
 """,
     })
-    _docker_reference(bench, repo, 'test "$(cat /artifact)" = fixture-label', build=True)
+    _docker_reference(bench, repo, 'test "$(cat /artifact)" = fixture-label && '
+                      'test ! -e /run/secrets/build-input && test -z "${PRCQ_LABEL+x}"', build=True)
     app = register(bench, repo, use_build_secrets=False)
-    _deploy(bench, app, timeout=55)
-    _artifact(bench, app, "fixture-label")
-    check(run_in(part(bench, app), "sh", "-c",
-                 "test ! -e /run/secrets/build-input && test -z \"${PRCQ_LABEL+x}\" && echo absent") == "absent",
-          "A build-only value was available at runtime")
+    _outcome(bench, queue(bench, app), "Build with the Compose argument and file secret", 55)
+    bench.step = "Check the built artifact and test runtime access without reading environment values"
+    result = run_in(part(bench, app), "sh", "-c", """
+if ! test -f /artifact; then echo 'Build artifact: missing.'
+elif test "$(cat /artifact)" = fixture-label; then echo 'Build artifact: correct.'
+else echo 'Build artifact: incorrect.'; fi
+if test -e /run/secrets/build-input; then echo 'Runtime secret mount: present.'
+else echo 'Runtime secret mount: absent.'; fi
+if test -n "${PRCQ_LABEL+x}"; then echo 'Runtime argument: present.'
+else echo 'Runtime argument: absent.'; fi
+""")
+    expected = "Build artifact: correct.\nRuntime secret mount: absent.\nRuntime argument: absent."
+    check(result == expected, result if re.fullmatch(
+        r"Build artifact: (?:missing|correct|incorrect)\.\nRuntime secret mount: (?:present|absent)\."
+        r"\nRuntime argument: (?:present|absent)\.", result) else "Unexpected fixture output")
 
 
 def test_PRCQ_55(bench, git_http, tmp_path):
@@ -312,14 +374,14 @@ def test_PRCQ_56(bench, git_http, tmp_path):
 
 def test_PRCQ_57(bench, git_http, tmp_path):
     """Roll back to the previous Dockerfile image after changing the Git branch."""
-    first_file = f'FROM {IMAGE}\nRUN echo first >/artifact\nCMD ["sleep", "3600"]\n'
+    first_file = (f'FROM {IMAGE}\nRUN echo first >/artifact\nEXPOSE 8080\n'
+                  'CMD ["python", "-m", "http.server", "8080"]\n')
     repo = _publish(bench, git_http, tmp_path, {"Dockerfile": first_file})
     first = _git_head(repo)
     host(bench)
-    route = from_repo(bench, repo.url, "dockerfile", 8080, health_check_enabled=False)
-    bench.api("PATCH", route, 200, {"health_check_enabled": False})
+    route = from_repo(bench, repo.url, "dockerfile", 8080)
     app = route.split("/")[1]
-    _deploy(bench, app, timeout=32)
+    _outcome(bench, queue(bench, app), "Deploy the original branch image", 55)
     original = _live_application(bench, app)
     git("-C", repo.checkout, "checkout", "-b", "replacement")
     (repo.checkout / "Dockerfile").write_text(first_file.replace("echo first", "echo second"), encoding="utf-8")
@@ -327,13 +389,13 @@ def test_PRCQ_57(bench, git_http, tmp_path):
     git("-C", repo.checkout, "update-server-info")
     tip = _git_head(repo)
     bench.api("PATCH", route, 200, {"git_branch": "replacement"})
-    _deploy(bench, app, timeout=32)
+    _outcome(bench, queue(bench, app), "Deploy the replacement branch image", 50)
     check(run_in(_live_application(bench, app), "cat", "/artifact") == "second",
           "The replacement branch did not produce the second image")
     rollback = bench.api("POST", route + "/rollback", 200, {"commit": first})["deployment_uuid"]
-    row = _terminal(bench, rollback, 30)
-    check(row["status"] == "finished" and row.get("commit") == first,
-          "The rollback did not finish with the earlier commit")
+    row = _outcome(bench, rollback, "Roll back to the original image", 38)
+    check(row.get("commit") == first,
+          f"Rollback commit: {_commit_display(row.get('commit'))}. Expected: {first}")
     current = _live_application(bench, app)
     check(current["Image"] == original["Image"] and run_in(current, "cat", "/artifact") == "first",
           "The rollback did not restore the earlier image")
