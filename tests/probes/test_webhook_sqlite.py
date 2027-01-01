@@ -835,6 +835,9 @@ def _web_session(bench):
             next_page = urlsplit(landing.headers.get("location", "")).path
             label = {"/login": "login", "/onboarding": "onboarding", "/verify-email": "email verification"}
             raise CheckFailed(f"The signed-in dashboard returned HTTP {landing.status_code} ({label.get(next_page, 'other')})")
+        csrf = re.search(r'<meta name="csrf-token" content="([^"]+)"', landing.text)
+        check(csrf is not None, "The dashboard did not provide a CSRF token")
+        client.headers["X-CSRF-TOKEN"] = csrf[1]
         yield client
 
 
@@ -912,3 +915,23 @@ def test_PRWS_87(bench):
         wait(lambda: any(row["id"] == source["id"] and row.get("deployments") == "write"
                          and row.get("installation_account") == "webhook-fixture"
                          for row in bench.api("GET", "github-apps")), "the installation permissions", 25)
+
+
+
+def test_PRWS_88(bench):
+    """Accept a signed Gitea App push for a repository with no application."""
+    with _git_api(bench) as url, _web_session(bench) as client:
+        bench.step = "Create a Gitea App on the local fixture"
+        title = name()
+        response = client.post("/sources/gitea", json=dict(
+            teamId=0, name=title, html_url=url, custom_user="git", custom_port=22, is_system_wide=False))
+        check(response.status_code == 200, f"Creating the Gitea App returned HTTP {response.status_code}")
+        bench.step = "Read the fixture Gitea App webhook secret"
+        source = next((row for row in bench.api("GET", "gitea-apps") if row["name"] == title), {})
+        secret = source.get("webhook_secret")
+        check(bool(secret), "The Gitea App did not have a fixture webhook secret")
+        bench.step = "Deliver an authenticated Gitea App push"
+        path, options = _delivery("gitea", "push", secret, {
+            "ref": "refs/heads/main", "after": "1" * 40, "repository": {"id": 517, "full_name": "bench/webhook"}})
+        response = _request("POST", path.removesuffix("/manual"), **options)
+        check(response.json() == [], "The Gitea App push returned a deployment without a matching application")
