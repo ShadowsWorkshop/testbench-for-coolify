@@ -326,8 +326,9 @@ def test_PRSS_07(bench, remote):
     where, route, _ = _deploy(bench, remote)
     _status(bench, route, "running", 20)
     with _outage(bench, remote):
-        # The scheduled container check runs once a minute, separately from SSH validation.
-        detail = _status(bench, route, "exited", 70)
+        # Manual validation already marked the host unreachable. The container check
+        # waits for three default Sentinel intervals, then the next minute and a worker.
+        detail = _status(bench, route, "exited", 3 * 60 + 60 + 15)
         _listed(bench, where, route, detail["status"])
 
 
