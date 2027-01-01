@@ -13,11 +13,11 @@ from ..bench import CheckFailed, check, docker, name, wait
 from ..deployment import containers, queue, response_at
 from ..running import host
 from .test_connections import _key_pair
-from .test_copies import _mounted, _mv_db_command, _mv_db_ready, _storage
+from .test_copies import _mounted, _mv_db_ready, _storage
 from .test_import_restore import _import
 from .test_mounts import _mount, _update
 from .test_queue import _queued, _status as _deployment_state
-from .test_running_backups import POSTGRES, _db, _file_exists, _path, _query, _schedule, _successful
+from .test_running_backups import POSTGRES, _db, _file_exists, _host_output, _path, _query, _schedule, _successful
 from .test_running_databases import REDIS
 from .test_schedules import _outcome, _task
 from .test_status import NGINX, _app, _deployment, _listed, _location, _service, _status, _uuid
@@ -552,7 +552,7 @@ def _pg_query(db, sql):
                    '-U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"', "sh", sql)
 
 
-def _second_backup(bench, remote):
+def _second_postgres(bench, remote):
     data = _where(bench, remote) | {"image": POSTGRES}
     bench.step = "Start PostgreSQL on the second server"
     uuid = bench.api("POST", "databases/postgresql", 201, data)["uuid"]
@@ -560,10 +560,15 @@ def _second_backup(bench, remote):
     bench.api("POST", route + "/start", 200, {})
     db = _remote_container(bench, uuid)
     wait(lambda: _inside("inspect", "-f", "{{.State.Health.Status}}", db) == "healthy", "healthy PostgreSQL", 30)
-    bench.step = "Write a unique row before requesting the backup"
+    bench.step = "Write a unique row on the second server"
     marker = name()
     sql = f"CREATE TABLE probe_data (value text); INSERT INTO probe_data VALUES ('{marker}');"
     _pg_query(db, sql)
+    return route, db, marker
+
+
+def _second_backup(bench, remote):
+    route, db, marker = _second_postgres(bench, remote)
     schedule = _schedule(bench, route)
     [record] = _successful(bench, schedule)
     bench.step = "Verify the backup filename on both servers and read only the test table"
@@ -752,8 +757,99 @@ def test_PRSS_27(bench, remote):
     _request_page(bench, domain, marker)
 
 
-def test_PRSS_28(bench, remote):
-    """Copy a Redis volume to localhost and keep writes on the two servers independent."""
+def _volume_files(engine, volume, kind):
+    # Inspect the directory directly. Mounting a missing volume would create it.
+    if volume not in engine("volume", "ls", "-q").splitlines():
+        return None
+    root = engine("volume", "inspect", "-f", "{{.Mountpoint}}", volume)
+    check(root.startswith("/") and root.endswith("/_data"), "Unexpected Docker volume mountpoint")
+    args = ("find", root, "-maxdepth", "2", "-type", "f", "-printf", "%P\\n")
+    names = docker("exec", BOX, *args) if engine is _inside else _host_output(*args).decode()
+    files = set(names.splitlines())
+    if kind == "postgresql":
+        return files & {"PG_VERSION", "global/pg_control"}
+    return files
+
+
+def _files_label(files):
+    if files is None:
+        return "absent"
+    return "present [" + (", ".join(sorted(files)) or "empty") + "]"
+
+
+def _database_copy(bench, route, target, kind):
+    engine = docker if target == bench.server else _inside
+    mount = "/data" if kind == "redis" else "/var/lib/postgresql/data"
+    required = {"dump.rdb"} if kind == "redis" else {"PG_VERSION", "global/pg_control"}
+    source = _uuid(route)
+    [original] = _mounted(bench, route, mount)
+    saved = _volume_files(_inside, original["name"], kind)
+    check(saved is not None and required <= saved,
+          f"Source {mount} lacks the saved files. Source volume {_files_label(saved)}. Clone not requested")
+    started = _inside("inspect", "-f", "{{.State.StartedAt}}", source)
+    bench.step = "Clone the database and locate its volume on both servers before the first start"
+    data = dict(destination_uuid=_destination(bench, target), name=name(), clone_volumes=True)
+    copy = "databases/" + bench.api("POST", route + "/clone", 201, data)["uuid"]
+    [storage] = _mounted(bench, copy, mount)
+    volume = storage["name"]
+    check(volume != original["name"], "The clone and source have the same managed volume name")
+
+    def resumed():
+        try:
+            state = _inside("inspect", "-f", "{{.State.Status}} {{.State.StartedAt}}", source)
+        except subprocess.CalledProcessError:
+            return False  # The source container can be absent while the worker copies its data.
+        return state.startswith("running ") and state != "running " + started
+
+    def ready():
+        return resumed() and required <= (_volume_files(engine, volume, kind) or set())
+
+    try:
+        wait(ready, "the copied files and a restarted source", 75)
+    except CheckFailed:
+        # A failed copy also restarts the source. Record the evidence before Docker can create a fresh volume.
+        pass
+    restarted = resumed()
+    destination = _volume_files(engine, volume, kind)
+    misplaced = _volume_files(_inside, volume, kind) if engine is docker else None
+    details = (f"Before start, destination volume {_files_label(destination)}. "
+               f"Source {'SAVE dump.rdb' if kind == 'redis' else 'PG_VERSION and pg_control'} present. "
+               f"Source restarted={'yes' if restarted else 'no'}.")
+    if engine is docker:
+        details += f" Clone volume on source {_files_label(misplaced)}."
+    # The worker starts the source only after the copy step. If it copied to the wrong
+    # server, also require the completed files there and no active writer before testing GET.
+    copied = required <= (destination or set())
+    wrong_host = required <= (misplaced or set())
+    idle = not any(daemon("ps", "-q", "--filter", "volume=" + volume) for daemon in (_inside, docker))
+    read = "GET" if kind == "redis" else "SELECT"
+    check(restarted and idle and (copied or wrong_host),
+          f"{details} Copy completion unverified. {read} not run")
+    bench.step = "Start the clone after the volume copy and wait for its database"
+    try:
+        bench.api("POST", copy + "/start", 200, {})
+        if engine is docker:
+            _mv_db_ready(bench, copy, kind)
+        else:
+            db = _remote_container(bench, _uuid(copy))
+            wait(lambda: _inside("inspect", "-f", "{{.State.Health.Status}}", db) == "healthy",
+                 "healthy Redis clone", 35)
+    except CheckFailed as error:
+        raise CheckFailed(f"{details} {read} not run. {error}") from None
+    after = _volume_files(engine, volume, kind)
+    details += f" After start, destination volume {_files_label(after)}."
+    return _uuid(copy), copied and misplaced is None, details
+
+
+def _redis(engine, container, *args):
+    try:
+        return engine("exec", container, "sh", "-ec", 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli --raw -e "$@"',
+                      "probe", *args)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        raise CheckFailed("The Redis query failed") from None
+
+
+def _clone_redis(bench, remote, target):
     bench.step = "Start Redis on the second server"
     data = _where(bench, remote) | {"image": REDIS}
     uuid = bench.api("POST", "databases/redis", 201, data)["uuid"]
@@ -762,33 +858,49 @@ def test_PRSS_28(bench, remote):
     _remote_container(bench, uuid)
     _status(bench, route, "running", 75)
 
-    def redis(*args):
-        try:
-            return _inside("exec", uuid, "sh", "-ec", 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli --raw -e "$@"',
-                           "probe", *args)
-        except subprocess.CalledProcessError:
-            raise CheckFailed("The second server Redis query failed") from None
-
     bench.step = "Persist a marker on the source before copying Redis"
     marker, changed = name(), name()
     wait(lambda: _inside("inspect", "-f", "{{.State.Health.Status}}", uuid) == "healthy", "healthy Redis", 35)
-    check(redis("SET", "probe", marker) == "OK" and redis("SAVE") == "OK", "Redis did not save the test key")
-    started = _inside("inspect", "-f", "{{.State.StartedAt}}", uuid)
-    bench.step = "Clone Redis to localhost and wait for the source to resume"
-    data = dict(destination_uuid=_destination(bench, bench.server), name=name(), clone_volumes=True)
-    copy = "databases/" + bench.api("POST", route + "/clone", 201, data)["uuid"]
+    check(_redis(_inside, uuid, "SET", "probe", marker) == "OK" and _redis(_inside, uuid, "SAVE") == "OK"
+          and _redis(_inside, uuid, "GET", "probe") == marker, "Redis did not persist the source key")
+    clone, placed, details = _database_copy(bench, route, target, "redis")
+    engine = docker if target == bench.server else _inside
+    bench.step = "Read the key from the clone before changing it"
+    try:
+        value = _redis(engine, clone, "GET", "probe")
+    except CheckFailed:
+        raise CheckFailed(f"{details} GET returned an error") from None
+    result = "the saved value" if value == marker else "another value" if value else "empty"
+    check(placed and value == marker, f"{details} GET returned {result}")
+    check(_redis(engine, clone, "SET", "probe", changed) == "OK" and
+          _redis(engine, clone, "GET", "probe") == changed, "The Redis clone did not keep its update")
+    check(_redis(_inside, uuid, "GET", "probe") == marker, "Updating the clone changed the original Redis key")
 
-    def resumed():
-        return uuid in _helpers(_inside) and _inside("inspect", "-f", "{{.State.StartedAt}}", uuid) != started
 
-    wait(resumed, "Redis to resume on the second server after the copy", 55)
-    bench.api("POST", copy + "/start", 200, {})
-    local = _mv_db_ready(bench, copy, "redis")
-    bench.step = "Read and change the cloned key only on localhost"
-    check(_mv_db_command("redis", local, ("GET", "probe")) == marker, "The local clone lost the Redis key")
-    check(_mv_db_command("redis", local, ("SET", "probe", changed)) == "OK" and
-          _mv_db_command("redis", local, ("GET", "probe")) == changed, "The local clone did not keep its update")
-    check(redis("GET", "probe") == marker, "Updating the copy changed Redis on the second server")
+def test_PRSS_28(bench, remote):
+    """Copy a Redis volume to localhost and keep writes on the two servers independent."""
+    _clone_redis(bench, remote, bench.server)
+
+
+def test_PRSS_37(bench, remote):
+    """Clone Redis on the second server itself and verify the saved key and independent writes."""
+    _clone_redis(bench, remote, remote)
+
+
+def test_PRSS_38(bench, remote):
+    """Clone a PostgreSQL volume from the second server to localhost and read the original row."""
+    route, _, marker = _second_postgres(bench, remote)
+    _status(bench, route, "running", 75)
+    clone, placed, details = _database_copy(bench, route, bench.server, "postgresql")
+    bench.step = "Read the saved PostgreSQL table on localhost"
+    try:
+        table = _query(clone, "postgresql", "SELECT to_regclass('public.probe_data')")
+        value = _query(clone, "postgresql", "SELECT value FROM probe_data") if table else None
+    except CheckFailed:
+        raise CheckFailed(f"{details} SELECT returned an error") from None
+    result = "the saved row" if value == marker else "different data" if table else "no table"
+    check(placed and value == marker, f"{details} SELECT found {result}")
+    check(_pg_query(_uuid(route), "SELECT value FROM probe_data") == marker, "The source lost its PostgreSQL row")
 
 
 def test_PRSS_29(bench, remote):
@@ -1038,7 +1150,25 @@ def test_PRSS_36(bench, second_server):
 
     wait(lambda: ended(queued), "the queued deployment to disappear or end after server deletion", 20)
     wait(lambda: ended(remote_job), "the active deployment to disappear or end after server deletion", 20)
+    bench.step = "Wait for the cancelled build helpers to stop and be removed from both servers"
+
+    def remaining():
+        found = []
+        for engine, server in ((_inside, "second server"), (docker, "localhost")):
+            rows = engine("ps", "-a", "--format", "{{.Names}} {{.State}}")
+            states = dict(row.split() for row in rows.splitlines())
+            for job, role in ((remote_job, "active"), (queued, "queued")):
+                if job in states:
+                    found.append(f"{role} helper on {server} is {states[job]}")
+        return found
+
+    # The parallel 30s control build has already finished. Allow a full default
+    # stop grace period (30s) plus 20s for the worker and Docker's --rm cleanup.
+    try:
+        wait(lambda: not remaining(), "removal of both deployment helpers", 50)
+    except CheckFailed:
+        left = remaining()
+        check(not left, "After 50s of cleanup, " + ", ".join(left))
     for engine in (_inside, docker):
-        check(not {remote_job, queued} & _helpers(engine), "A build helper survived deletion of its server")
         check(not _app_ids(engine, waiting, stopped=True), "The queued application ran after server deletion")
         check(not _app_ids(engine, busy, stopped=True), "The active application survived server deletion")
