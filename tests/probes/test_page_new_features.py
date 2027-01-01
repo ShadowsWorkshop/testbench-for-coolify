@@ -671,13 +671,15 @@ def test_PRFP_28(bench, page):
         endpoint = route + "/backups"
         bench.step = "Submit a new database backup with invalid cron syntax"
         opened(page, path + "/backups")
-        button(page, "+ Add").click()
-        dialog = page.get_by_role("dialog", name="New Scheduled Backup", exact=True)
+        dialog = page.locator('[role="dialog"][aria-label="New Scheduled Backup"]')
+        open_page_dialog(page, dialog, "+ Add")
         field(page, "Frequency", dialog).fill("invalid")
         messages = ("Invalid Cron / Human expression.",)
         is_open, feedback, state = invalid_submit(page, dialog, "Add schedule", "/backups", messages)
+        values, retained = observe_form_values(page, dialog, "+ Add", {"Frequency": "invalid"}, is_open)
+        state += f"; {values}"
         check(not bench.api("GET", endpoint), "An invalid backup schedule was saved. " + state)
-        check(is_open and feedback, state)
+        check(is_open and feedback and retained, state)
         bench.step = "Correct the frequency and compare the created schedule with the API"
         frequency = "0 1 * * *"
         field(page, "Frequency", dialog).fill(frequency)
@@ -693,17 +695,20 @@ def test_PRFP_29(bench, page):
         endpoint = route + "/envs"
         key = "BENCH_DUPLICATE"
         bench.api("POST", endpoint, 201, {"key": key, "value": "original", "is_runtime": True})
+        before = sorted(bench.api("GET", endpoint), key=lambda row: row["uuid"])
         bench.step = "Try adding a duplicate key from the environment variable dialog"
         opened(page, path + "/environment-variables")
-        button(page, "Add").click()
-        dialog = page.get_by_role("dialog", name="New Environment Variable", exact=True)
+        dialog = page.locator('[role="dialog"][aria-label="New Environment Variable"]')
+        open_page_dialog(page, dialog, "Add")
         field(page, "Name", dialog).fill(key)
         field(page, "Value", dialog).fill("replacement")
         messages = ("Environment variable already exists.", "Environment variable already exists")
         is_open, feedback, state = invalid_submit(page, dialog, "Add variable", "/environment-variables", messages)
-        same = [row for row in bench.api("GET", endpoint) if row["key"] == key]
-        check(len(same) == 1 and same[0]["value"] == "original", "The duplicate changed the existing variable. " + state)
-        check(is_open and feedback, state)
+        values, retained = observe_form_values(page, dialog, "Add", {"Name": key, "Value": "replacement"}, is_open)
+        state += f"; {values}"
+        after = sorted(bench.api("GET", endpoint), key=lambda row: row["uuid"])
+        check(after == before, "The duplicate changed the environment variable rows. " + state)
+        check(is_open and feedback and retained, state)
         bench.step = "Correct the duplicate key and verify the new variable"
         field(page, "Name", dialog).fill("BENCH_CORRECTED")
         button(dialog, "Add variable").click()
@@ -895,7 +900,7 @@ def test_PRFP_21(bench, page):
 def visible_dialogs(page):
     allowed = {"Confirm Script Deletion?", "Edit Cloud-Init Script", "Delete scheduled task?",
                "Edit scheduled task", "Delete backup schedule?", "New project", "Global search",
-               "Search", "New scheduled task"}
+               "Search", "New scheduled task", "New Scheduled Backup", "New Environment Variable"}
     labels = page.locator('[role="dialog"]:visible').evaluate_all(
         "dialogs => dialogs.map(dialog => dialog.getAttribute('aria-label') || "
         "document.getElementById(dialog.getAttribute('aria-labelledby'))?.textContent?.trim() || '')")
@@ -917,16 +922,14 @@ def editable_confirmation(dialog):
 
 def reply_to_confirmation(page, dialog, fallback):
     text = editable_confirmation(dialog)
-    if not text.count():
-        return "confirmation text not required"
     displayed = dialog.locator('input[aria-label="Text to type"]').filter(visible=True)
     expected = displayed.first.input_value() if displayed.count() else fallback
-    text.first.fill(expected)
-    if expected == fallback:
-        return "shown text matches API name"
+    if text.count():
+        text.first.fill(expected)
     if re.fullmatch(r"[a-zA-Z0-9_.-]+", expected):
-        return f"shown text {expected} differs from API name {fallback}"
-    return "shown text differs from API name"
+        result = "matches" if expected == fallback else "differs from"
+        return f"displayed confirmation text {expected} {result} API name {fallback}"
+    return "displayed confirmation text contains characters outside the fixture name format"
 
 
 def confirm_named_delete(page, title, action, value):
@@ -936,27 +939,25 @@ def confirm_named_delete(page, title, action, value):
     shown(submit, "the final confirmation button").click()
 
 
-def observed_toast(page, messages):
-    rendered = page.locator('[aria-label="Notifications"] .toast-card').filter(visible=True).all_text_contents()
+def observed_toast(page, messages, *, fresh=False):
+    selector = '[aria-label="Notifications"] .toast-card'
+    if fresh:
+        selector += ':not([data-probe-old-toast])'
+    rendered = page.locator(selector).filter(visible=True).all_text_contents()
     return next((message for message in messages if any(message in item for item in rendered)),
                 "other visible toast" if rendered else "none")
 
 
 def redirect_after_delete(bench, page, endpoint, expected, messages):
-    toast = "none"
-    code = None
-
-    def finished():
-        nonlocal toast, code
-        current = observed_toast(page, messages)
-        if current != "none":
-            toast = current
-        code = bench.http.get(endpoint).status_code
-        return code == 404 and urlsplit(page.url).path.rstrip("/") == expected.rstrip("/")
-
+    toast = observed_toast(page, messages)
     try:
-        wait(finished, "the deleted record and its list page", 12)
-    except CheckFailed:
+        page.wait_for_url(lambda url: urlsplit(url).path.rstrip("/") == expected.rstrip("/"), timeout=12000)
+        wait(lambda: bench.http.get(endpoint).status_code == 404, "the deleted record in the API", 5)
+    except (BrowserTimeout, CheckFailed):
+        code = bench.http.get(endpoint).status_code
+        end_toast = observed_toast(page, messages)
+        if end_toast != "none":
+            toast = end_toast
         current = urlsplit(page.url)
         path = re.sub(r"[a-z0-9_-]{18,}", "[fixture-id]", current.path, flags=re.I)
         query = " with query" if current.query else ""
@@ -1003,6 +1004,8 @@ def test_PRFP_23(bench, page):
 
 
 def invalid_submit(page, dialog, submit, route, messages):
+    page.locator('[aria-label="Notifications"] .toast-card').evaluate_all(
+        "(toasts) => toasts.forEach(toast => toast.setAttribute('data-probe-old-toast', ''))")
     try:
         with page.expect_response(lambda reply: reply.request.method == "POST"
                                   and ("/livewire/" in reply.url or route in reply.url),
@@ -1011,17 +1014,45 @@ def invalid_submit(page, dialog, submit, route, messages):
         response = f"HTTP {pending.value.status}"
     except BrowserTimeout:
         response = "no submit response"
+    toast = observed_toast(page, messages, fresh=True)
+    # Pump browser events until exit transitions and asynchronously rendered validation finish.
+    page.wait_for_timeout(1100)
     try:
-        page.locator('[aria-label="Notifications"] .toast-card:visible').first.wait_for(timeout=1800)
+        page.locator('[aria-label="Notifications"] .toast-card:not([data-probe-old-toast]):visible').first.wait_for(timeout=1800)
     except BrowserTimeout:
         pass
     was_open = dialog.is_visible()
-    toast = observed_toast(page, messages)
+    settled_toast = observed_toast(page, messages, fresh=True)
+    if settled_toast != "none":
+        toast = settled_toast
     fields = dialog.get_by_text(re.compile(r"invalid|must be|required|already exists|valid cron", re.I)).filter(visible=True)
     error = fields.count() > 0
     state = (f"dialog {'visible' if was_open else 'closed'}, {response}, toast {toast}, "
              f"field error {'visible' if error else 'none visible'}")
     return was_open, error or toast in messages, state
+
+
+def open_page_dialog(page, dialog, trigger):
+    opener = page.locator('button[type="button"]:visible').filter(
+        has_text=re.compile(r"^\s*" + re.escape(trigger) + r"\s*$"))
+    shown(opener, "the page's dialog opener").click()
+    dialog.wait_for(state="visible", timeout=7000)
+
+
+def observe_form_values(page, dialog, opener, expected, was_open):
+    if not was_open:
+        try:
+            open_page_dialog(page, dialog, opener)
+        except (BrowserTimeout, CheckFailed):
+            return "manual reopen failed; visible dialogs " + visible_dialogs(page), False
+    phase = "still open" if was_open else "after manual reopen"
+    try:
+        unchanged = [key for key, value in expected.items() if field(page, key, dialog).input_value() == value]
+    except (BrowserTimeout, CheckFailed):
+        return f"fields unavailable {phase}; visible dialogs {visible_dialogs(page)}", False
+    changed = [key for key in expected if key not in unchanged]
+    return (f"{phase}: retained {', '.join(unchanged) or 'none'}, changed {', '.join(changed) or 'none'}",
+            not changed)
 
 
 def test_PRFP_24(bench, page):
@@ -1030,23 +1061,23 @@ def test_PRFP_24(bench, page):
         endpoint = route + "/scheduled-tasks"
         label = name()
         opened(page, path + "/scheduled-tasks")
-        button(page, "Add task").click()
-        dialog = page.get_by_role("dialog", name="New scheduled task", exact=True)
+        dialog = page.locator('[role="dialog"][aria-label="New scheduled task"]')
+        open_page_dialog(page, dialog, "Add task")
         results = []
         valid = True
         for scenario, title, frequency in (("invalid schedule", label, "invalid"), ("empty name", "", "0 1 * * *")):
             bench.step = f"Submit the scheduled task with an {scenario}"
+            if not dialog.is_visible():
+                opened(page, path + "/scheduled-tasks")
+                open_page_dialog(page, dialog, "Add task")
             field(page, "Name", dialog).fill(title)
             field(page, "Command", dialog).fill("true")
             field(page, "Schedule", dialog).fill(frequency)
             messages = ("Invalid Cron / Human expression.", "The name field is required.", "The name is required.")
             is_open, feedback, state = invalid_submit(page, dialog, "Add task", "/scheduled-tasks", messages)
-            if not is_open:
-                button(page, "Add task").click()
-            values = [field(page, key, dialog).input_value() for key in ("Name", "Command", "Schedule")]
-            retained = values == [title, "true", frequency]
-            state += f", values {'retained' if retained else 'changed'} {'in open dialog' if is_open else 'after manual reopen'}"
-            results.append(f"{scenario}: {state}")
+            values, retained = observe_form_values(page, dialog, "Add task",
+                                                   {"Name": title, "Command": "true", "Schedule": frequency}, is_open)
+            results.append(f"{scenario}: {state}; {values}")
             valid = valid and is_open and feedback and retained
         check(not bench.api("GET", endpoint), "An invalid task was saved. " + " | ".join(results))
         bench.step = "Check both invalid submissions and their retained values"
@@ -1107,7 +1138,11 @@ def test_PRFP_26(bench, page):
                 wait(submit.is_enabled, "the enabled schedule confirmation button", 4)
             except CheckFailed:
                 raise CheckFailed(f"The schedule confirmation button stayed disabled; {comparison}") from None
-            submit.click()
+            try:
+                submit.click(timeout=6500)
+            except BrowserTimeout:
+                raise CheckFailed(f"The schedule confirmation button could not be clicked; {comparison}. "
+                                  f"Visible dialogs: {visible_dialogs(page)}") from None
             password = dialog.get_by_label("Your Password", exact=True).filter(visible=True)
             wait(lambda: password.count() or not dialog.is_visible(), "the password step or the closed confirmation", 8)
             if password.count():
@@ -1153,9 +1188,8 @@ def test_PRFP_27(bench, page):
         environments = bench.api("GET", f"projects/{project}/environments")
         check(any(item["name"] == "production" for item in environments), "The created project has no production environment")
         try:
-            wait(lambda: urlsplit(page.url).path.startswith(f"/project/{project}"),
-                 "navigation to the new project", 12)
-        except CheckFailed:
+            page.wait_for_url(lambda url: urlsplit(url).path.startswith(f"/project/{project}"), timeout=12000)
+        except BrowserTimeout:
             response = creation.value
             destination = "not inspected on PHP"
             if not bench.php:
