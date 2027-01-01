@@ -1,14 +1,17 @@
 """Compare dashboard actions with the API and the runner's Docker host."""
+import re
 import subprocess
 from contextlib import contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
 from playwright.sync_api import TimeoutError as BrowserTimeout
 
-from ..bench import check, docker, name, open_screen, wait
+from ..bench import CheckFailed, check, docker, name, open_screen, wait
 from ..deployment import containers, encoded, queue
 from ..running import IMAGE, host, inspect
-from .test_new_features import resource
+from .test_new_features import remove, resource
 from .test_page_forms import field, settle, shown
 
 WEB = "services:\n  web:\n    image: nginx:1.29.4-alpine\n    working_dir: /tmp\n"
@@ -290,9 +293,7 @@ def test_PRFP_06(bench, page):
     finally:
         docker("volume", "rm", volume)
 
-def test_PRFP_07(bench, page):
-    """Pause, resume and revoke a dashboard token and check API access after each action."""
-    tag = name()
+def create_dashboard_token(bench, page, tag):
     bench.step = "Open the New API token dialog"
     opened(page, "/security/api-tokens")
     button(page, "New token").click()
@@ -306,39 +307,54 @@ def test_PRFP_07(bench, page):
     bench.step = "Read the issued token and close its dialog"
     secret = shown(issued.get_by_role("textbox"), "the issued token field").input_value()
     button(issued, "Done").click()
+    return secret
 
-    def action(label):
-        button(page, "Actions for " + tag).click()
-        menu(page, label).click()
 
-    def status():
-        return bench.http.get("projects", headers={"Authorization": "Bearer " + secret}).status_code
+def token_action(page, tag, action):
+    button(page, "Actions for " + tag).click()
+    menu(page, action).click()
 
+
+def confirm_token_action(page, title, action, tag):
+    dialog = shown(page.get_by_role("dialog", name=title, exact=True), title)
+    confirmation = dialog.get_by_label("Token description", exact=True).filter(visible=True)
+    if confirmation.count():
+        confirmation.fill(tag)
+    button(dialog, action).click()
+
+
+def revoke_dashboard_token(bench, page, tag):
+    bench.step = "Find the token and open the revoke dialog"
+    opened(page, "/security/api-tokens")
+    field(page, "Search tokens").fill(tag)
+    shown(page.get_by_text(tag, exact=True), "the test token before revocation")
+    token_action(page, tag, "Revoke")
+    bench.step = "Confirm token revocation and check that the token disappears"
+    confirm_token_action(page, "Confirm API Token Revocation?", "Revoke token", tag)
+    wait(lambda: not page.get_by_text(tag, exact=True).filter(visible=True).count(),
+         "the revoked token to disappear from the list", 12)
+
+
+def token_status(bench, secret):
+    return bench.http.get("projects", headers={"Authorization": "Bearer " + secret}).status_code
+
+
+def test_PRFP_07(bench, page):
+    """Pause, resume and revoke a dashboard token and check API access after each action."""
+    tag = name()
+    secret = create_dashboard_token(bench, page, tag)
     try:
         shown(page.get_by_text(tag, exact=True), "the new token in the table")
-        check(status() == 200, "The new token cannot read projects")
+        check(token_status(bench, secret) == 200, "The new token cannot read projects")
         bench.step = "Pause the token and check that the API refuses it"
-        action("Pause")
-        wait(lambda: status() in (401, 403), "the paused token to be refused", 12)
+        token_action(page, tag, "Pause")
+        wait(lambda: token_status(bench, secret) in (401, 403), "the paused token to be refused", 12)
         bench.step = "Resume the token and check that API access returns"
-        action("Resume")
-        wait(lambda: status() == 200, "the resumed token to work", 12)
+        token_action(page, tag, "Resume")
+        wait(lambda: token_status(bench, secret) == 200, "the resumed token to work", 12)
     finally:
-        bench.step = "Find the token and open the revoke dialog"
-        opened(page, "/security/api-tokens")
-        field(page, "Search tokens").fill(tag)
-        shown(page.get_by_text(tag, exact=True), "the test token before revocation")
-        action("Revoke")
-        dialog = shown(page.get_by_role("dialog", name="Confirm API Token Revocation?", exact=True),
-                       "the token revocation dialog")
-        bench.step = "Confirm token revocation and check that the API refuses it"
-        confirmation = dialog.get_by_label("Token description", exact=True)
-        if confirmation.count():
-            confirmation.fill(tag)
-        button(dialog, "Revoke token").click()
-        wait(lambda: status() in (401, 403), "the revoked token to be refused", 12)
-        wait(lambda: not page.get_by_text(tag, exact=True).filter(visible=True).count(),
-             "the revoked token to disappear from the list", 12)
+        revoke_dashboard_token(bench, page, tag)
+        wait(lambda: token_status(bench, secret) in (401, 403), "the revoked token to be refused", 12)
 
 
 def test_PRFP_08(bench, page):
@@ -462,3 +478,272 @@ def test_PRFP_11(bench, page):
         check(not any(item["uuid"] == uuid for item in bench.api("GET", schedules)),
               "The deleted backup schedule still appears in the API")
         coverage("No backup")
+
+
+def save_file_mount(bench, page, mount, fields, submit, destination):
+    with resource(bench, "applications/dockerimage", **app_settings()) as (route, path):
+        bench.step = "Open the storage mount dialog and enter the fixture paths"
+        opened(page, path + "/persistent-storage")
+        button(page, "Add mount").click()
+        menu(page, mount).click()
+        dialog = page.get_by_role("dialog", name="Add " + mount.lower(), exact=True)
+        for label, value in fields.items():
+            field(page, label, dialog).fill(value)
+        button(dialog, submit).click()
+        storages = route + "/storages"
+
+        def find_mount():
+            rows = bench.api("GET", storages)["file_storages"]
+            return next((row for row in rows if row["mount_path"] == destination), None)
+
+        bench.step = "Verify the dashboard saved a storage record through the API"
+        saved = wait(find_mount, "the saved file or directory mount", 12)
+        bench.step = "Verify the saved mount closes its dialog"
+        try:
+            dialog.wait_for(state="hidden", timeout=3500)
+        except BrowserTimeout:
+            raise CheckFailed("The mount saved in the API, but the mount dialog stayed open") from None
+        check(bool(saved["is_directory"]) == (mount == "Directory mount"), "The API returned the wrong mount type")
+        if mount == "Host file mount":
+            check(saved.get("is_host_file"), "The API did not mark the source as an existing host file")
+        bench.step = "Edit the mount destination and verify it after reloading the storage list"
+        edited = destination + "-edited"
+        data = {"uuid": saved["uuid"], "type": "file", "mount_path": edited}
+        bench.api("PATCH", storages, 200, data)
+        opened(page, path + "/persistent-storage")
+        tabs = page.get_by_role("button", name=re.compile(r"^" + ("Directories" if mount == "Directory mount" else "Files")))
+        if tabs.count():
+            tabs.first.click()
+        shown(page.get_by_text(edited, exact=True).filter(visible=True), "the edited destination in the storage list")
+        bench.step = "Delete the mount and verify removal through the API"
+        bench.api("DELETE", storages + "/" + saved["uuid"])
+        check(not any(item["uuid"] == saved["uuid"] for item in bench.api("GET", storages)["file_storages"]),
+              "The deleted mount still appears in the API")
+        bench.step = "Reject an empty destination in the same mount dialog"
+        button(page, "Add mount").click()
+        menu(page, mount).click()
+        label = "Destination Directory" if mount == "Directory mount" else "Destination Path"
+        destination_field = field(page, label, dialog)
+        destination_field.fill("")
+        button(dialog, submit).click()
+        check(destination_field.evaluate("(element) => element.validity.valueMissing"),
+              "The mount form did not require a destination")
+        page.keyboard.press("Escape")
+
+
+def test_PRFP_12(bench, page):
+    """Save a managed file mount and close its dashboard dialog."""
+    destination = "/tmp/config-test.txt"
+    save_file_mount(bench, page, "File mount", {"Destination Path": destination, "Content": "fixture\n"},
+                    "Add file", destination)
+
+
+def test_PRFP_13(bench, page):
+    """Save a host file mount and close its dashboard dialog while preserving the original file."""
+    with TemporaryDirectory(prefix="bench-host-", dir="/tmp") as directory:
+        folder = Path(directory)
+        folder.chmod(0o755)
+        source = folder / "fixture.txt"
+        source.write_text("fixture\n")
+        source.chmod(0o644)
+        destination = "/tmp/host-test.txt"
+        save_file_mount(bench, page, "Host file mount", {"Host File Path": str(source), "Destination Path": destination},
+                        "Add host file", destination)
+        check(source.read_text() == "fixture\n", "Saving or deleting the mount changed the original file")
+
+
+def test_PRFP_14(bench, page):
+    """Save a directory mount and close its dashboard dialog while preserving the original directory."""
+    with TemporaryDirectory(prefix="bench-directory-", dir="/tmp") as directory:
+        folder = Path(directory)
+        folder.chmod(0o755)
+        source = folder / "fixture.txt"
+        source.write_text("fixture\n")
+        destination = "/tmp/directory-test"
+        save_file_mount(bench, page, "Directory mount", {"Source Directory": str(folder), "Destination Directory": destination},
+                        "Add directory", destination)
+        check(source.read_text() == "fixture\n", "Saving or deleting the mount changed the original directory")
+
+
+def test_PRFP_15(bench, page):
+    """Show the existing volume backup schedule and update it from the add dialog."""
+    with resource(bench, "applications/dockerimage", **app_settings()) as (route, path):
+        storages = route + "/storages"
+        bench.step = "Create a volume and one disabled schedule through the API"
+        bench.api("POST", storages, 201, {"type": "persistent", "name": name(), "mount_path": "/backup-test"})
+        storage = next(row for row in bench.api("GET", storages)["persistent_storages"]
+                       if row["mount_path"] == "/backup-test")
+        schedule = f"{storages}/{storage['uuid']}/backups"
+        original = bench.api("PUT", schedule, 201, {"frequency": "0 1 * * *", "enabled": False})
+        try:
+            bench.step = "Open the Add schedule dialog and find the existing schedule notice"
+            opened(page, path + "/backups")
+            button(page, "Add").click()
+            dialog = page.get_by_role("dialog", name="New scheduled backup", exact=True)
+            shown(dialog.get_by_text("This target already has a backup schedule", exact=True),
+                  "the duplicate schedule notice")
+            link = shown(dialog.get_by_role("link", name="existing schedule", exact=True), "the existing schedule link")
+            check(urlsplit(link.get_attribute("href") or "").path == path + "/backups/" + original["uuid"],
+                  "The notice links to a different schedule")
+            bench.step = "Reject invalid cron syntax in the update dialog"
+            frequency = field(page, "Frequency", dialog)
+            frequency.fill("invalid")
+            button(dialog, "Update schedule").click()
+            shown(dialog.get_by_text(re.compile("valid cron|invalid cron", re.I)).filter(visible=True),
+                  "the invalid frequency message")
+            check(bench.api("GET", schedule)["frequency"] == "0 1 * * *", "The invalid edit changed the schedule")
+            bench.step = "Update the frequency without creating a second schedule"
+            frequency.fill("0 2 * * *")
+            button(dialog, "Update schedule").click()
+            wait(lambda: bench.api("GET", schedule)["frequency"] == "0 2 * * *", "the edited schedule in the API", 12)
+            check(bench.api("GET", schedule)["uuid"] == original["uuid"], "The dashboard replaced the original schedule")
+        finally:
+            bench.api("DELETE", schedule)
+        bench.step = "Confirm the schedule disappears from both interfaces"
+        bench.api("GET", schedule, 404)
+        opened(page, path + "/backups")
+        shown(page.get_by_text("No scheduled backups", exact=True), "the empty backup list")
+
+
+def test_PRFP_16(bench, page):
+    """Roll a dashboard token and keep its entry while invalidating the old token."""
+    tag = name()
+    old = create_dashboard_token(bench, page, tag)
+    new = None
+    try:
+        bench.step = "Open the roll dialog for the working token"
+        check(token_status(bench, old) == 200, "The original token cannot read projects")
+        token_action(page, tag, "Roll")
+        confirm_token_action(page, "Roll API Token?", "Roll token", tag)
+        bench.step = "Read the replacement token from the roll dialog"
+        issued = page.get_by_role("dialog", name="Copy your token", exact=True)
+        new = shown(issued.get_by_role("textbox"), "the replacement token field").input_value()
+        button(issued, "Done").click()
+        bench.step = "Check that only the replacement token can read projects"
+        check(new != old, "Rolling the token did not issue a replacement")
+        check(token_status(bench, old) in (401, 403), "The old token still works after rolling it")
+        check(token_status(bench, new) == 200, "The rolled token cannot read projects")
+        check(page.get_by_text(tag, exact=True).filter(visible=True).count() == 1, "Rolling changed the token list entry")
+    finally:
+        revoke_dashboard_token(bench, page, tag)
+        if new:
+            wait(lambda: token_status(bench, new) in (401, 403), "the revoked replacement token to be refused", 12)
+
+
+def test_PRFP_17(bench, page):
+    """Keep resource catalog search active across list and grid views and reload the selected view."""
+    host(bench)
+    project = bench.project()
+    try:
+        env = bench.api("GET", f"projects/{project}/environments")[0]["uuid"]
+        path = f"/project/{project}/environment/{env}/new"
+        bench.step = "Open the resource catalog and search for Docker Image"
+        opened(page, path)
+        search = shown(page.get_by_placeholder("Search resources", exact=True), "the resource catalog search")
+        search.fill("Docker Image")
+        entry = page.get_by_text("Docker Image", exact=True).filter(visible=True)
+        shown(entry, "the Docker Image resource type")
+        bench.step = "Switch to the other view and keep the search applied"
+        list_view = page.get_by_role("button", name="List view", exact=True).filter(visible=True).count() > 0
+        target, reverse = ("List view", "Grid view") if list_view else ("Grid view", "List view")
+        button(page, target).click()
+        button(page, reverse)
+        shown(entry, "the matching resource in the new view")
+        check(search.input_value() == "Docker Image", "Changing layout cleared the search")
+        bench.step = "Show the empty result and reload the chosen view"
+        search.fill(name())
+        shown(page.get_by_text("No resources found", exact=True), "the empty catalog result")
+        opened(page, path)
+        button(page, reverse)
+        bench.step = "Restore the original catalog view"
+        button(page, reverse).click()
+        button(page, target)
+    finally:
+        remove(bench, project)
+
+
+def test_PRFP_18(bench, page):
+    """Normalize trusted proxy names on save and retain the prior setting after invalid input."""
+    path = "/settings/advanced"
+    bench.step = "Open the trusted proxy setting"
+    opened(page, path)
+    setting = field(page, "Trusted proxies")
+    original = setting.input_value()
+    baseline = "fixture-proxy,192.0.2.0/24"
+
+    def save():
+        action = page.locator(".is-dirty button").filter(has_text="Save changes").filter(visible=True)
+        shown(action, "the advanced settings save button").click()
+
+    try:
+        bench.step = "Save a proxy hostname and documentation subnet"
+        setting.fill(" FIXTURE-PROXY. , fixture-proxy, 192.0.2.0/24 ")
+        save()
+        wait(lambda: setting.input_value() == baseline, "the normalized proxy list after save", 12)
+        opened(page, path)
+        check(setting.input_value() == baseline, "The normalized proxy list was lost after reload")
+        bench.step = "Reject a malformed proxy entry"
+        setting.fill("not a hostname")
+        save()
+        shown(page.get_by_text(re.compile("invalid trusted prox", re.I)).filter(visible=True),
+              "the invalid proxy entry error")
+        opened(page, path)
+        check(setting.input_value() == baseline, "The rejected edit changed the proxy list")
+    finally:
+        bench.step = "Restore the prior trusted proxy setting"
+        opened(page, path)
+        if setting.input_value() != original:
+            setting.fill(original)
+            save()
+            wait(lambda: not page.locator(".is-dirty button").filter(has_text="Save changes").count(),
+                 "the restored setting to save", 12)
+
+
+def test_PRFP_19(bench, page):
+    """Persist the dashboard order of two starred application cards after a drag."""
+    with resource(bench, "applications/dockerimage", **app_settings()) as (one, one_path), \
+         resource(bench, "applications/dockerimage", **app_settings()) as (two, two_path):
+        labels = [bench.api("GET", route)["name"] for route in (one, two)]
+        bench.step = "Star two applications via their application pages"
+        for path in (one_path, two_path):
+            opened(page, path)
+            button(page, "Star").click()
+            button(page, "Unstar")
+        opened(page, "/")
+        page.emulate_media(reduced_motion="reduce")
+
+        def cards():
+            return [label for label in page.locator("article[data-star-id] a").evaluate_all(
+                "(links) => links.map(link => link.getAttribute('aria-label').replace(/^Open /, ''))")
+                if label in labels]
+
+        try:
+            first, second = wait(lambda: order if len(order := cards()) == 2 else None,
+                                 "both starred applications on the dashboard", 12)
+            card = page.locator("article[data-star-id]").filter(has=page.get_by_role("link", name="Open " + first))
+            handle = button(page, "Move " + second)
+            handle.scroll_into_view_if_needed()
+            source, target = handle.bounding_box(), card.bounding_box()
+            check(source and target, "The starred cards could not be positioned for dragging")
+            bench.step = "Drag the second starred card before the first"
+            page.mouse.move(source["x"] + source["width"] / 2, source["y"] + source["height"] / 2)
+            with page.expect_response(lambda reply: reply.request.method == "POST"
+                                      and ("/livewire/" in reply.url or "/dashboard/stars/order" in reply.url),
+                                      timeout=12000) as pending:
+                page.mouse.down()
+                try:
+                    page.mouse.move(target["x"] + target["width"] / 4, target["y"] + target["height"] / 4)
+                finally:
+                    page.mouse.up()
+            check(pending.value.ok, "The dashboard rejected the reorder request")
+            wait(lambda: cards() == [second, first], "the reversed order on the dashboard", 12)
+            bench.step = "Reload and verify the saved card order"
+            opened(page, "/")
+            wait(lambda: cards() == [second, first], "the reversed order after reload", 12)
+        finally:
+            bench.step = "Remove the two test stars"
+            for label in labels:
+                action = page.get_by_role("button", name="Unstar " + label, exact=True)
+                if action.count():
+                    action.click()
+                    wait(lambda: label not in cards(), "the removed card to disappear", 12)
