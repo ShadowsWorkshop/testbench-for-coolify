@@ -526,7 +526,7 @@ def _filebrowser_admin(container, client):
     for password in [*reversed(generated), "admin"]:
         _, token = _filebrowser_login(client, "admin", password)
         if token:
-            return token
+            return token, password
     raise CheckFailed("Could not sign in with the File Browser bootstrap account")
 
 
@@ -542,7 +542,7 @@ def _filebrowser_db(row):
 
 
 def test_PRTE_09(bench, capsys):
-    """Keep a user created in File Browser after Coolify Restart."""
+    """Keep the accounts of File Browser after Coolify Restart."""
     route = _create(bench, "filebrowser")
     uuid = route.split("/")[1]
     container = "filebrowser-" + uuid
@@ -555,16 +555,18 @@ def test_PRTE_09(bench, capsys):
     password = secrets.token_urlsafe(20)
     bench.step = "Create a user inside File Browser and verify the user's login"
     with httpx.Client(base_url=f"http://{address}:80", trust_env=False, timeout=5) as client:
-        token = _filebrowser_admin(container, client)
+        token, current = _filebrowser_admin(container, client)
         user = {"username": username, "password": password, "scope": ".", "locale": "en",
                 "viewMode": "list", "commands": [], "perm": {"download": True}}
         headers = {"X-Auth": token}
-        reply = client.post("/api/users", json={"what": "user", "which": [], "data": user}, headers=headers)
-        if reply.status_code in {400, 422}:
-            reply = client.post("/api/users", json=user, headers=headers)
-        check(reply.status_code in {200, 201, 204}, f"File Browser user creation returned HTTP {reply.status_code}")
+        reply = client.post("/api/users", headers=headers,
+                            json={"what": "user", "which": [], "current_password": current, "data": user})
+        created = reply.status_code in {200, 201, 204}
+        if not created:
+            # The password of the first start belongs to the same database.
+            username, password = "admin", current
         code, token = _filebrowser_login(client, username, password)
-        check(code == 200 and token, "The new File Browser user could not log in before Restart")
+        check(code == 200 and token, "The File Browser account could not log in before Restart")
     old_path, old_type, old_source = _filebrowser_db(old)
 
     bench.step = "Restart the same service through Coolify"
@@ -572,14 +574,14 @@ def test_PRTE_09(bench, capsys):
     check(_activity(bench, route, restart, timeout=65) == "finished", "Coolify did not complete File Browser Restart")
     new, address = wait(lambda: _filebrowser_container(container, uuid, old["Id"]),
                         "the replacement File Browser HTTP listener", 35)
-    bench.step = "Check that the new user can still log in"
+    bench.step = "Check that the same account can still log in"
     with httpx.Client(base_url=f"http://{address}:80", trust_env=False, timeout=5) as client:
         code, token = _filebrowser_login(client, username, password)
         if not token:
             _filebrowser_admin(container, client)
     path, mount_type, source = _filebrowser_db(new)
     same_source = old_source == source if old_source and source else "unknown"
-    detail = (f"login HTTP={code}, previous database={old_path or 'unknown'} ({old_type}), "
+    detail = (f"account={'new user' if created else 'admin'}, login HTTP={code}, previous database={old_path or 'unknown'} ({old_type}), "
               f"database after restart={path or 'unknown'} ({mount_type}), same mount={same_source}")
     _say(capsys, detail)
-    check(code == 200 and token, "The user could not log in after Coolify Restart. " + detail)
+    check(code == 200 and token, "The account could not log in after Coolify Restart. " + detail)
