@@ -920,12 +920,38 @@ def editable_confirmation(dialog):
     return dialog.locator('input[type="text"]:not([readonly])').filter(visible=True)
 
 
+def confirmation_state(dialog):
+    return dialog.evaluate(r"""dialog => {
+        const displayed = dialog.querySelector('input[aria-label="Text to type"]');
+        const input = Array.from(dialog.querySelectorAll('input[type="text"]:not([readonly])'))
+            .find(node => node.getClientRects().length);
+        const data = input && window.Alpine?.$data(input);
+        const want = data?.confirmationText;
+        const typed = input?.value ?? '';
+        const shown = displayed?.value ?? '';
+        const safe = typeof want === 'string' && /^[a-zA-Z0-9_.\s-]*$/.test(want)
+            ? JSON.stringify(want) : '[unavailable or outside fixture format]';
+        const tracked = data?.userConfirmationText;
+        return 'displayed length ' + shown.length + ', typed length ' + typed.length
+            + ', Alpine expected length ' + (want?.length ?? 'unavailable')
+            + ', Alpine typed length ' + (tracked?.length ?? 'unavailable')
+            + ', Alpine confirmationText ' + safe
+            + ', displayed matches Alpine ' + (shown === want)
+            + ', typed matches Alpine ' + (typed === want)
+            + ', typed model matches Alpine ' + (typeof want === 'string' && tracked === want)
+            + ', trim matches Alpine ' + (typeof want === 'string' && typed.trim() === want.trim())
+            + ', step ' + (data?.step ?? 'unavailable')
+            + ', submitting ' + (data?.submitting ?? 'unavailable');
+    }""")
+
+
 def reply_to_confirmation(page, dialog, fallback):
     text = editable_confirmation(dialog)
     displayed = dialog.locator('input[aria-label="Text to type"]').filter(visible=True)
     expected = displayed.first.input_value() if displayed.count() else fallback
     if text.count():
-        text.first.fill(expected)
+        text.first.fill("")
+        text.first.press_sequentially(expected, delay=20)
     if re.fullmatch(r"[a-zA-Z0-9_.-]+", expected):
         result = "matches" if expected == fallback else "differs from"
         return f"displayed confirmation text {expected} {result} API name {fallback}"
@@ -1137,12 +1163,13 @@ def test_PRFP_26(bench, page):
             try:
                 wait(submit.is_enabled, "the enabled schedule confirmation button", 4)
             except CheckFailed:
-                raise CheckFailed(f"The schedule confirmation button stayed disabled; {comparison}") from None
+                raise CheckFailed(f"The schedule confirmation button stayed disabled; {comparison}. "
+                                  + confirmation_state(dialog)) from None
             try:
                 submit.click(timeout=6500)
             except BrowserTimeout:
                 raise CheckFailed(f"The schedule confirmation button could not be clicked; {comparison}. "
-                                  f"Visible dialogs: {visible_dialogs(page)}") from None
+                                  f"Visible dialogs: {visible_dialogs(page)}. " + confirmation_state(dialog)) from None
             password = dialog.get_by_label("Your Password", exact=True).filter(visible=True)
             wait(lambda: password.count() or not dialog.is_visible(), "the password step or the closed confirmation", 8)
             if password.count():
@@ -1202,3 +1229,199 @@ def test_PRFP_27(bench, page):
                               f"Visible dialogs: {visible_dialogs(page)}") from None
     finally:
         remove(bench, project)
+
+def test_PRFP_30(bench, page):
+    """Enable a resource deletion confirmation by typing the displayed fixture name."""
+    with resource(bench, "applications/dockerimage", **app_settings()) as (route, path):
+        label = bench.api("GET", route)["name"]
+        bench.step = "Open the application delete confirmation as a control"
+        opened(page, path + "/danger")
+        shown(page.get_by_role("button", name=re.compile(r"^Delete application$", re.I)).filter(visible=True),
+              "the Delete application button").click()
+        dialog = page.locator('[role="dialog"]:visible').last
+        if not editable_confirmation(dialog).count():
+            button(dialog, "Continue").click()
+        text = shown(editable_confirmation(dialog), "the editable application confirmation text")
+        text.press_sequentially("incorrect-fixture-name", delay=15)
+        submit = shown(dialog.get_by_role("button", name=re.compile(r"^(Continue|Confirm|Permanently delete)$", re.I)),
+                       "the final application confirmation button")
+        check(submit.is_disabled(), "The control accepted incorrect confirmation text")
+        bench.step = "Type the displayed application name and compare the confirmation state"
+        comparison = reply_to_confirmation(page, dialog, label)
+        try:
+            wait(submit.is_enabled, "the enabled application confirmation control", 5)
+        except CheckFailed:
+            raise CheckFailed(comparison + ". " + confirmation_state(dialog)) from None
+        page.keyboard.press("Escape")
+        bench.api("GET", route)
+
+
+def save_dirty(page):
+    action = page.locator(".is-dirty button").filter(has_text="Save changes").filter(visible=True)
+    shown(action, "the form save button").click()
+
+
+def test_PRFP_31(bench, page):
+    """Save custom Docker build options in the dashboard and preserve them after rejecting an unsupported option."""
+    dockerfile = encoded("FROM nginx:1.29.4-alpine\nEXPOSE 80\n")
+    with resource(bench, "applications/dockerfile", dockerfile=dockerfile, autogenerate_domain=False) as (route, path):
+        bench.step = "Edit custom Docker build options in the application form"
+        opened(page, path)
+        options = field(page, "Custom Docker build options")
+        valid = '--label "fixture.build=dashboard"'
+        options.fill(valid)
+        save_dirty(page)
+        wait(lambda: bench.api("GET", route).get("custom_docker_build_options") == valid,
+             "the saved Docker build options in the API", 12)
+        bench.step = "Reject an unsupported Docker build option"
+        options.fill("--not-a-build-option")
+        save_dirty(page)
+        shown(page.get_by_text(re.compile("not supported|unsupported|not allowed", re.I)).filter(visible=True),
+              "the build option validation message")
+        check(bench.api("GET", route).get("custom_docker_build_options") == valid,
+              "The unsupported option changed the saved options")
+
+
+def test_PRFP_32(bench, page):
+    """Save a Gotify deployment event in the dashboard and read the same choice through the API."""
+    route = "notifications/gotify"
+    setting = "deployment_success_gotify_notifications"
+    original = bool(bench.api("GET", route)[setting])
+    path = "/notifications/gotify"
+
+    def toggle():
+        choice = shown(page.locator('[id="gotify-deployments-events-trigger"]'), "the Gotify deployment events selector")
+        choice.click()
+        option = shown(page.get_by_role("option", name="Deployment success", exact=True).filter(visible=True),
+                       "the Deployment success event")
+        option.click()
+
+    try:
+        bench.step = "Change the Gotify deployment notification event"
+        opened(page, path)
+        toggle()
+        wait(lambda: bool(bench.api("GET", route)[setting]) != original, "the changed Gotify event in the API", 12)
+        bench.step = "Reload and restore the old Gotify event choice"
+        opened(page, path)
+        toggle()
+        wait(lambda: bool(bench.api("GET", route)[setting]) == original, "the restored Gotify event in the API", 12)
+    finally:
+        if bool(bench.api("GET", route)[setting]) != original:
+            bench.api("PATCH", route, 200, {setting: original})
+
+
+def test_PRFP_33(bench, page):
+    """Create and remove a trusted publisher using preset issuer settings."""
+    label = name()
+    path = "/security/api-tokens"
+    bench.step = "Open the new trusted publisher form and set its audience and subject"
+    opened(page, path)
+    button(page, "New trusted publisher").click()
+    dialog = page.get_by_role("dialog", name="New trusted publisher", exact=True)
+    dialog.get_by_placeholder("CI deployment token").fill(label)
+    field(page, "Audience", dialog).fill("bench-ci")
+    field(page, "Subject", dialog).fill("repo:fixture/bench:ref:refs/heads/main")
+    field(page, "Token lifetime (minutes)", dialog).fill("20")
+    button(dialog, "Create publisher").click()
+    bench.step = "Find the publisher and token lifetime in the list"
+    heading = shown(page.get_by_text(label, exact=True).filter(visible=True), "the new publisher row")
+    try:
+        row = heading.locator("xpath=../..")
+        shown(row.get_by_text(re.compile("Tokens live 20 min")), "the saved token lifetime")
+        opened(page, path)
+        shown(page.get_by_text(label, exact=True).filter(visible=True), "the publisher after reload")
+    finally:
+        bench.step = "Remove the fixture publisher from the list"
+        row = page.get_by_text(label, exact=True).filter(visible=True).locator("xpath=../..")
+        button(row, "Delete").click()
+        confirm_named_delete(page, "Delete trusted publisher?", "Delete publisher", label)
+        wait(lambda: not page.get_by_text(label, exact=True).filter(visible=True).count(),
+             "the removed publisher row", 12)
+
+
+def test_PRFP_34(bench, page):
+    """Show a database public-port finding and remove it when the public port is disabled."""
+    with resource(bench, "databases/postgresql", image="postgres:15.15-alpine",
+                  is_public=True, public_port=25413) as (route, path):
+        database = bench.api("GET", route)
+        label = database["name"]
+        check(database["is_public"], "The API did not save the fixture's public port")
+        title = "The database is configured with a public port"
+        bench.step = "Find the stopped database's public-port setting on the Security dashboard"
+        opened(page, "/dashboard/security")
+        search = shown(page.get_by_placeholder("Search findings"), "the Security findings search")
+        search.fill(label)
+        row = page.locator(".security-fleet-grid.data-table-row").filter(
+            has=page.get_by_role("link", name=label, exact=True))
+        shown(row.get_by_text(title, exact=True), "the public database finding")
+        check(urlsplit(row.get_by_role("link", name=label, exact=True).get_attribute("href") or "").path == path,
+              "The finding links to a different database")
+        bench.step = "Disable the public port and check the dashboard again"
+        bench.api("PATCH", route, 200, {"is_public": False})
+        opened(page, "/dashboard/security")
+        search.fill(label)
+        shown(page.get_by_text("No matching findings", exact=True), "the empty findings search")
+
+
+def test_PRFP_35(bench, page):
+    """Show the application readiness panel and handle an application with no domains."""
+    with resource(bench, "applications/dockerimage", **app_settings()) as (route, path):
+        bench.step = "Open application security for the application without a domain"
+        check(not bench.api("GET", route).get("fqdn"), "The fixture application has a domain")
+        opened(page, path + "/vulnerabilities")
+        panel = page.locator("#post-quantum-section")
+        shown(panel.get_by_text("Your browser", exact=True), "the browser readiness row")
+        shown(panel.get_by_text("No domains.", exact=True), "the no-domain readiness state")
+        bench.step = "Reload application security and confirm the no-domain state"
+        opened(page, path + "/vulnerabilities")
+        shown(panel.get_by_text("No domains.", exact=True), "the no-domain state after reload")
+
+
+def test_PRFP_36(bench, page):
+    """Show the server readiness panel and link to the same server's SSH key settings."""
+    uuid = host(bench)
+    path = f"/server/{uuid}"
+    bench.step = "Open the server security readiness panel"
+    opened(page, path + "/security")
+    panel = page.locator("#server-post-quantum-section")
+    for label in ("SSH server", "Host key", "Coolify key"):
+        shown(panel.get_by_text(label, exact=True), "the " + label + " readiness row")
+    bench.step = "Follow the SSH key settings link for the same server"
+    link = shown(panel.locator('a[href$="/private-key"]'), "the SSH key settings link")
+    check(urlsplit(link.get_attribute("href") or "").path == path + "/private-key", "The readiness panel links to a different server")
+    link.click()
+    page.wait_for_url(lambda url: urlsplit(url).path == path + "/private-key", timeout=12000)
+
+
+def test_PRFP_37(bench, page):
+    """Show the release default SQLite image and save an explicit image in the dashboard."""
+    with resource(bench, "databases/sqlite") as (route, path):
+        bench.step = "Compare the SQLite image in the dashboard and API"
+        opened(page, path)
+        image = field(page, "Image")
+        default = "peakimages/sqlite:3.55.0-v0.4.0"
+        check(image.input_value() == default and bench.api("GET", route)["image"] == default,
+              "The dashboard and API did not show the release's SQLite image")
+        bench.step = "Select the older SQLite image explicitly and reload the database page"
+        chosen = "peakimages/sqlite:3.54.1-v0.3.0"
+        image.fill(chosen)
+        save_dirty(page)
+        wait(lambda: bench.api("GET", route)["image"] == chosen, "the edited SQLite image in the API", 12)
+        opened(page, path)
+        check(image.input_value() == chosen, "The dashboard did not retain the selected SQLite image")
+
+
+def test_PRFP_38(bench, page):
+    """Read and reload the automatic update log on a server that supports it."""
+    uuid = host(bench)
+    bench.step = "Open the local server patching page"
+    opened(page, f"/server/{uuid}/security/patches")
+    trigger = page.get_by_role("button", name="Show update log", exact=True).filter(visible=True)
+    if not trigger.count():
+        pytest.skip("The disposable server has no supported patch check result")
+    bench.step = "Read the automatic update timer and reload its log"
+    trigger.click()
+    timer = page.locator("pre").filter(has_text=re.compile(r"== Timers? ==")).filter(visible=True)
+    shown(timer, "the timer section of the update log")
+    button(page, "Reload update log").click()
+    shown(timer, "the timer section after reloading the update log")
