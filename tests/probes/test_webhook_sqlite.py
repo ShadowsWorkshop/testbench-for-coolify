@@ -2,14 +2,19 @@
 from contextlib import contextmanager
 import hmac
 import json
+import os
+import re
 import secrets
 import time
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
+import pytest
 
-from ..bench import BASE, CheckFailed, check, name
-from .test_git_sources import _source
+from ..bench import BASE, EMAIL, CheckFailed, check, name
+from ..running import host
+from .test_git_sources import _fake, _source
 from .test_git_webhooks import CASE_BUDGET, _queued
 from .test_previews import _application, _closed, _commit, _history, _repository, _rows, _wait
 
@@ -746,3 +751,80 @@ def test_PRWS_79(bench):
 def test_PRWS_80(bench):
     """Remove a deleted Bitbucket Data Center preview."""
     _manual_pull(bench, "bitbucket-center", "delete")
+
+
+@contextmanager
+def _web_session(bench):
+    bench.step = "Sign in to the local fixture web session"
+    with httpx.Client(base_url=BASE, timeout=10, trust_env=False) as client:
+        login = client.get("/login")
+        check(login.status_code == 200, f"The login page returned HTTP {login.status_code}")
+        csrf = re.search(r'<meta name="csrf-token" content="([^"]+)"', login.text)
+        check(csrf is not None, "The login page did not provide a CSRF token")
+        response = client.post("/login", headers={"Accept": "application/json", "X-CSRF-TOKEN": csrf[1]},
+                               json={"email": EMAIL, "password": os.environ["BENCH_PASSWORD"]})
+        check(response.status_code == 200, f"The fixture login returned HTTP {response.status_code}")
+        yield client
+
+
+def _callback(bench, provider, operation, target, **params):
+    with _web_session(bench) as client:
+        bench.step = f"Handle the {provider} {operation} callback"
+        response = client.get(f"{WEBHOOKS}/{provider}/{operation}", params=params)
+        check(response.status_code == 302, f"The callback returned HTTP {response.status_code}")
+        check(urlsplit(response.headers.get("location", "")).path == target,
+              "The callback redirected to an unexpected page")
+
+
+def test_PRWS_81(bench):
+    """Return to the sources page for an expired GitHub manifest state."""
+    _callback(bench, "github", "redirect", "/sources", code="fixture", state=uuid4().hex)
+
+
+def test_PRWS_82(bench):
+    """Open the existing source from a GitHub installation update callback."""
+    installation = secrets.randbelow(10**8) + 2
+    source = _source(bench, installation=installation)
+    _callback(bench, "github", "install", f"/source/github/{source['uuid']}",
+              setup_action="update", installation_id=installation)
+
+
+def test_PRWS_83(bench):
+    """Return to the sources page for an expired GitLab OAuth state."""
+    _callback(bench, "gitlab", "redirect", "/sources", code="fixture", state=uuid4().hex)
+
+
+def test_PRWS_84(bench):
+    """Return to the sources page for an expired Gitea OAuth state."""
+    _callback(bench, "gitea", "redirect", "/sources", code="fixture", state=uuid4().hex)
+
+
+def test_PRWS_85(bench):
+    """Save the heartbeat from an authenticated Sentinel push."""
+    host(bench)
+    route = f"servers/{bench.server}"
+    before = bench.api("GET", route)
+    token = (before.get("settings") or {}).get("sentinel_token")
+    if not token:
+        pytest.skip("The runner server has no readable Sentinel agent token.")
+    bench.step = "Wait for a distinct heartbeat timestamp"
+    time.sleep(1.1)
+    bench.step = "Deliver the authenticated Sentinel heartbeat"
+    response = _request("POST", "/api/v1/sentinel/push", json={"containers": []},
+                        headers={"Authorization": f"Bearer {token}"})
+    check(response.json().get("message") == "ok", "The Sentinel push did not acknowledge the heartbeat")
+    after = bench.api("GET", route).get("sentinel_updated_at")
+    check(after and after != before.get("sentinel_updated_at"), "The server did not save a new Sentinel heartbeat")
+
+
+def test_PRWS_86(bench):
+    """Accept a GitLab App push for a repository with no application."""
+    secret = secrets.token_hex(24)
+    url = _fake(bench)
+    bench.api("POST", "gitlab-apps", 201, dict(name=name(), html_url=url, api_url=url, webhook_token=secret))
+    bench.step = "Deliver an authenticated GitLab App push"
+    response = _request("POST", f"{WEBHOOKS}/gitlab/events",
+                        headers={"X-Gitlab-Event": "Push Hook", "X-Gitlab-Token": secret},
+                        json={"object_kind": "push", "ref": "refs/heads/main", "after": "1" * 40,
+                              "project": {"id": 517, "path_with_namespace": "bench/webhook"}})
+    check(response.json() == [], "The GitLab App push returned a deployment without a matching application")
