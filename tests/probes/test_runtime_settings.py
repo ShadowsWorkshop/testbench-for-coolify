@@ -1179,13 +1179,78 @@ def test_PRRT_49(bench):
     credentials(old, "username and password special characters", "reader@example.test", special)
 
 
-def _public_off(bench, capsys, port, delay=None):
-    route, _ = service(bench, "services:\n" + _cache(), "cache")
-    part = _part(bench, route, "cache", "databases")
+def _failed_proxy_jobs(bench):
+    if bench.php:
+        return None
+    try:
+        jobs = bench.api("GET", "workers/failed-jobs").get("failed_jobs") or []
+    except (CheckFailed, httpx.HTTPError):
+        return None
+    return {job["uuid"]: job["class"].rsplit("\\", 1)[-1] for job in jobs
+            if job.get("uuid") and (job.get("class") or "").endswith(("StartDatabaseProxy", "StopDatabaseProxy"))}
+
+
+def _proxy_snapshot(proxy_name):
+    row = inspect(proxy_name)
+    if not row:
+        return None, None, False
+    return row["Id"][:12], row["State"]["StartedAt"], row["State"]["Running"]
+
+
+def _redis_wire_reply(port):
+    with socket.create_connection(("127.0.0.1", port), timeout=2) as client:
+        try:
+            client.sendall(b"*1\r\n$4\r\nPING\r\n")
+            with client.makefile("rb") as stream:
+                answer = stream.readline()
+        except OSError:
+            return "no Redis reply"
+    if answer == b"+PONG\r\n":
+        return "PONG"
+    if answer.startswith(b"-NOAUTH "):
+        return "NOAUTH"
+    return "no Redis reply"
+
+
+def _access_snapshot(bench, part, proxy_name, port, seconds):
+    saved = bench.api("GET", part).get("is_public")
+    _, _, running_proxy = _proxy_snapshot(proxy_name)
+    try:
+        redis_reply = _redis_wire_reply(port)
+        port_state = "accepts TCP"
+    except ConnectionRefusedError:
+        redis_reply = "no Redis reply"
+        port_state = "closed"
+    except OSError:
+        redis_reply = "unavailable"
+        port_state = "unavailable"
+    saved_state = str(saved).lower() if type(saved) is bool else "unavailable"
+    detail = (f"At {seconds}s: saved is_public={saved_state}, proxy running={str(running_proxy).lower()}, "
+              f"port {port_state}, Redis reply={redis_reply}")
+    return saved is False and not running_proxy and port_state == "closed", detail
+
+
+def _public_off(bench, capsys, port, delay=None, *, standalone=False, observe=60):
+    if standalone:
+        part, _ = _redis_ready(bench)
+    else:
+        route, _ = service(bench, "services:\n" + _cache(), "cache")
+        part = _part(bench, route, "cache", "databases")
     _save(bench, part, is_public=True, public_port=port)
     proxy_name = part.rsplit("/", 1)[1] + "-proxy"
     bench.step = "Verify that the initial public Redis proxy answers"
-    wait(lambda: _redis_port(port), "a Redis reply through the public port", 20)
+    if standalone:
+        def answers():
+            try:
+                return _redis_wire_reply(port) in ("PONG", "NOAUTH")
+            except OSError:
+                return False
+
+        wait(answers, "a Redis reply through the public port", 20)
+    else:
+        wait(lambda: _redis_port(port), "a Redis reply through the public port", 20)
+    baseline = _proxy_snapshot(proxy_name)
+    failed_before = _failed_proxy_jobs(bench)
     if delay is not None:
         bench.step = "Change the timeout before turning public access off"
         bench.api("PATCH", part, 200, {"public_port_timeout": 7})
@@ -1193,33 +1258,34 @@ def _public_off(bench, capsys, port, delay=None):
             time.sleep(delay)
     bench.step = "Turn off public access without clearing the saved port"
     bench.api("PATCH", part, 200, {"is_public": False})
-    deadline = time.monotonic() + 60
+    started = time.monotonic()
     if delay is not None:
         _read(bench, part, {"public_port_timeout": 7})
-    bench.step = "Check the saved access, proxy and port 60 seconds after turning public access off"
-    time.sleep(max(0, deadline - time.monotonic()))
-    saved = bench.api("GET", part).get("is_public")
-    row = inspect(proxy_name)
-    running_proxy = bool(row and row["State"]["Running"])
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=2):
-            port_state = "accepts TCP"
-    except ConnectionRefusedError:
-        port_state = "closed"
-    except OSError:
-        port_state = "unavailable"
-    redis_answers = port_state == "accepts TCP" and _redis_port(port)
-    saved_state = str(saved).lower() if type(saved) is bool else "unavailable"
-    detail = (f"At 60s: saved is_public={saved_state}, proxy running={str(running_proxy).lower()}, "
-              f"port {port_state}, Redis answers={str(redis_answers).lower()}")
+    bench.step = "Observe the public database proxy after disabling access"
+    snapshots = []
+    outcomes = []
+    for seconds in range(0, observe + 1, 2):
+        time.sleep(max(0, started + seconds - time.monotonic()))
+        snapshot = _proxy_snapshot(proxy_name)
+        snapshots.append((seconds, *snapshot))
+        if seconds in (60, 180):
+            outcomes.append(_access_snapshot(bench, part, proxy_name, port, seconds))
+    failed_after = _failed_proxy_jobs(bench)
+    errors = None if failed_before is None or failed_after is None else [
+        kind for job, kind in failed_after.items() if job not in failed_before]
+    transitions = [(seconds, cid, stamp, running) for i, (seconds, cid, stamp, running) in enumerate(snapshots)
+                   if i == 0 or snapshots[i - 1][1:] != (cid, stamp, running)]
+    detail = " / ".join(message for _, message in outcomes)
     with capsys.disabled():
         print(detail, flush=True)
-    check(saved is False and not running_proxy and port_state == "closed", detail)
+        print(f"Proxy before off sequence {baseline}; 2s samples {snapshots}; new failed proxy jobs {errors}", flush=True)
+    check(all(ok for ok, _ in outcomes),
+          f"{detail}; proxy transitions {transitions[:8]}; new failed proxy jobs {errors}")
 
 
 def test_PRRT_50(bench, capsys):
     """Close the service database port when public access is disabled immediately after a timeout edit."""
-    _public_off(bench, capsys, port=18775, delay=0)
+    _public_off(bench, capsys, port=18775, delay=0, observe=180)
 
 
 def test_PRRT_51(bench, capsys):
@@ -1230,3 +1296,78 @@ def test_PRRT_51(bench, capsys):
 def test_PRRT_52(bench, capsys):
     """Close the service database port after disabling public access without editing its timeout."""
     _public_off(bench, capsys, port=18777)
+
+
+def test_PRRT_53(bench, capsys):
+    """Close the standalone Redis port when public access is disabled after a timeout edit."""
+    _public_off(bench, capsys, port=18778, delay=0, standalone=True)
+
+
+def _username_route(bench, username, caddy=True, sibling=False, capsys=None):
+    if caddy:
+        _start_caddy(bench)
+    else:
+        route = "servers/" + host(bench) + "/proxy"
+        if (bench.api("GET", route).get("proxy_type") or "").upper() == "CADDY":
+            bench.api("PATCH", route, 200, {"proxy_type": "TRAEFIK"})
+            wait(lambda: (row := inspect("coolify-proxy")) and row["State"]["Running"]
+                 and "traefik" in row["Config"]["Image"], "the Traefik proxy", 35)
+        proxy(bench)
+    hostname = name() + ".127.0.0.1.sslip.io"
+    route, marker, old = _app(bench, domains="http://" + hostname)
+    if sibling:
+        sibling_host = name() + ".127.0.0.1.sslip.io"
+        _, sibling_marker, _ = _app(bench, domains="http://" + sibling_host)
+        _http(bench, sibling_host, sibling_marker)
+    password = name()
+    _http(bench, hostname, marker)
+    bench.step = "Configure Basic authentication with a plain password"
+    bench.api("PATCH", route, 200, dict(is_http_basic_auth_enabled=True, http_basic_auth_username=username,
+                                      http_basic_auth_password=password))
+    _read(bench, route, dict(is_http_basic_auth_enabled=True, http_basic_auth_username=username))
+    row = _deploy(bench, route, old["Id"])
+    bench.step = "Read the proxy response after changing the Basic auth username"
+    last = []
+
+    def replies():
+        responses = [_proxy_http(hostname, auth=auth) for auth in
+                     ((username, password), None, (username, password + "x"))]
+        last[:] = [reply.status_code if reply is not None else "no reply" for reply in responses]
+        return last == [200, 401, 401] and responses[0].text == marker
+
+    if sibling:
+        replies()
+        bench.step = "Read the other application while the dotted username label is present"
+        labels = row["Config"]["Labels"]
+        check(any(key.endswith((".basic_auth." + username, ".basicauth." + username)) for key in labels),
+              "The first application has no dotted auth label")
+        _http(bench, sibling_host, sibling_marker)
+        replies()
+        with capsys.disabled():
+            print(f"Sibling answered HTTP 200; dotted-user site valid={last[0]}, absent={last[1]}, wrong={last[2]}.",
+                  flush=True)
+        return
+    try:
+        wait(replies, "authenticated success and two Basic auth challenges", 18)
+    except CheckFailed:
+        raise CheckFailed(f"Basic auth responses: valid={last[0]}, absent={last[1]}, wrong={last[2]}") from None
+
+
+def test_PRRT_54(bench):
+    """Keep the Caddy domain accessible with a dot in the Basic auth username."""
+    _username_route(bench, "first.last")
+
+
+def test_PRRT_55(bench):
+    """Allow an at sign without a dot in the Caddy Basic auth username."""
+    _username_route(bench, "reader@example")
+
+
+def test_PRRT_56(bench, capsys):
+    """Keep a sibling Caddy domain accessible while another uses a dotted Basic auth username."""
+    _username_route(bench, "first.last", sibling=True, capsys=capsys)
+
+
+def test_PRRT_57(bench):
+    """Allow the same dotted Basic auth username through Traefik."""
+    _username_route(bench, "first.last", caddy=False)
