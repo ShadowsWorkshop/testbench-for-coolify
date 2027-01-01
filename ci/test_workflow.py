@@ -11,6 +11,7 @@ from contextlib import chdir, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+import sqlite_errors
 from hunt import HUNTS, TRIALS, sequence, shortest
 from known import ALL, GO, KNOWN, known_issue
 from plan import BROWSER, GENERATED, PHP_CASES, PHP_VERSION, SMALL, main, previous_digest, resolve, select
@@ -36,6 +37,21 @@ class WorkflowTests(unittest.TestCase):
                         GITHUB_REPOSITORY="fixture/test", GH_TOKEN="fixture", GITHUB_REF_NAME="main"):
             with patch("plan.urlopen", return_value=io.StringIO(json.dumps({"artifacts": artifacts}))):
                 self.assertEqual(previous_digest(), DIGEST)
+
+    def test_sqlite_errors(self):
+        log = ("2027-01-01 06:57:24  server    web: GET project/{project_uuid}/new: runtimestore: the command strlen "
+               "is not supported\n"
+               "2027-01-01 06:57:25  server    database: SQLite cannot run this statement: only = ANY and <> ALL are "
+               "supported in: SELECT id\n2027-01-01 06:57:25  server     FROM applications WHERE name LIKE ANY($1)\n"
+               "2027-01-01 06:57:26  server    sql: bad value for a@example.com abcdefghij0123456789abcd\n"
+               "2027-01-01 06:57:27  horizon   a job is complete\n")
+        found = sqlite_errors.find(log + log)
+        self.assertEqual(list(found.values()), [2, 2, 2])
+        self.assertIn("SELECT id FROM applications WHERE name LIKE ANY($1)", list(found)[1])
+        self.assertEqual(list(found)[2], "sql: bad value for <email> <id>")
+        lines = sqlite_errors.merge([("one", found), ("two", {list(found)[0]: 1})])
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(lines[0].startswith("SQLITE 3x in one, two: web: GET project"))
 
     def test_matrix(self):
         jobs = select({})["include"]

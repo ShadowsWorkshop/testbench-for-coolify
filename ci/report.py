@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 
+import sqlite_errors
 from hunt import HUNTS, TRIALS, sequence
 from known import reported
 from plan import CASES, GENERATED, PHP_VERSION
@@ -241,7 +242,9 @@ def main():
     digest = os.environ["DIGEST"]
     matrix = json.loads(os.environ["MATRIX"])
     complete, passed, table, summary = evaluate(matrix, Path("shards"), digest)
-    for line in summary:
+    refused = sqlite_errors.merge([(path.parent.name.removeprefix("results-sqlite-"), json.loads(path.read_text()))
+                                   for path in sorted(Path("shards").rglob("sqlite.json"))])
+    for line in summary + refused:
         print(f"SUMMARY: {line}")
     outcome = "Passed" if passed else "Failed" if complete else "Incomplete"
     run = os.environ["GITHUB_RUN_ID"]
