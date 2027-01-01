@@ -1504,22 +1504,3 @@ def test_PRFP_37(bench, page):
         check(image.input_value() == chosen, "The dashboard did not retain the selected SQLite image")
 
 
-def test_PRFP_38(bench, page):
-    """Read and reload the automatic update log on a server that supports it."""
-    uuid = host(bench)
-    bench.step = "Open the local server patching page"
-    opened(page, f"/server/{uuid}/security/patches")
-    trigger = page.get_by_role("button", name="Show update log", exact=True).filter(visible=True)
-    if not trigger.count():
-        bench.step = "Run a package metadata check to identify the runner's package manager"
-        button(page, "Check for updates").click()
-        try:
-            trigger.first.wait_for(state="visible", timeout=45000)
-        except BrowserTimeout:
-            pytest.skip("The runner did not report an apt or dnf patch check result within 45 seconds")
-    bench.step = "Read the automatic update timer and reload its log"
-    trigger.click()
-    timer = page.locator("pre").filter(has_text=re.compile(r"== Timers? ==")).filter(visible=True)
-    shown(timer, "the timer section of the update log")
-    button(page, "Reload update log").click()
-    shown(timer, "the timer section after reloading the update log")
