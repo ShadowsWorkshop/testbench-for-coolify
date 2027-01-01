@@ -1954,6 +1954,166 @@ def test_PRSS_56(bench, remote):
           f"additional link present={linked}, Docker network present={exists}")
 
 
+_API_ATTACHED = "Destination has attached resources, detach first."
+_PAGE_ATTACHED = "You must delete all resources before deleting this destination."
+
+
+def _destination_message(body):
+    # Livewire snapshots and Docker errors can contain much more than the message.
+    for message in (_API_ATTACHED, _PAGE_ATTACHED, "active endpoints", "failed to remove network",
+                    "network is in use", "Internal Server Error", "Server Error", "Deleted."):
+        if message.lower() in body.lower():
+            return message
+    return "redirect" if '"redirect"' in body else "unrecognized response"
+
+
+def _delete_destination(bench, second, label, page):
+    if page is None:
+        bench.step = "Delete the destination with a running additional application via the API"
+        try:
+            response = bench.http.delete("destinations/" + second, timeout=50)
+            return response.status_code, _destination_message(response.text)
+        except httpx.TransportError:
+            return None, "transport error"
+
+    visit(bench, page, f"/destination/{second}/danger")
+    bench.step = "Confirm deletion of the custom destination on its Danger Zone page"
+    trigger = shown(_button(page, re.compile("^Delete destination$", re.I)), "the destination delete button")
+    if trigger.is_disabled():
+        return None, "disabled"
+    trigger.click()
+    modal = shown(_visible_dialog(page), "the destination confirmation dialog")
+    fields = modal.locator('input[type="text"]:not([readonly])').filter(visible=True)
+    if not fields.count() and _button(modal, "Continue").first.is_visible():
+        _button(modal, "Continue").first.click()
+    shown(fields, "the destination name confirmation").fill(label)
+
+    def submitted(reply):
+        if bench.php:
+            return (reply.request.method == "POST" and re.search(r"/livewire(?:-[a-z0-9]+)?/update", reply.url)
+                    and re.search(r'"method"\s*:\s*"delete"', reply.request.post_data or "") is not None)
+        return reply.request.method == "DELETE" and second in reply.url
+
+    with page.expect_response(submitted, timeout=50000) as result:
+        shown(_button(modal, "Permanently Delete"), "the final destination delete button").click()
+    response = result.value
+    return response.status, _destination_message(response.text())
+
+
+def _live_destination(bench, remote, request, page=None):
+    network, domain, marker = name(), name() + ".example.com", name()
+    second = _custom_destination(bench, remote, _inside, network)
+    destinations = f"servers/{remote}/destinations"
+    label = next(row["name"] for row in bench.api("GET", destinations) if row["uuid"] == second)
+    if "coolify-proxy" not in _inside("ps", "--format", "{{.Names}}").splitlines():
+        _proxy(bench, remote)
+    app = _app(bench, _location(bench), destination_uuid=_destination(bench, bench.server))
+    bench.api("PATCH", app, 200, {"domains": "http://" + domain, "is_force_https_enabled": False})
+    _deployment(bench, app)
+    primary = _one(docker, app)
+    route = app + "/destinations"
+    bench.api("POST", route, 201, {"destination_uuid": second})
+    _deploy_copy(bench, route + "/" + second)
+    other = _one(_inside, app)
+    bench.step = "Serve a unique page only from the running additional container"
+    check(_joined(_inside, other, network), "The additional container did not join the new network")
+    _inside("exec", other, "sh", "-c", 'printf %s "$1" > /usr/share/nginx/html/index.html', "sh", marker)
+    template = '{{with index .NetworkSettings.Networks "' + network + '"}}{{.IPAddress}}{{end}}'
+    ip = ipaddress.IPv4Address(_inside("inspect", "-f", template, other))
+    proxy = "http://" + _address() + "/"
+
+    def direct():
+        try:
+            return docker("exec", BOX, "curl", "-fsS", "--max-time", "2", f"http://{ip}/") == marker
+        except subprocess.CalledProcessError:
+            return False
+
+    def routed():
+        try:
+            result = httpx.get(proxy, headers={"Host": domain}, timeout=2, trust_env=False)
+            return result.status_code == 200 and result.text == marker
+        except httpx.TransportError:
+            return False
+
+    def snapshot(phase):
+        state = _inside("ps", "-a", "--filter", "id=" + other, "--format", "{{.State}}") or "absent"
+        networks = []
+        if state != "absent":
+            try:
+                links = _inside("inspect", "-f", "{{range $n, $v := .NetworkSettings.Networks}}{{println $n}}{{end}}", other)
+                for link in links.splitlines():
+                    networks.append("custom" if link == network else link if link in ("coolify", "bridge") else "other")
+            except subprocess.CalledProcessError:
+                state = "removed during inspection"
+        exists = network in _inside("network", "ls", "--format", "{{.Name}}").splitlines()
+        proxy_link = exists and _joined(_inside, "coolify-proxy", network)
+        answers, via_proxy = direct(), routed()
+        live = _app_ids(_inside, app)
+        _report(request, f"{phase} | original={state} networks={','.join(networks) or 'none'} "
+                f"network_exists={exists} proxy_joined={proxy_link} running_copies={len(live)} "
+                f"direct_HTTP={answers} proxy_HTTP={via_proxy} nginx_local={_serving(_inside, app, marker) == other}")
+        return live == [other] and "custom" in networks and exists and answers, proxy_link, via_proxy
+
+    def linked():
+        return any(row["uuid"] == second and not row["is_primary"] and row["server_uuid"] == remote
+                   for row in bench.api("GET", route))
+
+    wait(direct, "the marker from the second host over the custom network", 15)
+    try:
+        wait(routed, "the additional copy through Traefik", 15)
+    except CheckFailed:
+        pass  # A missing route before deletion cannot prove an outage caused by deletion.
+    before, had_proxy, served = snapshot("before destination delete")
+    check(before and linked(), "The live additional destination or its link was missing before deletion")
+    code, message = _delete_destination(bench, second, label, page)
+    _report(request, f"destination delete HTTP={code} message={message}")
+    bench.step = "Check the destination and both running copies before stopping the application"
+    present = any(row["uuid"] == second for row in bench.api("GET", destinations))
+    attached = linked()
+    primary_ok = _app_ids(docker, app) == [primary]
+    _report(request, f"destination_present={present} additional_link_present={attached} primary_running={primary_ok}")
+    live, proxy_link, answers = snapshot("after destination delete")
+
+    # Keep collecting evidence even if the destination or the link disappeared.
+    bench.step = "Stop the application and check the original container on the second host"
+    stop = bench.http.post(app + "/stop?docker_cleanup=false", json={}, timeout=50)
+    try:
+        wait(lambda: not _app_ids(docker, app) and not _app_ids(_inside, app), "both copies to stop", 45)
+    except CheckFailed:
+        pass
+    stopped = not _app_ids(docker, app) and not _app_ids(_inside, app)
+    snapshot(f"after application stop HTTP={stop.status_code} both_stopped={stopped}")
+
+    bench.step = "Delete the application and check for an orphan on the second host"
+    delete = bench.http.delete(app + "?docker_cleanup=false", timeout=50)
+    try:
+        wait(lambda: bench.http.get(app).status_code == 404 and not _app_ids(_inside, app, stopped=True)
+             and not _app_ids(docker, app, stopped=True), "application and both containers to disappear", 70)
+    except CheckFailed:
+        pass
+    gone = bench.http.get(app).status_code == 404
+    remaining = _app_ids(_inside, app, stopped=True)
+    local = _app_ids(docker, app, stopped=True)
+    snapshot(f"after application delete HTTP={delete.status_code} app_gone={gone} primary_gone={not local} "
+             f"remaining={len(remaining)} orphan={gone and bool(remaining)}")
+    check(stop.status_code == 200 and stopped, "Application stop did not stop both copies")
+    check(delete.status_code == 200 and gone and not remaining and not local, "Incomplete application deletion")
+    check(present and attached and primary_ok and live, "Destination deletion disturbed a running application")
+    check((not had_proxy or proxy_link) and (not served or answers), "The live destination lost its proxy connection")
+    refused = (code, message) == (409, _API_ATTACHED) if page is None else message in (_PAGE_ATTACHED, "disabled")
+    check(refused, f"Expected refusal for attached resources. Got HTTP {code} message={message}")
+
+
+def test_PRSS_61(bench, remote, request):
+    """Protect a live additional destination in the API and retain control of both application copies."""
+    _live_destination(bench, remote, request)
+
+
+def test_PRSS_62(bench, remote, page, request):
+    """Protect a live additional destination on its Danger Zone page and retain control of both copies."""
+    _live_destination(bench, remote, request, page)
+
+
 # The deletion cases must follow the cases that need the original server.
 def test_PRSS_24(bench, remote):
     """Force deletion removes the server's application and volume but preserves localhost."""
