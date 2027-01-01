@@ -2,6 +2,7 @@
 import ipaddress
 import subprocess
 from contextlib import contextmanager
+from pathlib import Path
 
 import httpx
 import pytest
@@ -34,25 +35,31 @@ def _ready():
         return None
 
 
-def _build_host():
-    build = subprocess.run(["docker", "build", "--progress=plain", "-t", BOX, "fixtures/second-server"],
-                           capture_output=True, timeout=180)
-    if build.returncode:
-        # Keep the build output private. Report only the failed stage.
-        for fragment, reason in ((b"failed to resolve source metadata", "base image"),
-                                 (b"apt-get", "Debian host tools"),
-                                 (b"docker compose version", "Docker tools")):
-            if fragment in build.stderr.split(b"failed to solve:")[-1]:
-                raise CheckFailed("Could not build the second host at the " + reason + " step")
-        raise CheckFailed("Could not build the second Docker host")
+def _build_host(request):
+    # The build runs before key generation. Only this Dockerfile is in the build context.
+    cmd = ["docker", "build", "--platform=linux/amd64", "--progress=plain", "-t", BOX, "fixtures/second-server"]
+    try:
+        build = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=240)
+        if build.returncode == 0:
+            return
+        output, error = build.stdout, "Second host build failed"
+    except subprocess.TimeoutExpired as exc:
+        output, error = exc.stdout or b"", "Second host build timed out after 240s"
+    tail = "\n".join(output.decode(errors="replace").splitlines()[-15:])
+    Path("results/second-server-build.txt").write_text(tail + "\n")
+    # The workflow uses --tb=no. Make the same lines visible in the job log.
+    with request.config.pluginmanager.getplugin("capturemanager").global_and_fixture_disabled():
+        for line in tail.splitlines():
+            print("Host build | " + line)
+    raise CheckFailed(error + ". See second-server-build.txt")
 
 
 @pytest.fixture(scope="session")
-def second_server(instance):
+def second_server(instance, request):
     """One private SSH host for the job, after the hosted-runner check in instance."""
     host(instance)
     instance.step = "Build the second Docker host"
-    _build_host()
+    _build_host(request)
     instance.step = "Start a separate Docker daemon"
     docker("run", "-d", "--init", "--privileged", "--tmpfs", "/run", "--network", "coolify",
            "--network-alias", ALIAS, "--name", BOX, BOX)

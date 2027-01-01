@@ -3,19 +3,19 @@ FROM debian:13.0-slim
 
 # Take the host tools and their dependencies from one fixed Debian snapshot.
 COPY --from=engine /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
-RUN rm /etc/apt/sources.list.d/debian.sources && \
+RUN test "$(dpkg --print-architecture)" = amd64 && \
     echo 'deb https://snapshot.debian.org/archive/debian/20250815T000000Z/ trixie main' > /etc/apt/sources.list && \
-    apt-get -o Acquire::Retries=2 update && \
-    DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 install -y --no-install-recommends \
-        openssh-server git curl jq iptables iproute2 sudo && \
-    rm -f /etc/ssh/ssh_host_* && \
-    groupadd docker && useradd -m -s /bin/bash -G docker deploy && \
+    printf '%s\n' 'Dir::Etc::sourceparts "-";' 'Acquire::Retries "2";' > /etc/apt/apt.conf.d/99snapshot
+RUN apt-get update --error-on=any
+RUN DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssh-server git curl jq iptables iproute2 sudo
+RUN rm -f /etc/ssh/ssh_host_* && \
+    groupadd -f docker && useradd -m -s /bin/bash -G docker deploy && \
     echo 'deploy ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/deploy && \
     chmod 440 /etc/sudoers.d/deploy && \
     mkdir -p /data/coolify && cd /data/coolify && mkdir applications backups databases proxy services
 
 COPY --from=engine /usr/local/ /usr/local/
-RUN command -v dind && docker compose version && docker buildx version && dockerd --version
+RUN command -v dind && docker compose version && docker buildx version && dockerd --version && containerd --version && runc --version
 
 # Keep the host keys and the Docker data over a stop and start. Only the
 # container's Unix socket serves Docker. The runner publishes no ports.
