@@ -15,8 +15,8 @@ import httpx
 import pytest
 
 from ..bench import CheckFailed, check, docker, name, wait
-from ..deployment import containers, encoded, queue, response_at
-from ..running import host, running
+from ..deployment import containers, create, encoded, queue, response_at, set_marker, verify
+from ..running import host, inspect, running, service
 from .test_config_resources import _document
 from .test_connections import _key_pair
 from .test_copies import _mounted, _mv_db_ready, _storage
@@ -31,9 +31,11 @@ from .test_previews import MAIN, Repository
 from .test_queue import _queued, _status as _deployment_state
 from .test_running_backups import POSTGRES, _db, _executions, _file_exists, _host_output, _path, _query, _schedule, _successful
 from .test_running_databases import REDIS, _proxy as _db_proxy
+from .test_running_parts import _execute, _executions as _task_history, _restart, _web
 from .test_schedules import _outcome, _task
 from .test_status import NGINX, _app, _deployment, _listed, _location, _service, _status, _uuid
-from .test_storage_backups import ADDRESS as S3_ADDRESS, PORT as S3_PORT, _object, _valid_storage
+from .test_storage_backups import ADDRESS as S3_ADDRESS, PORT as S3_PORT, _object, _valid_storage, _volume
+from .test_volume_restore import _archive, _data, _execution, _members, _start as _start_backup
 
 BOX = "bench-second-server"
 ALIAS = "second-server.test"
@@ -2563,3 +2565,218 @@ def test_PRSS_71(bench, request, tmp_path):
                   f"link present={linked}, same commit read={readable}")
         finally:
             bench.http.delete(link)
+
+
+def _notice(reply):
+    # Only report whether Coolify mentions a dependency. Responses can contain application settings.
+    check(reply.status_code in (200, 400, 409, 422), f"Unexpected change response HTTP {reply.status_code}")
+    body = reply.json()
+    message = str(body.get("message", "")).lower()
+    return bool(body.get("warning") or body.get("warnings") or
+                any(word in message for word in ("in use", "used by", "referenc", "depend", "shared volume",
+                                                 "scheduled task", "backup schedule", "warning")))
+
+
+def _change_shared_variable(bench, request, *, rename):
+    host(bench)
+    project, app, _, _ = create(bench)
+    marker = name()
+    scope = "project" if rename else "team"
+    route = f"projects/{project}/envs" if rename else "team/envs"
+    key = "PRSS_" + name().replace("-", "_").upper()
+    reference = "{{" + scope + "." + key + "}}"
+    bench.step = "Use a shared variable as the text served by the application"
+    saved = bench.api("POST", route, 201, {"key": key, "value": marker})
+    set_marker(bench, app, reference)
+    _finish(bench, queue(bench, app))
+    verify(bench, app, marker)
+    before = containers(app)[0]
+
+    item = f"{route}/{saved['id']}"
+    bench.step = "Rename the project variable" if rename else "Delete the team variable"
+    change = bench.http.patch(item, json={"key": key + "_NEW"}) if rename else bench.http.delete(item)
+    warned = _notice(change)
+    keys = {row["key"] for row in bench.api("GET", route)}
+    changed = key not in keys and (not rename or key + "_NEW" in keys)
+    details = f"change HTTP={change.status_code}, changed={changed}, warning={warned}"
+    _report(request, details)
+    check(changed == (change.status_code == 200), "The shared variable list disagrees with the response")
+
+    # Change an unrelated setting to require a new container even if the image did not change.
+    bench.api("POST", f"applications/{app}/envs", 201,
+              dict(key="PRSS_RELEASE", value="second", is_runtime=True, is_buildtime=False))
+    deployment = queue(bench, app)
+    bench.step = "Check the next deployment and read its HTTP response"
+    state = wait(lambda: status if (status := _deployment_state(bench, deployment))
+                 in ("finished", "failed", "cancelled") else None, "the new deployment to finish", 80)
+    check(state == "finished", f"{details}, next deployment {state}")
+
+    def page_text():
+        ids = containers(app)
+        if len(ids) != 1 or ids[0] == before:
+            return None
+        address = docker("inspect", "-f", "{{.NetworkSettings.Networks.coolify.IPAddress}}", ids[0])
+        response = response_at(f"http://{ipaddress.IPv4Address(address)}:8080/")
+        return response if response is not None and response.status_code == 200 else None
+
+    body = wait(page_text, "the new application container to serve HTTP 200", 30).text
+    result = "original value" if body == marker else "literal reference" if body == reference else "different value"
+    _report(request, f"new deployment finished, HTTP 200 served {result}")
+    check(body == marker or (changed and warned), f"{details}, the new application served {result}")
+
+
+def test_PRSS_72(bench, request):
+    """Warn before deleting a team variable used by a running application."""
+    _change_shared_variable(bench, request, rename=False)
+
+
+def test_PRSS_73(bench, request):
+    """Warn or update the application reference when its project variable is renamed."""
+    _change_shared_variable(bench, request, rename=True)
+
+
+def _edit_stack(bench, request, route, compose):
+    change = bench.http.patch(route, json={"docker_compose_raw": encoded(compose)})
+    warned = _notice(change)
+    _report(request, f"Compose edit HTTP={change.status_code}, warning={warned}")
+    check(change.status_code == 200 or warned, "The Compose edit failed without a reason about the dependency")
+    return change.status_code == 200, warned
+
+
+def test_PRSS_74(bench, request):
+    """Warn before removing the target of an enabled service task while two other parts stay online."""
+    marker = name()
+    keep = "services:\n" + _web("web", name()) + _web("api", name())
+    route, (web, api, worker) = service(bench, keep + _web("worker", marker), "web", "api", "worker")
+    _status(bench, route, "running")
+    task = _task(bench, route, "cat /tmp/index.html", frequency="@yearly", container="worker")
+    first = _execute(bench, task, "success")
+    check((first.get("message") or "").strip() == marker, "The first task did not read the worker's file")
+
+    bench.step = "Remove just the worker from the Compose file"
+    saved, warned = _edit_stack(bench, request, route, keep)
+    if not saved:
+        return
+    _restart(bench, route, web, api)
+    wait(lambda: inspect(worker["Name"].lstrip("/")) is None, "the worker container to be removed", 40)
+    _status(bench, route, "running")
+    bench.step = "Check the saved task and run it again while both remaining parts run"
+    tasks = bench.api("GET", route + "/scheduled-tasks")
+    row = next((t for t in tasks if t["uuid"] == task.rsplit("/", 1)[1]), None)
+    enabled = bool(row and row.get("enabled"))
+    stale = bool(row and row.get("container") == "worker")
+    result = f"worker removed, task listed={bool(row)}, enabled={enabled}, still targets worker={stale}"
+    _report(request, result)
+    if not enabled:
+        return
+    previous = {item["uuid"] for item in _task_history(bench, task)}
+    bench.api("POST", task + "/execute", 200, {})
+    last = wait(lambda: next((item for item in _task_history(bench, task) if item["uuid"] not in previous
+                              and item["status"] in ("success", "skipped", "failed") and item.get("finished_at")), None),
+                "the task after removal of the worker", 55)
+    missing = "no valid container" in (last.get("message") or "").lower()
+    result += f", next task={last['status']}, no valid container={missing}"
+    _report(request, result)
+    check(warned or (last["status"] == "success" and (last.get("message") or "").strip() == marker), result)
+
+
+def _volume_stack(volume, *, external=None):
+    declaration = f"    name: {external}\n    external: true\n" if external else ""
+    web = _web("web", "fixture", f"    volumes:\n      - {volume}:/data\n")
+    return f"services:\n{web}volumes:\n  {volume}:\n{declaration}"
+
+
+def _mounted_volume(row):
+    matches = [m["Name"] for m in row["Mounts"] if m["Type"] == "volume" and m["Destination"] == "/data"]
+    check(len(matches) == 1, "Docker did not mount one named volume at /data")
+    return matches[0]
+
+
+def _write_marker(row, value):
+    docker("exec", row["Id"], "sh", "-ec", 'printf %s "$1" > /data/marker', "sh", value)
+    check(docker("exec", row["Id"], "cat", "/data/marker") == value, "The live volume lost the test file")
+
+
+def _backup_marker(bench, path):
+    saved = _execution(bench, path, _start_backup(bench, path))
+    with _archive(saved) as archive:
+        member = _members(archive).get("marker")
+        return _data(archive, member) if member else None
+
+
+def test_PRSS_75(bench, request):
+    """Warn if replacing a service volume leaves its backup schedule archiving the old data."""
+    route, [web] = service(bench, _volume_stack("original"), "web")
+    old, new = name(), name()
+    _write_marker(web, old)
+    path = _volume(bench, route, "/data")
+    schedule = bench.api("PUT", path, 201, {"enabled": True, "frequency": "0 0 1 1 *", "save_s3": False})
+    check(schedule["enabled"] and _backup_marker(bench, path) == old.encode(),
+          "The initial volume backup did not contain the live file")
+
+    bench.step = "Keep the service part and mount path but replace the named volume"
+    saved, warned = _edit_stack(bench, request, route, _volume_stack("replacement"))
+    if not saved:
+        return
+    [current] = _restart(bench, route, web)
+    check(_mounted_volume(current) != _mounted_volume(web), "Docker still uses the original volume")
+    _write_marker(current, new)
+    bench.step = "Run the original backup schedule and compare the archive with the active volume"
+    response = bench.http.get(path)
+    check(response.status_code in (200, 404), f"Schedule lookup HTTP {response.status_code}")
+    if response.status_code == 404 or not response.json()["enabled"]:
+        _report(request, "The old schedule is no longer active")
+        return
+    check(response.json()["uuid"] == schedule["uuid"], "Another schedule replaced the original one")
+    archived = _backup_marker(bench, path)
+    result = (f"warning={warned}, original schedule enabled, backup succeeded, "
+              f"old data={archived == old.encode()}, current data={archived == new.encode()}")
+    _report(request, result)
+    check(warned or archived == new.encode(), result)
+
+
+def test_PRSS_76(bench, request):
+    """Protect a volume that a stopped second service still mounts when the owner is deleted."""
+    owner, [writer] = service(bench, _volume_stack("records"), "web")
+    volume = _mounted_volume(writer)
+    marker = name()
+    _write_marker(writer, marker)
+    reader, [client] = service(bench, _volume_stack("shared", external=volume), "web")
+    check(_mounted_volume(client) == volume and docker("exec", client["Id"], "cat", "/data/marker") == marker,
+          "The second service could not read the owner's file")
+    reader_name = client["Name"].lstrip("/")
+    _status(bench, reader, "running")
+    bench.step = "Stop the reader in Coolify so Docker releases its mount"
+    bench.api("POST", reader + "/stop?docker_cleanup=false", 200, {})
+    wait(lambda: inspect(reader_name) is None, "removal of the stopped reader container", 45)
+    _status(bench, reader, "exited")
+    check(volume in docker("volume", "ls", "-q").splitlines(), "Stopping the reader removed the volume")
+    folder = "/data/coolify/" + owner
+    _host_output("test", "-d", folder)
+
+    bench.step = "Delete only the owner with default volume handling and no Docker cleanup"
+    change = bench.http.delete(owner + "?docker_cleanup=false")
+    warned = _notice(change)
+    if change.status_code == 200:
+        # Both implementations delete the configuration folder after processing the volumes.
+        wait(lambda: _host_output("test", "-d", folder, allow_missing=True) is None,
+             "the owner deletion job to remove its folder", 50)
+    present = volume in docker("volume", "ls", "-q").splitlines()
+    linked = any(row["name"] == volume for row in bench.api("GET", reader + "/storages")["persistent_storages"])
+    result = (f"owner delete HTTP={change.status_code}, warning={warned}, "
+              f"reader still lists volume={linked}, Docker volume present={present}")
+    _report(request, result)
+    bench.step = "Start the reader again and check its saved file"
+    start = bench.http.post(reader + "/start", json={})
+    current = None
+    if start.status_code == 200:
+        try:
+            current = wait(lambda: row if (row := inspect(reader_name)) and row["State"]["Running"] else None,
+                           "the second service to restart", 40)
+        except CheckFailed:
+            if present:
+                raise
+    intact = bool(current and docker("exec", current["Id"], "sh", "-c", "cat /data/marker 2>/dev/null || true") == marker)
+    result += f", reader start HTTP={start.status_code}, running={bool(current)}, file intact={intact}"
+    _report(request, result)
+    check(intact or (change.status_code == 200 and warned), result)
