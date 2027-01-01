@@ -1100,6 +1100,26 @@ def _on_server(bench, server, uuid):
     return any(row["uuid"] == uuid for row in bench.api("GET", f"servers/{server}/resources"))
 
 
+def _clone_choice(bench, page, field, label=None):
+    # Each listbox keeps its options visible briefly during the closing animation.
+    selector = "#clone-resource-" + field
+    bench.step = "Open the clone " + field + " list"
+    trigger = shown(page.locator(selector + "-trigger"), "the " + field + " button")
+    wait(trigger.is_enabled, "an enabled " + field + " button", 10)
+    trigger.press("Enter")
+    bench.step = "Select the localhost " + field + " in its own list"
+    panel = page.locator(selector + "-panel")
+    options = panel.get_by_role("option")
+    if label:
+        options = options.filter(has_text=label)
+    choice = shown(options, "the localhost " + field + " option")
+    check(options.count() == 1, "The clone " + field + " selection is ambiguous")
+    selected = choice.inner_text().strip()
+    choice.press("Enter")
+    wait(lambda: not panel.is_visible() and selected in trigger.inner_text(),
+         "the selected " + field + " on the closed button", 10)
+
+
 def _dashboard_clone(bench, page, data, source, environment):
     project, env = data["project_uuid"], data["environment_uuid"]
     base = f"/project/{project}/environment/{env}"
@@ -1114,13 +1134,9 @@ def _dashboard_clone(bench, page, data, source, environment):
         choices = page.locator("button.clone-destinations-table-grid").filter(has_text="localhost")
         shown(choices, "the localhost destination").click()
     else:
-        bench.step = "Choose localhost and its Docker destination for the database"
         action = "Clone resource"
-        options = page.get_by_role("option").filter(visible=True)
-        page.locator("#clone-resource-server-trigger").click()
-        shown(options.filter(has_text="localhost"), "the localhost server").click()
-        page.locator("#clone-resource-destination-trigger").click()
-        shown(options, "the localhost Docker destination").click()
+        _clone_choice(bench, page, "server", "localhost")
+        _clone_choice(bench, page, "destination")
     settle(page)
     bench.step = "Confirm the temporary stop and volume copy"
     shown(_button(page, action), action).click()
@@ -1135,10 +1151,10 @@ def _dashboard_clone(bench, page, data, source, environment):
         env = row["uuid"]
 
     def copies():
-        rows = bench.api("GET", f"projects/{project}/{env}")["databases"]
+        rows = bench.api("GET", f"projects/{project}/{env}").get("redis") or []
         return [row["uuid"] for row in rows if row["uuid"] != source]
 
-    ids = wait(copies, "a new database in the selected environment", 30)
+    ids = wait(copies, "a new Redis database in the selected environment", 30)
     check(len(ids) == 1 and _on_server(bench, bench.server, ids[0]),
           "The dashboard did not assign one new database to localhost")
     return "databases/" + ids[0]
