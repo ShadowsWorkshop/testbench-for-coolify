@@ -1,0 +1,38 @@
+name: SQLite audit
+
+on:
+  push:
+    branches: [sqlite-audit]
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read Coolify
+        run: |
+          git clone --depth 1 --branch laravel-go --single-branch https://github.com/coollabsio/coolify.git coolify
+          git -C coolify log -1 --format='COOLIFY %H'
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: coolify/backend/go.mod
+          cache: false
+      - name: Check statements and list Redis calls
+        shell: bash
+        run: |
+          cp sqlite-audit/*_test.go coolify/backend/internal/database/
+          cd coolify/backend
+          go version
+          # Reuse the application's typed query collector, including model helpers.
+          # Include migration source too. Only the runner copy gets these test files.
+          sed -e 's/^package sqlcheck$/package database_test/' \
+              -e 's/ \&\& p.ImportPath != "app\/database\/migrations"//' \
+              internal/sqlcheck/collect_test.go > internal/database/collector_test.go
+          go test -mod=readonly -v -count=1 -run '^TestSQLiteAudit$' ./internal/database | tee "$RUNNER_TEMP/audit.log"
+          grep '^AUDIT ' "$RUNNER_TEMP/audit.log" >> "$GITHUB_STEP_SUMMARY"
