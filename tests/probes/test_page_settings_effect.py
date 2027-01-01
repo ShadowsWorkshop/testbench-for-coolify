@@ -4,14 +4,15 @@ import json
 import re
 from email.utils import parseaddr
 
+import pytest
 from playwright.sync_api import expect
 
-from ..bench import check, docker, name, wait
+from ..bench import CheckFailed, check, docker, name, wait
 from ..deployment import DOCKERFILE, create, queue
 from ..running import host, inspect
 from .test_notifications import ADDRESS, BASE, NETWORK, RECEIVER, SERVER, channel, stored
 from .test_page_forms import field, visit
-from .test_page_settings import button, dialog
+from .test_page_settings import button, dialog, save_bar
 from .test_queue import _app, _held, _one_build, _queued
 from .test_storage_backups import _database, _finished, _keys, _s3, _valid_storage
 from .test_variables_scope import _expect, _key, _location, _ref, _save, _service, _service_start, _shared
@@ -286,3 +287,50 @@ def test_PRPF_36(bench):
             _queued(bench, started, next_app)
     finally:
         bench.api("PATCH", server, 201, {"deployment_queue_limit": original})
+
+
+def test_PRPF_37(bench, page):
+    """Compare the shared variable dialog and developer view in three Go scopes."""
+    if bench.php:
+        pytest.skip("This case checks the Go shared variable dialog")
+    where, scopes = _location(bench)
+    project, env, server = (where[key] for key in ("project_uuid", "environment_uuid", "server_uuid"))
+    observations = []
+    problems = False
+    for scope, path in (
+        ("team", "/shared-variables/team"),
+        ("environment", f"/shared-variables/environments/project/{project}/environment/{env}"),
+        ("server", f"/shared-variables/server/{server}"),
+    ):
+        key = _key()
+        _shared(bench, scopes[scope], key, "before")
+        visit(bench, page, path)
+        bench.step = f"Read dialog editability for the {scope} variable"
+        row = page.locator(f'.env-table-item[data-env-key="{key}"]')
+        button(row, "Edit environment variable").click(timeout=5000)
+        form = dialog(page, "Edit environment variable")
+        control = field(page, "Value", form)
+        expect(control).to_have_value("before", timeout=8000)
+        enabled = control.is_enabled()
+        visit(bench, page, path)
+        bench.step = f"Change the {scope} variable in Developer view"
+        button(page, "Developer view").click(timeout=5000)
+        editor = page.locator("textarea#variables")
+        expect(editor).to_have_count(1, timeout=8000)
+        content = editor.input_value(timeout=5000)
+        changed, count = re.subn(rf"^{re.escape(key)}=.*$", f"{key}=after", content, flags=re.MULTILINE)
+        check(count == 1, "The fixture variable is missing from Developer view")
+        editor.fill(changed, timeout=5000)
+        save_bar(page)
+        try:
+            wait(lambda: any(item["key"] == key and item.get("value") == "after"
+                             for item in bench.api("GET", scopes[scope] + "/envs")),
+                 "the value saved from Developer view", 8)
+            saved = True
+        except CheckFailed:
+            saved = False
+        problems |= not enabled or not saved
+        observations.append(f"{scope}: Value {'enabled' if enabled else 'disabled'}, "
+                            f"Developer view {'saved' if saved else 'did not save'}")
+    bench.step = "Compare the shared variable editors"
+    check(not problems, ". ".join(observations))
