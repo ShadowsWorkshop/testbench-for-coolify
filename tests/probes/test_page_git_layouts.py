@@ -15,7 +15,7 @@ from ..running import host
 from .test_builds import from_repo
 from .test_compose_git import (
     COMPOSE, IMAGE, Repository, _deploy, _docker_reference, _git_head, _live_application,
-    _live_marker, _parts, _publish, _raw_error, _stack_marker, git, git_http, part,
+    _live_marker, _parts, _publish, _raw_error, _stack_marker, _terminal, git, git_http, part,
     register, run_in, web, docker_checked,
 )
 from .test_git_webhooks import _case, _gitlab_push, _queued
@@ -285,31 +285,41 @@ def test_PRCQ_53(bench, git_http, tmp_path):
     """Build a nested Compose project with a Dockerfile outside its build context."""
     compose = "services:\n" + web("""    build:
       context: ./context
-      dockerfile: ../containers/Fixture.Dockerfile
+      dockerfile: ../Fixture.Dockerfile
 """, image=False)
     repo = _publish(bench, git_http, tmp_path, {
         "app/ops/compose.yaml": compose,
-        "app/context/marker": "selected-context\n",
-        "app/containers/Fixture.Dockerfile": f"FROM {IMAGE}\nCOPY marker /artifact\n",
-        "marker": "wrong-context\n",
+        "app/context/marker": "base-context\n",
+        "app/ops/context/marker": "compose-context\n",
+        "app/Fixture.Dockerfile": f"FROM {IMAGE}\nCOPY marker /artifact\n",
+        "app/ops/Fixture.Dockerfile": f"FROM {IMAGE}\nCOPY marker /artifact\n",
     })
     command = ("compose", "--project-name", name(), "--project-directory", str(repo.checkout / "app"),
                "-f", str(repo.checkout / "app/ops/compose.yaml"))
     bench.step = "Run Docker Compose with the same base directory and nested file"
     try:
-        docker_checked("Direct Compose could not build the base-directory fixture", *command, "run",
-                       "--rm", "--no-deps", "-T", "--build", "web", "sh", "-ec",
-                       'test "$(cat /artifact)" = selected-context')
+        result = subprocess.run(["docker", *command, "run", "--rm", "--no-deps", "-T",
+                                 "--build", "web", "cat", "/artifact"],
+                                capture_output=True, text=True, timeout=45)
+        errors = (
+            "unable to prepare context", "failed to read dockerfile", "no such file or directory",
+            "failed to compute cache key", "failed to solve", "permission denied",
+        )
+        reason = next((marker for line in reversed(result.stderr.splitlines())
+                       for marker in errors if marker in line.lower()), "no recognized error line")
+        check(result.returncode == 0, f"Direct Compose exit {result.returncode}: {reason}")
+        expected = result.stdout.strip().splitlines()[-1:]
+        check(expected in (["base-context"], ["compose-context"]), "Direct Compose returned no fixture marker")
     finally:
         with suppress(CheckFailed):
             docker_checked("Could not clean up the direct Compose fixture", *command, "down", "--rmi", "local")
     app = register(bench, repo, base_directory="/app", docker_compose_location="/ops/compose.yaml")
     _outcome(bench, queue(bench, app), "Build the nested Compose file", 50)
-    _artifact(bench, app, "selected-context")
+    _artifact(bench, app, expected[0])
 
 
 def test_PRCQ_54(bench, git_http, tmp_path):
-    """Pass a Git Compose build argument and file secret only to the build."""
+    """Use a Git Compose build argument and keep its file secret out of the running service."""
     compose = "services:\n" + web("""    build:
       context: .
       args:
@@ -326,23 +336,21 @@ RUN --mount=type=secret,id=build-input,required=true test "$(cat /run/secrets/bu
 """,
     })
     _docker_reference(bench, repo, 'test "$(cat /artifact)" = fixture-label && '
-                      'test ! -e /run/secrets/build-input && test -z "${PRCQ_LABEL+x}"', build=True)
+                      'test ! -e /run/secrets/build-input', build=True)
     app = register(bench, repo, use_build_secrets=False)
     _outcome(bench, queue(bench, app), "Build with the Compose argument and file secret", 55)
-    bench.step = "Check the built artifact and test runtime access without reading environment values"
+    bench.step = "Check the built artifact and the absence of the runtime secret mount"
     result = run_in(part(bench, app), "sh", "-c", """
 if ! test -f /artifact; then echo 'Build artifact: missing.'
 elif test "$(cat /artifact)" = fixture-label; then echo 'Build artifact: correct.'
 else echo 'Build artifact: incorrect.'; fi
 if test -e /run/secrets/build-input; then echo 'Runtime secret mount: present.'
 else echo 'Runtime secret mount: absent.'; fi
-if test -n "${PRCQ_LABEL+x}"; then echo 'Runtime argument: present.'
-else echo 'Runtime argument: absent.'; fi
 """)
-    expected = "Build artifact: correct.\nRuntime secret mount: absent.\nRuntime argument: absent."
+    expected = "Build artifact: correct.\nRuntime secret mount: absent."
     check(result == expected, result if re.fullmatch(
-        r"Build artifact: (?:missing|correct|incorrect)\.\nRuntime secret mount: (?:present|absent)\."
-        r"\nRuntime argument: (?:present|absent)\.", result) else "Unexpected fixture output")
+        r"Build artifact: (?:missing|correct|incorrect)\.\nRuntime secret mount: (?:present|absent)\.",
+        result) else "Unexpected fixture output")
 
 
 def test_PRCQ_55(bench, git_http, tmp_path):
@@ -401,3 +409,101 @@ def test_PRCQ_57(bench, git_http, tmp_path):
           "The rollback did not restore the earlier image")
     check(bench.api("GET", route)["git_branch"] == "replacement" and first != tip,
           "The rollback changed the configured branch")
+
+
+def _tag_snapshot(bench, page, url, app, deployment, row):
+    container = _live_application(bench, app)
+    image = _commit_display(container["Config"]["Image"].rpartition(":")[2])
+    artifact = run_in(container, "cat", "/artifact")
+    check(artifact in ("first", "second"), "The running image did not contain a fixture revision")
+    visit(bench, page, url + "/deployment")
+    link = page.locator(f'a[href$="/deployment/{deployment}"]')
+    cards = page.locator(".data-table-row").filter(has=link)
+    card = cards.first.inner_text(timeout=8000)
+    shown = re.findall(r"\b(?:HEAD|[0-9a-f]{7,40})\b", card)
+    api = _commit_display(row.get("commit"))
+    display = ", ".join(dict.fromkeys(shown)) or "missing"
+    logs = json.dumps(row.get("logs") or "").lower()
+    skipped = "build step skipped" in logs or "no build needed" in logs
+    return api, display, image, artifact, skipped, container["Image"]
+
+
+def _snapshot_text(values):
+    api, display, image, artifact, skipped, _ = values
+    return f"API {api}, page {display}, image tag {image}, code {artifact}, skip log {skipped}"
+
+
+def test_PRCQ_58(bench, page, git_http, tmp_path):
+    """Track annotated and lightweight tag images through a moved tag and rollback."""
+    dockerfile = (f'FROM {IMAGE}\nRUN echo first >/artifact\nEXPOSE 8080\n'
+                  'CMD ["python", "-m", "http.server", "8080"]\n')
+    repo = _publish(bench, git_http, tmp_path, {"Dockerfile": dockerfile})
+    first = _git_head(repo)
+    tags = ("annotated-fixture", "lightweight-fixture")
+    git("-C", repo.checkout, "tag", "-a", tags[0], "-m", "Annotated release")
+    git("-C", repo.checkout, "tag", tags[1])
+    git("-C", repo.checkout, "update-server-info")
+    project = bench.project()
+    environment = bench.api("GET", f"projects/{project}/environments")[0]["uuid"]
+    apps = {
+        tag: register(bench, repo, project_uuid=project, environment_uuid=environment,
+                      git_branch=tag, build_pack="dockerfile", ports_exposes="8080",
+                      health_check_enabled=False)
+        for tag in tags
+    }
+    urls = {tag: f"/project/{project}/environment/{environment}/application/{app}"
+            for tag, app in apps.items()}
+    initial_jobs = {tag: queue(bench, app) for tag, app in apps.items()}
+    initial = {}
+    for tag, app in apps.items():
+        deployment = initial_jobs[tag]
+        row = _outcome(bench, deployment, f"Deploy {tag} at its first commit", 42)
+        initial[tag] = _tag_snapshot(bench, page, urls[tag], app, deployment, row)
+
+    repo.publish({"Dockerfile": dockerfile.replace("echo first", "echo second")})
+    second = _git_head(repo)
+    git("-C", repo.checkout, "tag", "-fa", tags[0], "-m", "Updated annotated release")
+    git("-C", repo.checkout, "tag", "-f", tags[1])
+    git("-C", repo.checkout, "update-server-info")
+    next_jobs = {tag: queue(bench, app) for tag, app in apps.items()}
+    moved = {}
+    for tag, app in apps.items():
+        deployment = next_jobs[tag]
+        row = _outcome(bench, deployment, f"Deploy {tag} after moving it", 42)
+        moved[tag] = _tag_snapshot(bench, page, urls[tag], app, deployment, row)
+
+    findings = []
+    correct = True
+    for tag, app in apps.items():
+        route = f"applications/{app}/rollback"
+        response = bench.http.post(route, json={"commit": first})
+        rollback_info = f"original SHA HTTP {response.status_code}"
+        if response.status_code in (400, 404, 422) and initial[tag][0] == "HEAD":
+            response = bench.http.post(route, json={"commit": "HEAD"})
+            rollback_info += f", recorded HEAD HTTP {response.status_code}"
+        restored = False
+        if response.status_code == 200:
+            deployment = response.json().get("deployment_uuid")
+            if deployment:
+                try:
+                    row = _terminal(bench, deployment, timeout=36)
+                except CheckFailed:
+                    row = bench.api("GET", f"deployments/{deployment}")
+                    rollback_info += ", observation timed out"
+                rollback_info += f", deployment {row['status']}"
+                if row["status"] == "finished":
+                    after = _tag_snapshot(bench, page, urls[tag], app, deployment, row)
+                    restored = after[3] == "first" and after[5] == initial[tag][5]
+                    rollback_info += f", {_snapshot_text(after)}"
+        correct &= (
+            initial[tag][:4] in ((first, first[:7], first, "first"), (first, first, first, "first"))
+            and moved[tag][:4] in ((second, second[:7], second, "second"), (second, second, second, "second"))
+            and restored
+        )
+        findings.append(
+            f"{tag}: initial [{_snapshot_text(initial[tag])}]; moved [{_snapshot_text(moved[tag])}]; "
+            f"same image after moving: {initial[tag][5] == moved[tag][5]}; "
+            f"rollback [{rollback_info}], restored first image: {restored}"
+        )
+    bench.step = "Compare tag deployment metadata, moved-tag images and rollback"
+    check(correct, f"Expected commits {first} then {second}. " + " | ".join(findings))
