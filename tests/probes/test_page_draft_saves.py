@@ -1,11 +1,13 @@
 """Check that database and service forms keep edits and show what was saved."""
+import json
 import os
 import re
+from pathlib import Path
 from subprocess import CalledProcessError
 from urllib.parse import urlsplit
 
 import pytest
-from playwright.sync_api import expect
+from playwright.sync_api import Error as BrowserError, expect
 
 from ..bench import check, docker, name, wait
 from ..deployment import encoded
@@ -58,9 +60,9 @@ def _two_tabs(bench, page, path, route, first, second):
         tab.close()
 
 
-def _reset(bench, page, path, route):
+def _reset(bench, page, path, route, *, name_label="Name"):
     visit(bench, page, path)
-    labels = {"Name": "name", "Description": "description"}
+    labels = {name_label: "name", "Description": "description"}
     original = {label: field(page, label).input_value() for label in labels}
     for label in labels:
         field(page, label).fill(name(), timeout=5000)
@@ -73,16 +75,16 @@ def _reset(bench, page, path, route):
           "Reset saved a draft or changed the original settings")
 
 
-def _description(bench, page, path, route):
+def _description(bench, page, path, route, *, name_label="Name"):
     visit(bench, page, path)
-    original_name = field(page, "Name").input_value()
+    original_name = field(page, name_label).input_value()
     bench.step = "Save a long description with accents, quotes and punctuation"
     field(page, "Description").fill(DESCRIPTION, timeout=5000)
     save_bar(page)
     _saved(bench, route, "description", DESCRIPTION)
     visit(bench, page, path)
     expect(field(page, "Description")).to_have_value(DESCRIPTION, timeout=5000)
-    expect(field(page, "Name")).to_have_value(original_name, timeout=5000)
+    expect(field(page, name_label)).to_have_value(original_name, timeout=5000)
 
 
 def test_PRPF_17(bench, page):
@@ -94,7 +96,7 @@ def test_PRPF_17(bench, page):
 def test_PRPF_18(bench, page):
     """Keep both service edits when two tabs save different general fields."""
     path, route = _service(bench)
-    _two_tabs(bench, page, path, route, ("Name", "name", name()), ("Description", "description", name()))
+    _two_tabs(bench, page, path, route, ("Service name", "name", name()), ("Description", "description", name()))
 
 
 def test_PRPF_19(bench, page):
@@ -112,25 +114,91 @@ def test_PRPF_20(bench, page):
     original = control.input_value()
     draft = name()
     control.fill(draft, timeout=5000)
+    health = path + "/healthcheck"
+    native_warning = []
+    responses = []
+
     def dismiss(prompt):
+        native_warning.append(True)
         prompt.dismiss()
 
+    def response(reply):
+        target = urlsplit(reply.url).path
+        if target in (path, health) and reply.request.method == "GET":
+            responses.append(("general" if target == path else "healthcheck", reply.status))
+
     page.on("dialog", dismiss)
+    page.on("response", response)
     try:
         bench.step = "Follow the Healthcheck link with an unsaved draft"
         page.get_by_role("link", name="Healthcheck", exact=True).filter(visible=True).first.click(timeout=5000)
         settle(page)
         warning = page.get_by_role("dialog").filter(has_text=re.compile(r"unsaved|discard", re.I))
-        if warning.count() and warning.first.is_visible():
+        if not native_warning and urlsplit(page.url).path == path and not warning.filter(visible=True).count():
+            try:
+                page.wait_for_url(lambda url: urlsplit(url).path == health, timeout=6000)
+            except BrowserError:
+                pass  # The outcome below distinguishes a blocked link from a late route.
+        page_warning = warning.count() > 0 and warning.first.is_visible()
+        if page_warning:
             warning.first.get_by_role("button", name=re.compile(r"^(Cancel|Stay(?: on page)?|Keep editing)$", re.I)).click(timeout=5000)
-        if urlsplit(page.url).path != path:
-            page.go_back(wait_until="domcontentloaded", timeout=10000)
+        guarded = bool(native_warning) or page_warning
+        next_path = urlsplit(page.url).path
+        left = next_path == health
+        back = "not needed" if guarded and next_path == path else "not attempted"
+        if left:
+            bench.step = "Return to the database form with browser Back"
+            try:
+                page.go_back(wait_until="commit", timeout=8000)
+                page.wait_for_url(lambda url: urlsplit(url).path == path, timeout=8000)
+                back = "returned to general"
+            except BrowserError:
+                back = "did not return to general in time"
+
         bench.step = "Check that the draft survived navigation without being saved"
-        expect(field(page, "Description")).to_have_value(draft, timeout=5000)
-        check(text(bench.api("GET", route).get("description")) == original,
-              "Leaving the form saved the draft without a save")
+        restored = page.get_by_label(re.compile(r"^\s*Description\s*\*?\s*$")).filter(visible=True).first
+        value = None
+        field_timing = "missing"
+        if urlsplit(page.url).path == path:
+            field_timing = "immediate" if restored.is_visible() else "delayed"
+            try:
+                restored.wait_for(state="visible", timeout=8000)
+                value = restored.input_value(timeout=3000)
+            except BrowserError:
+                field_timing = "missing"
+        fresh = "not needed"
+        if value is None:
+            diagnostic = page.context.new_page()
+            try:
+                reply = diagnostic.goto(path, wait_until="domcontentloaded", timeout=8000)
+                if reply is not None and reply.status == 200 and urlsplit(diagnostic.url).path == path:
+                    diagnostic.get_by_label("Description", exact=True).filter(visible=True).first.wait_for(
+                        state="visible", timeout=5000)
+                    fresh = "general and field available"
+                else:
+                    fresh = f"HTTP {reply.status}" if reply is not None else "no response"
+            except BrowserError:
+                fresh = "general or field unavailable"
+            finally:
+                diagnostic.close()
+        saved = text(bench.api("GET", route).get("description"))
+        result = {
+            "warning": "native" if native_warning else "page" if page_warning else "none",
+            "link": "healthcheck" if left else "stayed on general" if next_path == path else "other page",
+            "back": back,
+            "field": field_timing,
+            "draft": "missing field" if value is None else "retained" if value == draft else
+                     "original" if value == original else "other",
+            "saved value": "unchanged" if saved == original else "changed",
+            "fresh load": fresh,
+            "GET responses": ", ".join(f"{route_kind} HTTP {status}" for route_kind, status in responses) or "none",
+        }
+        Path("results/PRPF-20-navigation.json").write_text(json.dumps(result) + "\n")
+        check((guarded or left) and value == draft and saved == original,
+              ". ".join(f"{key} {answer}" for key, answer in result.items()))
     finally:
         page.remove_listener("dialog", dismiss)
+        page.remove_listener("response", response)
 
 
 def test_PRPF_21(bench, page):
@@ -140,7 +208,7 @@ def test_PRPF_21(bench, page):
 
 def test_PRPF_22(bench, page):
     """Reset the unsaved service name and description without changing saved data."""
-    _reset(bench, page, *_service(bench))
+    _reset(bench, page, *_service(bench), name_label="Service name")
 
 
 def test_PRPF_23(bench, page):
@@ -150,7 +218,7 @@ def test_PRPF_23(bench, page):
 
 def test_PRPF_24(bench, page):
     """Keep a long service description with non-ASCII text and quotes after reload."""
-    _description(bench, page, *_service(bench))
+    _description(bench, page, *_service(bench), name_label="Service name")
 
 
 def test_PRPF_25(bench, page):
