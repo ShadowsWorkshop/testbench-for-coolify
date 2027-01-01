@@ -1,0 +1,250 @@
+"""Exercise Compose applications from a local Git repository on the runner."""
+import json
+
+import httpx
+
+from ..bench import check, name, wait
+from ..deployment import queue
+from ..running import inspect, proxy
+from .test_compose_apps import (
+    COMPOSE, IMAGE, Repository, docker_checked, git_http, part, read_env, register, run_in, web,
+)
+
+
+def _publish(bench, git_http, tmp_path, files):
+    bench.step = "Publish a local Git repository with the Compose fixture"
+    repo = Repository(git_http, tmp_path / "checkout")
+    repo.publish(files)
+    return repo
+
+
+def _finish(bench, deployment, expected="finished", timeout=65):
+    def terminal():
+        state = bench.api("GET", f"deployments/{deployment}")["status"]
+        bench.step = f"Wait for deployment {expected}; last state {state}"
+        if state in ("queued", "in_progress", "pending"):
+            return False
+        check(state == expected, f"Expected deployment {expected}, got {state}")
+        return True
+
+    wait(terminal, "the terminal deployment state", timeout)
+
+
+def _deploy(bench, app, expected="finished", timeout=65):
+    deployment = queue(bench, app)
+    _finish(bench, deployment, expected, timeout)
+    return deployment
+
+
+def _parts(app, service, *, all_states=False):
+    ids = docker_checked("Could not list the application containers", "ps", "-aq" if all_states else "-q",
+                         "--filter", f"name={app}",
+                         "--filter", f"label=com.docker.compose.service={service}").splitlines()
+    return [row for container in ids if (row := inspect(container)) is not None]
+
+
+def test_PRCQ_01(bench, git_http, tmp_path):
+    """Deploy the Compose file in a repository subfolder."""
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: "services:\n" + web("    environment: {PRCQ_LOCATION: root}\n"),
+        f"ops/{COMPOSE}": "services:\n" + web("    environment: {PRCQ_LOCATION: nested}\n"),
+    })
+    app = register(bench, repo, docker_compose_location=f"/ops/{COMPOSE}")
+    _deploy(bench, app)
+    container = part(bench, app)
+    bench.step = "Read the marker from the chosen Compose file"
+    check(read_env(container, "PRCQ_LOCATION") == "nested", "The root Compose file supplied the container")
+
+
+def test_PRCQ_02(bench, git_http, tmp_path):
+    """Build the selected target from a different context and Dockerfile."""
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: "services:\n" + web("""    build:
+      context: ./worker
+      dockerfile: containers/Workerfile
+      target: selected
+""", image=False),
+        "worker/containers/Workerfile": f"""FROM {IMAGE} AS selected
+COPY marker.txt /marker.txt
+FROM {IMAGE} AS final
+RUN echo wrong-stage >/marker.txt
+""",
+        "worker/marker.txt": "selected-context\n",
+    })
+    app = register(bench, repo)
+    _deploy(bench, app)
+    container = part(bench, app)
+    bench.step = "Read the built file from the requested context and target"
+    check(run_in(container, "cat", "/marker.txt") == "selected-context",
+          "The requested context, Dockerfile or target did not supply the running image")
+
+
+def test_PRCQ_03(bench, git_http, tmp_path):
+    """Use a Compose build argument without changing its matching runtime variable."""
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: "services:\n" + web("""    build:
+      context: .
+      args: {PRCQ_PHASE: build}
+    environment: {PRCQ_PHASE: runtime}
+""", image=False),
+        "Dockerfile": f"""FROM {IMAGE}
+ARG PRCQ_PHASE
+RUN printf '%s' "$PRCQ_PHASE" >/phase
+""",
+    })
+    app = register(bench, repo)
+    _deploy(bench, app)
+    container = part(bench, app)
+    bench.step = "Read the build artifact and the runtime environment"
+    check(run_in(container, "cat", "/phase") == "build", "The image did not receive the Compose build argument")
+    check(read_env(container, "PRCQ_PHASE") == "runtime", "The build argument replaced the runtime value")
+
+
+def test_PRCQ_04(bench, git_http, tmp_path):
+    """Give BuildKit the Compose build secret from a tracked fixture file."""
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: "services:\n" + web("""    build:
+      context: .
+      secrets: [sample]
+""", image=False) + "secrets:\n  sample:\n    file: ./sample.txt\n",
+        "Dockerfile": f"""FROM {IMAGE}
+RUN --mount=type=secret,id=sample,required=true test "$(cat /run/secrets/sample)" = fixture && touch /used-fixture
+""",
+        "sample.txt": "fixture\n",
+    })
+    app = register(bench, repo)
+    _deploy(bench, app)
+    container = part(bench, app)
+    bench.step = "Check that only the build could read the fixture file"
+    run_in(container, "sh", "-c", "test -f /used-fixture && test ! -e /run/secrets/sample")
+
+
+def test_PRCQ_05(bench, git_http, tmp_path):
+    """Load a required env file and ignore a missing optional env file."""
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: "services:\n" + web("""    env_file:
+      - path: ./tracked.env
+        required: true
+      - path: ./optional.env
+        required: false
+"""),
+        "tracked.env": "PRCQ_ENV_FILE=loaded\n",
+    })
+    app = register(bench, repo)
+    _deploy(bench, app)
+    container = part(bench, app)
+    bench.step = "Read the required env file value in the running container"
+    check(read_env(container, "PRCQ_ENV_FILE") == "loaded", "The tracked env file did not reach the container")
+
+
+def test_PRCQ_06(bench, git_http, tmp_path):
+    """Keep an inactive profile stopped during a default Compose deployment."""
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: "services:\n" + web() + web("    profiles: [extra-work]\n", service="extra"),
+    })
+    app = register(bench, repo)
+    _deploy(bench, app)
+    part(bench, app)
+    bench.step = "Check that Docker did not create an inactive-profile container"
+    check(not _parts(app, "extra", all_states=True), "An inactive profile created a container")
+
+
+def test_PRCQ_07(bench, git_http, tmp_path):
+    """Wait for a one-time dependency to finish before starting its consumer."""
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: f"""services:
+  init-job:
+    image: {IMAGE}
+    restart: "no"
+    command: [sh, -c, 'sleep 2 && echo ready > /shared/ready']
+    volumes: [shared:/shared]
+  web:
+    image: {IMAGE}
+    command: [sh, -c, 'test -f /shared/ready && exec sleep 3600']
+    volumes: [shared:/shared]
+    depends_on:
+      init-job:
+        condition: service_completed_successfully
+volumes:
+  shared: {{}}
+""",
+    })
+    app = register(bench, repo)
+    _deploy(bench, app)
+    container = part(bench, app)
+    ended = _parts(app, "init-job", all_states=True)
+    bench.step = "Check the completed dependency and its consumer"
+    check(len(ended) == 1 and ended[0]["State"]["Status"] == "exited" and ended[0]["State"]["ExitCode"] == 0,
+          "The one-time dependency did not exit successfully")
+    check(run_in(container, "cat", "/shared/ready") == "ready", "The consumer did not see the initialized marker")
+
+
+def test_PRCQ_08(bench, git_http, tmp_path):
+    """Mount a read-only bind file from the Git checkout."""
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: "services:\n" + web("""    volumes:
+      - type: bind
+        source: ./data/marker.txt
+        target: /marker.txt
+        read_only: true
+"""),
+        "data/marker.txt": "tracked-bind\n",
+    })
+    app = register(bench, repo)
+    _deploy(bench, app)
+    container = part(bench, app)
+    bench.step = "Read the tracked bind file and check its mount mode"
+    check(run_in(container, "cat", "/marker.txt") == "tracked-bind", "The bind mount did not read the tracked file")
+    check(any(row["Destination"] == "/marker.txt" and row["Type"] == "bind" and not row["RW"]
+              for row in container["Mounts"]), "Docker did not mount the tracked file read-only")
+
+
+def test_PRCQ_09(bench, git_http, tmp_path):
+    """Mount a Compose runtime secret only in the service that requests it."""
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: "services:\n" + web("    secrets: [sample]\n") + web(service="other") +
+        "secrets:\n  sample:\n    file: ./sample.txt\n",
+        "sample.txt": "fixture-runtime\n",
+    })
+    app = register(bench, repo)
+    _deploy(bench, app)
+    target, other = part(bench, app), part(bench, app, "other")
+    bench.step = "Check which containers can read the tracked runtime secret"
+    check(run_in(target, "cat", "/run/secrets/sample") == "fixture-runtime",
+          "The requested runtime secret did not reach its service")
+    check(run_in(other, "sh", "-c", "if test -e /run/secrets/sample; then echo present; fi") == "",
+          "The runtime secret was also mounted in another service")
+
+
+def _http_part(service, port, marker):
+    command = ["python", "-c",
+               "import http.server as h; "
+               f"Handler=type('Handler',(h.BaseHTTPRequestHandler,),{{'do_GET':lambda self:"
+               f"(self.send_response(200),self.end_headers(),self.wfile.write({marker.encode()!r}))}}); "
+               f"h.HTTPServer(('',{port}),Handler).serve_forever()"]
+    return f"  {service}:\n    image: {IMAGE}\n    command: {json.dumps(command)}\n"
+
+
+def test_PRCQ_10(bench, git_http, tmp_path):
+    """Route two paths on one hostname to the correct Compose services and ports."""
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: "services:\n" + _http_part("web", 8080, "web-body") + _http_part("worker", 8081, "worker-body"),
+    })
+    proxy(bench)
+    hostname = name() + ".127.0.0.1.sslip.io"
+    app = register(bench, repo, docker_compose_domains=[
+        {"name": "web", "domain": f"http://{hostname}:8080/web"},
+        {"name": "worker", "domain": f"http://{hostname}:8081/worker"},
+    ])
+    _deploy(bench, app)
+    bench.step = "Request both paths through the local proxy"
+
+    def routes_match():
+        try:
+            results = [httpx.get("http://127.0.0.1/" + path, headers={"Host": hostname}, timeout=2, trust_env=False)
+                       for path in ("web", "worker")]
+        except httpx.TransportError:
+            return False
+        return [(row.status_code, row.text) for row in results] == [(200, "web-body"), (200, "worker-body")]
+
+    wait(routes_match, "both paths to reach their own service and port", 15)
