@@ -5,8 +5,11 @@ import os
 import re
 import subprocess
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Thread
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -17,6 +20,7 @@ from ..running import host, running
 from .test_config_resources import _document
 from .test_connections import _key_pair
 from .test_copies import _mounted, _mv_db_ready, _storage
+from .test_git_sources import _source as _github_source
 from .test_import_restore import _import
 from .test_mounts import _mount, _update
 from .test_notifications import channel, messages, one, webhook
@@ -2131,6 +2135,8 @@ def _authorize_on_box(entry):
 def _git_reason(row):
     # Git errors can include private addresses. Only return known phrases.
     error = (row.get("error") or "").lower()
+    if "the git source of this application" in error and "does not exist" in error:
+        return "Git source no longer exists"
     for phrase in ("permission denied", "host key verification failed", "detected dubious ownership",
                    "could not resolve hostname", "connection refused", "not a git repository",
                    "could not read from remote repository", "could not read the commit",
@@ -2383,3 +2389,177 @@ def test_PRSS_66(bench, second_server, request, tmp_path):
         check(saved and reader and readable and (server == 200 or reader != remote),
               f"Deleting the Git reader returned HTTP {code}, server GET HTTP {server}, "
               f"link has a reader={bool(reader)}, key present={saved}, Git read after deletion succeeded={readable}")
+
+
+@contextmanager
+def _pending_plan(bench, destination):
+    project = bench.project()
+    title = bench.api("GET", "projects/" + project)["name"]
+    bench.step = "Link production to coolify.json and leave the first database plan for approval"
+    data = dict(project=title, environment="production", mode="api", auto_apply=False,
+                server_uuid=bench.server, destination_uuid=destination)
+    row = bench.api("POST", "config/links", 201, data)
+    link = "config/links/" + row["uuid"]
+    try:
+        check(row["destination_uuid"] == destination, "The link did not select the requested destination")
+        file = {"file": json.dumps(_document({"sample": {"type": "postgresql"}}))}
+        first = bench.api("POST", link + "/apply", 200, file)
+        check(first["status"] == "waiting_approval", "The first plan did not wait for approval")
+        yield f"projects/{project}/environments/{row['environment_uuid']}", link, file, first["uuid"]
+    finally:
+        bench.http.delete(link)
+
+
+def _link_warning(change):
+    return any(word in change.text.lower() for word in ("coolify.json", "config link", "configuration link", "warning"))
+
+
+def _repeat_plan(bench, request, change, link, file, original, detail):
+    bench.step = "Submit the same coolify.json file again without approving any resources"
+    reply = bench.http.post(link + "/apply", json=file)
+    revision = reply.json() if reply.status_code in (200, 422) else {}
+    fresh = bool(revision.get("uuid")) and revision["uuid"] != original
+    works = reply.status_code == 200 and fresh and revision.get("status") == "waiting_approval"
+    reason = next((text for text in ("more than one destination", "file has no environment")
+                   if text in (revision.get("error") or "").lower()), "no new plan")
+    if reply.status_code == 404:
+        reason = "link not found"
+    warning = _link_warning(change)
+    result = (f"change HTTP={change.status_code}, link warning={warning}, {detail}, "
+              f"same file HTTP={reply.status_code}, {'new plan ready' if works else reason}")
+    _report(request, result)
+    check(change.status_code in (200, 400, 409, 422) and
+          (works or (change.status_code == 200 and warning and reply.status_code in (404, 422))), result)
+
+
+def test_PRSS_67(bench, request):
+    """Protect a Docker destination that a coolify.json link uses before its first approval."""
+    server = host(bench)
+    created = []
+    try:
+        # After deleting the selected network, two choices must remain. Otherwise Coolify picks the only one.
+        for _ in range(2):
+            created.append(_custom_destination(bench, server, docker, name()))
+        selected = created[-1]
+        with _pending_plan(bench, selected) as (_, link, file, original):
+            bench.step = "Delete only the destination saved on the link"
+            change = bench.http.delete("destinations/" + selected)
+            saved = bench.api("GET", link)["destination_uuid"] == selected
+            _repeat_plan(bench, request, change, link, file, original, f"destination still selected={saved}")
+    finally:
+        for destination in created:
+            bench.http.delete("destinations/" + destination)
+
+
+def test_PRSS_68(bench, request):
+    """Warn before renaming the environment named in a working coolify.json file sent by API."""
+    with _pending_plan(bench, _destination(bench, host(bench))) as (environment, link, file, original):
+        bench.step = "Rename production with a plan waiting for approval"
+        change = bench.http.patch(environment, json={"name": "staging"})
+        renamed = bench.api("GET", link)["environment"] == "staging"
+        _repeat_plan(bench, request, change, link, file, original, f"link now names staging={renamed}")
+
+
+def _delete_with_plan(bench, request, *, whole_project):
+    with _pending_plan(bench, _destination(bench, host(bench))) as (environment, link, file, original):
+        target = environment.split("/environments/")[0] if whole_project else environment
+        bench.step = "Delete the project" if whole_project else "Delete only the linked environment"
+        change = bench.http.delete(target)
+        history = bench.http.get(link + "/revisions")
+        kept = history.status_code == 200 and any(row["uuid"] == original for row in history.json())
+        _repeat_plan(bench, request, change, link, file, original,
+                     f"history HTTP={history.status_code}, pending plan still listed={kept}")
+
+
+def test_PRSS_69(bench, request):
+    """Warn before deleting an environment with a coolify.json plan waiting for approval."""
+    _delete_with_plan(bench, request, whole_project=False)
+
+
+def test_PRSS_70(bench, request):
+    """Warn before deleting a project whose production environment has a pending coolify.json plan."""
+    _delete_with_plan(bench, request, whole_project=True)
+
+
+@contextmanager
+def _github_repository(repo):
+    """Serve one sample with Git's HTTP backend because Coolify requests a shallow clone."""
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def serve(self):
+            url = urlsplit(self.path)
+            path = {"GET": "info/refs", "POST": "git-upload-pack"}[self.command]
+            if url.path not in (f"/{repo.full_name}/{path}", f"/{repo.full_name}.git/{path}"):
+                self.send_error(404)
+                return
+            length = int(self.headers.get("Content-Length", 0))
+            result = subprocess.run(
+                ["git", "http-backend"], input=self.rfile.read(length), capture_output=True, timeout=15,
+                env=dict(os.environ, GIT_PROJECT_ROOT=str(repo.git_dir.parent), GIT_HTTP_EXPORT_ALL="1",
+                         PATH_INFO=f"/{repo.git_dir.name}/{path}", QUERY_STRING=url.query,
+                         REQUEST_METHOD=self.command, CONTENT_TYPE=self.headers.get("Content-Type", ""),
+                         CONTENT_LENGTH=str(length), HTTP_GIT_PROTOCOL=self.headers.get("Git-Protocol", "")))
+            headers, _, body = result.stdout.partition(b"\r\n\r\n")
+            if result.returncode or b"Status:" in headers or not body:
+                self.send_error(500)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-git-upload-pack-" +
+                             ("advertisement" if self.command == "GET" else "result"))
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_GET = do_POST = serve
+
+    # GitHub App checkouts drop custom ports. Give this repository port 80 on its own Docker address.
+    gateway = docker("network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}")
+    with HTTPServer((gateway, 0), Handler) as server:
+        conf = repo.work_tree.parent / "default.conf"
+        conf.write_text("server { listen 80; access_log off; location / { proxy_set_header Authorization ''; "
+                        f"proxy_pass http://{gateway}:{server.server_port}; }} }}")
+        docker("run", "-d", "--name", repo.slug, "-v", f"{conf}:/etc/nginx/conf.d/default.conf:ro", NGINX)
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            address = docker("inspect", "-f", "{{.NetworkSettings.Networks.bridge.IPAddress}}", repo.slug)
+            yield f"http://{ipaddress.IPv4Address(address)}"
+        finally:
+            server.shutdown()
+            worker.join()
+            docker("rm", "-f", repo.slug)
+
+
+def test_PRSS_71(bench, request, tmp_path):
+    """Keep a GitHub App that only a working coolify.json link uses."""
+    server = host(bench)
+    repo = Repository(tmp_path)
+    contents = json.dumps(_document({"sample": {"type": "postgresql"}}))
+    tip = repo.commit(MAIN, {"coolify.json": contents}, repo.base)
+    with _github_repository(repo) as origin:
+        source = _github_source(bench, html_url=origin)
+        bench.step = "Check the first coolify.json read through the local GitHub App"
+        data = dict(project=name(), environment="production", mode="git", auto_apply=False,
+                    repository=repo.full_name, branch="main", source_type="github_app", source_uuid=source["uuid"],
+                    server_uuid=server, destination_uuid=_destination(bench, server))
+        link = "config/links/" + bench.api("POST", "config/links", 201, data)["uuid"]
+        try:
+            first = wait(lambda: bench.api("GET", link + "/revisions"), "the first GitHub App read", 45)[0]
+            check(first.get("commit_sha") == tip and first.get("status") == "waiting_approval",
+                  f"First GitHub App read failed ({_git_reason(first)}).")
+            bench.step = "Delete the GitHub App while the link still uses it"
+            change = bench.http.delete(f"github-apps/{source['id']}")
+            saved = any(item["id"] == source["id"] for item in bench.api("GET", "github-apps"))
+            linked = bench.http.get(link).status_code == 200
+            warning = _link_warning(change)
+            _report(request, f"GitHub App delete HTTP={change.status_code}, link warning={warning}, "
+                    f"source present={saved}, link present={linked}")
+            readable = _reread_config(bench, request, link, first["uuid"], tip)
+            check((change.status_code in (400, 409, 422) and saved and linked and readable)
+                  or (change.status_code == 200 and (warning or readable)),
+                  f"GitHub App delete HTTP={change.status_code}, link warning={warning}, source present={saved}, "
+                  f"link present={linked}, same commit read={readable}")
+        finally:
+            bench.http.delete(link)
