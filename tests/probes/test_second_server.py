@@ -10,15 +10,18 @@ import httpx
 import pytest
 
 from ..bench import CheckFailed, check, docker, name, wait
-from ..deployment import containers, queue, response_at
-from ..running import host
+from ..deployment import containers, encoded, queue, response_at
+from ..running import host, running
 from .test_connections import _key_pair
 from .test_copies import _mounted, _mv_db_ready, _storage
 from .test_import_restore import _import
 from .test_mounts import _mount, _update
+from .test_notifications import channel, messages, one, webhook
+from .test_page_actions import _button, _named, _visible_dialog
+from .test_page_forms import settle, shown, visit
 from .test_queue import _queued, _status as _deployment_state
 from .test_running_backups import POSTGRES, _db, _file_exists, _host_output, _path, _query, _schedule, _successful
-from .test_running_databases import REDIS
+from .test_running_databases import REDIS, _proxy as _db_proxy
 from .test_schedules import _outcome, _task
 from .test_status import NGINX, _app, _deployment, _listed, _location, _service, _status, _uuid
 
@@ -552,11 +555,14 @@ def _pg_query(db, sql):
                    '-U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"', "sh", sql)
 
 
-def _second_postgres(bench, remote):
-    data = _where(bench, remote) | {"image": POSTGRES}
+def _second_postgres(bench, remote, *, config=None, **fields):
+    data = _where(bench, remote) | {"image": POSTGRES} | fields
     bench.step = "Start PostgreSQL on the second server"
     uuid = bench.api("POST", "databases/postgresql", 201, data)["uuid"]
     route = f"databases/{uuid}"
+    if config:
+        bench.api("POST", route + "/envs", 201, dict(key="PRSS_VALUE", value=config))
+        bench.api("POST", route + "/storages", 201, dict(type="file", mount_path="/probe.txt", content=config))
     bench.api("POST", route + "/start", 200, {})
     db = _remote_container(bench, uuid)
     wait(lambda: _inside("inspect", "-f", "{{.State.Health.Status}}", db) == "healthy", "healthy PostgreSQL", 30)
@@ -777,7 +783,7 @@ def _files_label(files):
     return "present [" + (", ".join(sorted(files)) or "empty") + "]"
 
 
-def _database_copy(bench, route, target, kind):
+def _database_copy(bench, route, target, kind, create_copy=None):
     engine = docker if target == bench.server else _inside
     mount = "/data" if kind == "redis" else "/var/lib/postgresql/data"
     required = {"dump.rdb"} if kind == "redis" else {"PG_VERSION", "global/pg_control"}
@@ -788,8 +794,11 @@ def _database_copy(bench, route, target, kind):
           f"Source {mount} lacks the saved files. Source volume {_files_label(saved)}. Clone not requested")
     started = _inside("inspect", "-f", "{{.State.StartedAt}}", source)
     bench.step = "Clone the database and locate its volume on both servers before the first start"
-    data = dict(destination_uuid=_destination(bench, target), name=name(), clone_volumes=True)
-    copy = "databases/" + bench.api("POST", route + "/clone", 201, data)["uuid"]
+    if create_copy:
+        copy = create_copy()
+    else:
+        data = dict(destination_uuid=_destination(bench, target), name=name(), clone_volumes=True)
+        copy = "databases/" + bench.api("POST", route + "/clone", 201, data)["uuid"]
     [storage] = _mounted(bench, copy, mount)
     volume = storage["name"]
     check(volume != original["name"], "The clone and source have the same managed volume name")
@@ -849,7 +858,7 @@ def _redis(engine, container, *args):
         raise CheckFailed("The Redis query failed") from None
 
 
-def _clone_redis(bench, remote, target):
+def _clone_redis(bench, remote, target, page=None, environment=False):
     bench.step = "Start Redis on the second server"
     data = _where(bench, remote) | {"image": REDIS}
     uuid = bench.api("POST", "databases/redis", 201, data)["uuid"]
@@ -863,7 +872,11 @@ def _clone_redis(bench, remote, target):
     wait(lambda: _inside("inspect", "-f", "{{.State.Health.Status}}", uuid) == "healthy", "healthy Redis", 35)
     check(_redis(_inside, uuid, "SET", "probe", marker) == "OK" and _redis(_inside, uuid, "SAVE") == "OK"
           and _redis(_inside, uuid, "GET", "probe") == marker, "Redis did not persist the source key")
-    clone, placed, details = _database_copy(bench, route, target, "redis")
+
+    def dashboard():
+        return _dashboard_clone(bench, page, data, uuid, environment)
+
+    clone, placed, details = _database_copy(bench, route, target, "redis", dashboard if page else None)
     engine = docker if target == bench.server else _inside
     bench.step = "Read the key from the clone before changing it"
     try:
@@ -1081,6 +1094,469 @@ def test_PRSS_35(bench, remote):
         check(_deployment_state(bench, second_busy) == "cancelled-by-user", "The cancelled build restarted")
         _one(docker, local)
         _one(_inside, other)
+
+
+def _on_server(bench, server, uuid):
+    return any(row["uuid"] == uuid for row in bench.api("GET", f"servers/{server}/resources"))
+
+
+def _dashboard_clone(bench, page, data, source, environment):
+    project, env = data["project_uuid"], data["environment_uuid"]
+    base = f"/project/{project}/environment/{env}"
+    visit(bench, page, base + ("/clone" if environment else f"/database/{source}/resource-operations"))
+    bench.step = "Select Clone volume data before choosing the destination"
+    shown(page.get_by_role("checkbox", name="Clone volume data"), "the volume checkbox").check()
+    settle(page)
+    if environment:
+        bench.step = "Choose localhost for the new environment"
+        label, action = name(), "Clone to environment"
+        shown(page.get_by_label("New name", exact=True), "the environment name input").fill(label)
+        choices = page.locator("button.clone-destinations-table-grid").filter(has_text="localhost")
+        shown(choices, "the localhost destination").click()
+    else:
+        bench.step = "Choose localhost and its Docker destination for the database"
+        action = "Clone resource"
+        options = page.get_by_role("option").filter(visible=True)
+        page.locator("#clone-resource-server-trigger").click()
+        shown(options.filter(has_text="localhost"), "the localhost server").click()
+        page.locator("#clone-resource-destination-trigger").click()
+        shown(options, "the localhost Docker destination").click()
+    settle(page)
+    bench.step = "Confirm the temporary stop and volume copy"
+    shown(_button(page, action), action).click()
+    dialog = shown(_visible_dialog(page), "the volume copy confirmation")
+    if _button(dialog, "Continue").first.is_visible():
+        _button(dialog, "Continue").click()
+    shown(_button(dialog, action), "the final clone action").click()
+    bench.step = "Identify the new database by environment and server"
+    if environment:
+        row = wait(lambda: _named(bench.api("GET", f"projects/{project}/environments"), label),
+                   "the cloned environment", 30)
+        env = row["uuid"]
+
+    def copies():
+        rows = bench.api("GET", f"projects/{project}/{env}")["databases"]
+        return [row["uuid"] for row in rows if row["uuid"] != source]
+
+    ids = wait(copies, "a new database in the selected environment", 30)
+    check(len(ids) == 1 and _on_server(bench, bench.server, ids[0]),
+          "The dashboard did not assign one new database to localhost")
+    return "databases/" + ids[0]
+
+
+def test_PRSS_39(bench, remote, page):
+    """Clone Redis to localhost in the dashboard and check the saved key and both Docker hosts."""
+    _clone_redis(bench, remote, bench.server, page)
+
+
+def test_PRSS_40(bench, remote, page):
+    """Clone an environment to localhost in the dashboard and read its saved Redis key."""
+    _clone_redis(bench, remote, bench.server, page, environment=True)
+
+
+def _local_clone(bench, route, volumes=False):
+    data = dict(destination_uuid=_destination(bench, bench.server), name=name(), clone_volumes=volumes)
+    bench.step = "Create a clone on localhost"
+    uuid = bench.api("POST", route + "/clone", 201, data)["uuid"]
+    check(uuid != _uuid(route), "The clone API returned the original UUID")
+    return route.split("/")[0] + "/" + uuid
+
+
+def _read_file(engine, container, path):
+    return engine("exec", container, "sh", "-c", 'cat "$1" 2>/dev/null || true', "sh", path)
+
+
+def _volume_service(bench, remote):
+    marker = name()
+    route, uuid = _service(bench, _where(bench, remote), f"""services:
+  web:
+    image: {NGINX}
+    environment:
+      PRSS_VALUE: {marker}
+    volumes:
+      - state:/probe
+      - type: bind
+        source: ./probe.txt
+        target: /probe.txt
+        content: '{marker}'
+volumes:
+  state: {{}}
+""")
+    source = _remote_container(bench, "web-" + uuid)
+    _inside("exec", source, "sh", "-ec", 'echo "$1" > /probe/value', "sh", marker)
+    _check_service_data(_inside, source, marker)
+    _status(bench, route, "running", 55)
+    return route, marker
+
+
+def _check_service_data(engine, container, marker):
+    check(_read_file(engine, container, "/probe/value") == marker, "The service volume lost its marker")
+    _check_config(engine, container, marker)
+
+
+def _local_service(bench, route):
+    bench.api("POST", route + "/start", 200, {})
+    return running(bench, "web-" + _uuid(route))["Id"]
+
+
+def test_PRSS_41(bench, remote):
+    """Clone a service to localhost and verify its volume, mounted file and independent writes."""
+    route, marker = _volume_service(bench, remote)
+    copy = _local_clone(bench, route, volumes=True)
+    [storage] = _mounted(bench, copy, "/probe")
+    volume = storage["name"]
+    bench.step = "Find the service marker on localhost before starting the clone"
+    wait(lambda: "value" in (_volume_files(docker, volume, "service") or set()),
+         "the copied service file on localhost", 55)
+    check(_volume_files(_inside, volume, "service") is None, "A clone volume also appeared on the source")
+    clone = _local_service(bench, copy)
+    _check_service_data(docker, clone, marker)
+    docker("exec", clone, "sh", "-ec", "echo changed > /probe/value")
+    source = _remote_container(bench, "web-" + _uuid(route))
+    _check_service_data(_inside, source, marker)
+
+
+def test_PRSS_42(bench, remote):
+    """Clone an application file mount across servers and edit only the localhost copy."""
+    route = _app(bench, _where(bench, remote))
+    marker, changed = name(), name()
+    _mount(bench, _uuid(route), "/probe.txt", content=marker)
+    _deployment(bench, route)
+    source = _one(_inside, route)
+    check(_read_file(_inside, source, "/probe.txt") == marker, "The original file mount was not ready")
+    copy = _local_clone(bench, route)
+    _deployment(bench, copy)
+    check(_read_file(docker, _one(docker, copy), "/probe.txt") == marker, "The clone lost its file content")
+    files = bench.api("GET", copy + "/storages")["file_storages"]
+    mounts = [row for row in files if row["mount_path"] == "/probe.txt"]
+    check(len(mounts) == 1, "The clone has no unique editable file mount")
+    _update(bench, _uuid(copy), mounts[0]["uuid"], content=changed)
+    _deployment(bench, copy)
+    check(_read_file(docker, _one(docker, copy), "/probe.txt") == changed, "The cloned mount ignored the edit")
+    check(_read_file(_inside, source, "/probe.txt") == marker, "The clone edit changed the original file")
+
+
+def test_PRSS_43(bench, remote):
+    """Clone Redis configuration and a managed file to localhost without copying any volume data."""
+    marker = name()
+    data = _where(bench, remote) | dict(image=REDIS, redis_conf=encoded("tcp-keepalive 77\n"))
+    uuid = bench.api("POST", "databases/redis", 201, data)["uuid"]
+    route = "databases/" + uuid
+    bench.api("POST", route + "/storages", 201, dict(type="file", mount_path="/probe.txt", content=marker))
+    bench.api("POST", route + "/start", 200, {})
+    _remote_container(bench, uuid)
+    wait(lambda: _inside("inspect", "-f", "{{.State.Health.Status}}", uuid) == "healthy", "healthy Redis", 35)
+
+    def verify(engine, container):
+        config = _redis(engine, container, "CONFIG", "GET", "tcp-keepalive").splitlines()
+        mounted = _read_file(engine, container, "/probe.txt") == marker
+        custom = config == ["tcp-keepalive", "77"]
+        check(mounted and custom, f"Redis managed file correct={mounted}, custom configuration active={custom}")
+
+    bench.step = "Read the original file and active Redis setting"
+    verify(_inside, uuid)
+    copy = _local_clone(bench, route)
+    bench.api("POST", copy + "/start", 200, {})
+    clone = _mv_db_ready(bench, copy, "redis")
+    bench.step = "Read the file and active Redis setting on localhost"
+    verify(docker, clone)
+
+
+@contextmanager
+def _watched_app(bench, remote):
+    # Prove the team's webhook reaches this job before testing a missing failure notification.
+    path = webhook(bench, "deployment_success")
+    try:
+        app, marker = _volume_app(bench, remote, _inside)
+        one(bench, path, "deployment_success", seconds=35, application_uuid=_uuid(app))
+        title = _status(bench, app, "running", 25)["name"]
+        [volume] = _mounted(bench, app, "/bench-data")
+        yield app, marker, volume["name"], path, title
+    finally:
+        step = bench.step
+        channel(bench, "webhook", webhook_enabled=False)
+        bench.step = step
+
+
+def _copy_notice(path, title):
+    return any(title in row.get("message", "") and
+               any(word in row["message"].lower() for word in ("clone", "volume", "migrat"))
+               for row in messages(path, "general", success=False))
+
+
+@contextmanager
+def _blocked_archive(bench, volume):
+    # The worker must chmod the parent, then mkdir the volume-specific staging directory.
+    # A regular file there fails mkdir. No volume data or Docker configuration is changed.
+    bench.step = "Block only this volume's temporary archive on the second server"
+    base = "/data/coolify/clone"
+    check(volume and "/" not in volume and volume not in (".", ".."), "Unexpected staging directory name")
+    path = base + "/" + volume
+    docker("exec", BOX, "mkdir", "-p", base)
+    docker("exec", BOX, "sh", "-ec", 'set -C; : > "$1"', "sh", path)
+    try:
+        before = docker("exec", BOX, "stat", "-c", "%z", base)
+        yield lambda: docker("exec", BOX, "stat", "-c", "%z", base) != before
+    finally:
+        docker("exec", BOX, "rm", "-f", "--", path)
+
+
+def _source_marker(volume, marker):
+    root = _inside("volume", "inspect", "-f", "{{.Mountpoint}}", volume)
+    return _read_file(docker, BOX, root + "/value") == marker
+
+
+def _failed_transfer(bench, remote, request, migrate):
+    with _watched_app(bench, remote) as (app, marker, volume, path, title):
+        with _blocked_archive(bench, volume) as attempted:
+            if migrate:
+                _request_migration(bench, app)
+                target = volume
+            else:
+                copy = _local_clone(bench, app, volumes=True)
+                [storage] = _mounted(bench, copy, "/bench-data")
+                target = storage["name"]
+            bench.step = "Verify that the worker reached the blocked archive"
+            wait(attempted, "an archive staging attempt on the source", 30)
+            bench.step = "Check for a team notification about this failed copy"
+            try:
+                wait(lambda: _copy_notice(path, title), "a copy error naming this application", 55)
+            except CheckFailed:
+                pass  # Include both servers' final state in the failure.
+            notified = _copy_notice(path, title)
+            if notified and not migrate:
+                wait(lambda: _app_ids(_inside, app), "automatic restart of the source after failure", 35)
+            original = _on_server(bench, remote, _uuid(app)) and not _on_server(bench, bench.server, _uuid(app))
+            intact = _source_marker(volume, marker)
+            running_source = bool(_app_ids(_inside, app))
+            empty = _volume_files(docker, target, "app") is None
+            if not migrate:
+                check(not _app_ids(docker, copy, stopped=True), "The failed clone started on localhost")
+            details = (f"Source assigned={original}, data intact={intact}, running={running_source}. "
+                       f"Target volume absent={empty}. Copy error webhook within 55s={notified}.")
+        _report(request, details)
+        check(notified and original and intact and empty and (migrate or running_source), details)
+
+
+def test_PRSS_44(bench, remote, request):
+    """Report a failed application volume clone and restore the running source with its data."""
+    _failed_transfer(bench, remote, request, migrate=False)
+
+
+def _request_migration(bench, route, collision=False):
+    bench.step = "Move the existing UUID to localhost with its persistent data"
+    destination = _destination(bench, bench.server)
+    payload = dict(destination_uuid=destination, migrate_volumes=True)
+    response = bench.http.post(route + "/migrate", json=payload, timeout=60)
+    if collision and response.status_code in (400, 409, 422):
+        message = response.json().get("message", "").lower()
+        check("volume" in message and any(word in message for word in ("exist", "conflict", "used")),
+              "The migration was refused without a volume conflict message")
+        return False
+    check(response.status_code == 200, f"POST /migrate returned HTTP {response.status_code}")
+    result = response.json()
+    check(result.get("uuid") == _uuid(route) and result.get("destination_uuid") == destination,
+          "The migration response has the wrong resource or destination")
+    check(result.get("async") and result.get("volume_jobs") == 1, "The move did not queue one volume transfer")
+    return True
+
+
+def _old_file(path):
+    return docker("exec", BOX, "sh", "-c", 'if test -f "$1"; then echo yes; fi', "sh", path) == "yes"
+
+
+def _old_state(route, volume, file):
+    uuid = _uuid(route)
+    pattern = {"applications": uuid + "-.*", "services": "web-" + uuid, "databases": uuid}[route.split("/")[0]]
+    base = "/data/coolify/" + route
+
+    def state(pattern):
+        return _inside("ps", "-a", "--filter", "name=^/" + pattern + "$", "--format", "{{.State}}") or "absent"
+
+    result = dict(container=state(pattern), volume=volume in _inside("volume", "ls", "-q").splitlines(),
+                  compose=any(_old_file(base + "/docker-compose." + ext) for ext in ("yml", "yaml")),
+                  env=_old_file(base + "/.env"), mounted_file=_old_file(file))
+    if route.startswith("databases/"):
+        result.update(proxy=state(uuid + "-proxy"), proxy_config=_old_file(base + "/proxy/nginx.conf"))
+    return result
+
+
+def _report(request, message):
+    # Passing cases also report old-server state. Only fixed labels, states and booleans are public.
+    with request.config.pluginmanager.getplugin("capturemanager").global_and_fixture_disabled():
+        print(request.node.name.replace("test_", "").replace("_", "-") + " | " + message)
+
+
+def _migrate(bench, remote, request, route, source, mount):
+    [storage] = _mounted(bench, route, mount)
+    volume = storage["name"]
+    file = _inside("inspect", "-f", '{{range .Mounts}}{{if eq .Destination "/probe.txt"}}{{.Source}}{{end}}{{end}}',
+                   source)
+    check(file.startswith("/"), "The source has no bind mount for /probe.txt")
+    before = _old_state(route, volume, file)
+    check(before["volume"] and before["mounted_file"] and before["container"] == "running",
+          "The migration source is incomplete")
+    check(volume not in docker("volume", "ls", "-q").splitlines(), "Destination volume already present")
+    _request_migration(bench, route)
+    bench.step = "Wait for the move to finish before redeployment"
+    uuid = _uuid(route)
+    try:
+        wait(lambda: _on_server(bench, bench.server, uuid) and not _on_server(bench, remote, uuid),
+             "the same UUID only on localhost", 60)
+    finally:
+        after = _old_state(route, volume, file)
+        _report(request, f"Original host before {before}, after {after}")
+    check(volume in docker("volume", "ls", "-q").splitlines(),
+          "The destination changed before the target volume arrived")
+    return after
+
+
+def _check_old_host(after):
+    check("running" not in after["container"] and after.get("proxy") != "running",
+          f"A workload or its public proxy still runs on the old host. Old host {after}")
+
+
+def _check_config(engine, container, marker):
+    check(_read_file(engine, container, "/probe.txt") == marker, "The managed file lost its content")
+    check(engine("exec", container, "sh", "-c", 'printf %s "$PRSS_VALUE"') == marker,
+          "The runtime variable lost its value")
+
+
+def test_PRSS_45(bench, remote, request):
+    """Migrate an application with a named volume, a file mount and a runtime variable."""
+    app = _app(bench, _where(bench, remote))
+    marker = name()
+    _storage(bench, app, "/bench-data")
+    _mount(bench, _uuid(app), "/probe.txt", content=marker)
+    bench.api("POST", app + "/envs", 201, dict(key="PRSS_VALUE", value=marker, is_runtime=True, is_buildtime=False))
+    _deployment(bench, app)
+    source = _one(_inside, app)
+    _check_config(_inside, source, marker)
+    _inside("exec", source, "sh", "-ec", 'echo "$1" > /bench-data/value', "sh", marker)
+    check(_read_file(_inside, source, "/bench-data/value") == marker, "The original volume was not ready")
+    after = _migrate(bench, remote, request, app, source, "/bench-data")
+    _deployment(bench, app)
+    target = _one(docker, app)
+    bench.step = "Read the migrated volume, file and variable inside the replacement application"
+    check(_read_file(docker, target, "/bench-data/value") == marker, "The migrated app lost its volume data")
+    _check_config(docker, target, marker)
+    _check_old_host(after)
+
+
+def _postgres_public(engine, port):
+    try:
+        result = engine("run", "--rm", "--network", "host", "--entrypoint", "pg_isready",
+                        POSTGRES, "-h", "127.0.0.1", "-p", str(port))
+        return "accepting connections" in result
+    except subprocess.CalledProcessError:
+        return False
+
+
+def test_PRSS_46(bench, remote, request):
+    """Migrate PostgreSQL with data, file, variable, backup schedule and a public proxy."""
+    port, config = 18446, name()
+    route, db, marker = _second_postgres(bench, remote, config=config, is_public=True, public_port=port)
+    uuid = _uuid(route)
+    _check_config(_inside, db, config)
+    wait(lambda: _inside("ps", "-q", "--filter", f"name=^/{uuid}-proxy$", "--filter", f"publish={port}"),
+         "a public PostgreSQL proxy on the source", 35)
+    wait(lambda: _postgres_public(_inside, port), "PostgreSQL at the original host port", 15)
+    _status(bench, route, "running", 55)
+    schedule = _schedule(bench, route, backup_now=False, enabled=True, frequency="0 0 1 1 *")
+    after = _migrate(bench, remote, request, route, db, "/var/lib/postgresql/data")
+    bench.api("POST", route + "/start", 200, {})
+    target = _mv_db_ready(bench, route, "postgresql")
+    bench.step = "Read the migrated PostgreSQL row and configuration on localhost"
+    check(_query(target, "postgresql", "SELECT value FROM probe_data") == marker, "The migrated row changed")
+    _check_config(docker, target, config)
+    row = _status(bench, route, "running", 55)
+    check(row["is_public"] and int(row["public_port"]) == port, "The migrated public port setting changed")
+    bench.step = "Run the existing backup schedule and locate its new archive"
+    schedules = bench.api("GET", route + "/backups")
+    check(any(item["uuid"] == schedule.split("/")[-1] and item["enabled"] for item in schedules),
+          "The backup schedule disappeared or was disabled during the move")
+    bench.api("PATCH", schedule, 200, {"backup_now": True})
+    [execution] = _successful(bench, schedule)
+    archive = _path(execution, "databases")
+    check(_file_exists(archive) and not _old_file(archive), "The old schedule did not write only to localhost")
+    _db_proxy(bench, uuid, port)
+    wait(lambda: _postgres_public(docker, port), "PostgreSQL at the migrated host port", 15)
+    _check_old_host(after)
+
+
+def test_PRSS_47(bench, remote, request):
+    """Migrate a Compose service and verify its volume, bind mount and environment on localhost."""
+    route, marker = _volume_service(bench, remote)
+    after = _migrate(bench, remote, request, route, "web-" + _uuid(route), "/probe")
+    target = _local_service(bench, route)
+    bench.step = "Check the migrated service data and configuration"
+    _check_service_data(docker, target, marker)
+    _check_old_host(after)
+
+
+def _seed_collision(bench, volume):
+    # For clones, Coolify generates the volume name. Seed it after creation of the API
+    # record while the source stops. Only count a collision if our fixture got there first.
+    bench.step = "Reserve the destination name with two files before extraction"
+    owner = name()
+    check(volume not in docker("volume", "ls", "-q").splitlines(), "Could not stage a collision before the copy")
+    docker("volume", "create", "--label", "bench=" + owner, volume)
+    check(docker("volume", "inspect", "-f", '{{index .Labels "bench"}}', volume) == owner,
+          "The worker created the destination before the collision fixture")
+    root = docker("volume", "inspect", "-f", "{{.Mountpoint}}", volume)
+    check(root.startswith("/var/lib/docker/volumes/") and root.endswith("/_data"), "Unexpected target mountpoint")
+    _host_output("sh", "-ec", 'set -C; echo "$2" > "$1/only-local"; echo "$2" > "$1/value"', "sh", root, owner)
+    check(all(_host_output("cat", root + "/" + key).decode().strip() == owner for key in ("value", "only-local")),
+          "The worker reached the volume before setup could prove the collision")
+    return root, owner
+
+
+def _collision(bench, remote, request, migrate):
+    with _watched_app(bench, remote) as (app, marker, volume, path, title):
+        before = _one(_inside, app)
+        if not migrate:
+            copy = _local_clone(bench, app, volumes=True)
+            [storage] = _mounted(bench, copy, "/bench-data")
+            volume = storage["name"]
+        root, owner = _seed_collision(bench, volume)
+        refused = migrate and not _request_migration(bench, app, collision=True)
+        bench.step = "Check whether Coolify refused, reported or wrote over the existing files"
+
+        try:
+            wait(lambda: refused or _copy_notice(path, title), "a volume conflict report", 55)
+        except CheckFailed:
+            pass  # Check the final files even when no error reached the team.
+
+        def value(key):
+            file = root + "/" + key
+            return _host_output("cat", file).decode().strip() if _file_exists(file) else None
+
+        current = value("value")
+        retained = value("only-local") == owner
+        notified = _copy_notice(path, title)
+        moved = _on_server(bench, bench.server, _uuid(app))
+        restarted = any(container != before for container in _app_ids(_inside, app))
+        status = "source" if current == marker else "original" if current == owner else "missing or changed"
+        evidence = (f"Conflict refused={refused}, copy error webhook within 55s={notified}, "
+                    f"source reassigned={moved}, restarted={restarted}. "
+                    f"Destination value={status}, destination-only file retained={retained}.")
+        _report(request, evidence)
+        check((refused or notified) and not moved and current == owner and retained, evidence)
+
+
+def test_PRSS_48(bench, remote, request):
+    """Report a migration volume name conflict and protect the existing files on localhost."""
+    _collision(bench, remote, request, migrate=True)
+
+
+def test_PRSS_49(bench, remote, request):
+    """Report a failed migration and keep the original assignment and volume data."""
+    _failed_transfer(bench, remote, request, migrate=True)
+
+
+def test_PRSS_50(bench, remote, request):
+    """Report an application clone volume name conflict and protect the existing files on localhost."""
+    _collision(bench, remote, request, migrate=False)
 
 
 # The deletion cases must follow the cases that need the original server.
