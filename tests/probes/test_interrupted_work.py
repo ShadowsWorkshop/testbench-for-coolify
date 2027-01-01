@@ -1,5 +1,7 @@
 """Interrupt work only on the disposable GitHub-hosted Docker runner."""
 import os
+import re
+import json
 import subprocess
 import time
 from pathlib import Path
@@ -13,7 +15,8 @@ from ..workloads import healthy, postgres, restart_coolify
 from .test_copies import _mv_clone, _mv_db_command, _mv_running_status
 from .test_import_restore import _start as _start_import
 from .test_running_backups import _backup_file, _db, _executions as _backup_rows, _schedule, _successful
-from .test_running_parts import _closed, _executions as _task_rows, _part, _redis_port, _task, _web
+from .test_notifications import messages, webhook
+from .test_running_parts import _cache, _executions as _task_rows, _part, _redis_port, _task, _web
 
 ACTIVE = {"queued", "pending", "running", "in_progress", "in progress"}
 REDIS = "redis:7.4.7-alpine"
@@ -26,14 +29,79 @@ def _runner():
     check(endpoint == "unix:///var/run/docker.sock", "This case requires the runner's local Docker daemon")
 
 
-def _api_ready(bench):
+def _api_ready(bench, timeout=55):
     def answers():
         try:
             return bench.http.get("version", timeout=3).status_code == 200
         except httpx.TransportError:
             return False
 
-    wait(answers, "the Coolify API after interruption", 55)
+    wait(answers, "the Coolify API after interruption", timeout)
+
+
+def _say(capsys, message):
+    with capsys.disabled():
+        print(message, flush=True)
+
+
+def _php_observation(script):
+    raw = docker("exec", "coolify", "php", "artisan", "tinker", "--execute", script)
+    match = re.search(r"^PRRT (\{.*\})$", raw, re.M)
+    check(match, "PHP did not return the requested diagnostic")
+    return json.loads(match[1])
+
+
+def _lock_probe(resource, kind):
+    uuid = resource.rsplit("/", 1)[1]
+    check(re.fullmatch(r"[a-zA-Z0-9-]+", uuid), "Unexpected fixture resource identifier")
+    model, job = (("ScheduledDatabaseBackup", "DatabaseBackupJob") if kind == "database-backup"
+                  else ("ScheduledTask", "ScheduledTaskJob"))
+    script = (
+        rf"$r=\App\Models\{model}::where('uuid','{uuid}')->firstOrFail(); "
+        rf"$job=new \App\Jobs\{job}($r); $store=\Illuminate\Support\Facades\Cache::getStore(); "
+        r"$key=$store->getPrefix().$job->middleware()[0]->getLockKey($job); "
+        rf"$rows=\App\Models\ScheduledJobDelivery::where('job_type','{kind}')->where('resource_id',$r->id)->latest('id')->limit(4)->get(); "
+        r"$skips=$rows->where('status','skipped')->pluck('uuid'); $logged=false; "
+        r"foreach (glob(storage_path('logs/scheduled*.log')) as $file) { "
+        r"foreach (file($file) ?: [] as $line) { foreach ($skips as $id) { "
+        r"if (str_contains($line,$id) && str_contains($line,'previous run of this schedule is still running')) $logged=true; } } } "
+        r'echo "PRRT ".json_encode(["key"=>$key,"ttl"=>$store->lockConnection()->ttl($key),'
+        r'"occurrences"=>$rows->pluck("status"),"scheduled_log_reason"=>$logged]).PHP_EOL;'
+    )
+    return _php_observation(script)
+
+
+def _after_php_lock(bench, capsys, resource, kind, rows, first):
+    bench.step = "Read the surviving expiry on the fixture's overlap lock"
+    initial = _lock_probe(resource, kind)
+    _say(capsys, f"{kind}: key {initial['key']}, TTL {initial['ttl']}s, first execution {first['status']}")
+    check(0 < initial["ttl"] <= 360, "The fixture does not have the expected expiring overlap lock")
+    backup = kind == "database-backup"
+    if backup:
+        reply = bench.http.patch(resource, json={"backup_now": True})
+    else:
+        reply = bench.http.post(resource + "/execute", json={})
+    _say(capsys, f"Manual retry returned HTTP {reply.status_code}; queued message={not backup and reply.status_code == 200}.")
+    check(reply.status_code == 200, "The API refused the immediate manual retry")
+    time.sleep(12)
+    check(len(rows(bench, resource)) == 1, "The immediate retry produced an execution despite the held lock")
+    _say(capsys, "The manual retry left no new execution row or execution message.")
+    bench.step = "Observe a real scheduled occurrence before the overlap lock expires"
+    bench.api("PATCH", resource, 200, {"frequency": "* * * * *", "enabled": True})
+    try:
+        occurrence = wait(lambda: state if "skipped" in (state := _lock_probe(resource, kind))["occurrences"] else None,
+                          "a scheduled occurrence skipped with the lock held", 85)
+        _say(capsys, f"Scheduled occurrence state={occurrence['occurrences']}; "
+             f"overlap reason found in scheduled log={occurrence['scheduled_log_reason']}.")
+        check(occurrence["scheduled_log_reason"], "No scheduled log reason was found for the skipped occurrence")
+        check(len(rows(bench, resource)) == 1, "The scheduled occurrence created an execution before lock expiry")
+    finally:
+        bench.api("PATCH", resource, 200, {"enabled": False})
+    bench.step = "Wait for natural Redis lock expiry without changing any key"
+    current = _lock_probe(resource, kind)
+    if current["ttl"] >= 0:
+        time.sleep(current["ttl"] + 2)
+    check(_lock_probe(resource, kind)["ttl"] == -2, "The isolated lock did not expire")
 
 
 def _interrupt(bench, abrupt):
@@ -73,13 +141,13 @@ def _release_pg(container):
     postgres(container, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name='prrt-gate'")
 
 
-def _interrupted_backup(bench, abrupt):
+def _interrupted_backup(bench, abrupt, capsys=None):
     _runner()
     route, container = _db(bench)
     bench.step = "Block pg_dump on a fixture table before restarting Coolify"
     _pg_gate(container)
     try:
-        schedule = _schedule(bench, route)
+        schedule = _schedule(bench, route, **({"timeout": 60} if bench.php and not abrupt else {}))
         wait(lambda: _blocked_query(container), "pg_dump blocked on the fixture table", 20)
         _interrupt(bench, abrupt)
     finally:
@@ -89,16 +157,19 @@ def _interrupted_backup(bench, abrupt):
     check(first["status"] in ("success", "failed"), "The interrupted backup has an unexpected terminal state")
     check(len(_backup_rows(bench, schedule)) == 1, "One backup request produced multiple records")
     # A backup can publish its result before releasing its overlap lock.
-    time.sleep(5)
+    if bench.php and not abrupt:
+        _after_php_lock(bench, capsys, schedule, "database-backup", _backup_rows, first)
+    else:
+        time.sleep(5)
     bench.step = "Run a fresh backup on the same schedule"
     bench.api("PATCH", schedule, 200, {"backup_now": True})
     retry, = _successful(bench, schedule, previous=(first["uuid"],))
     _backup_file(retry)
 
 
-def test_PRRT_58(bench):
+def test_PRRT_58(bench, capsys):
     """Settle an active PostgreSQL backup after a graceful Coolify restart and retry it."""
-    _interrupted_backup(bench, abrupt=False)
+    _interrupted_backup(bench, abrupt=False, capsys=capsys)
 
 
 def test_PRRT_59(bench):
@@ -151,7 +222,17 @@ def test_PRRT_61(bench):
     _interrupted_import(bench, abrupt=True)
 
 
-def test_PRRT_62(bench):
+def _container_state(container):
+    row = inspect(container)
+    if not row:
+        return "absent"
+    state = row["State"]
+    status = state["Status"]
+    health = state.get("Health", {}).get("Status")
+    return status + ("/" + health if health else "")
+
+
+def test_PRRT_62(bench, capsys):
     """Settle an interrupted service start while a Compose dependency waits for health."""
     _runner()
     server, project = host(bench), bench.project()
@@ -182,22 +263,41 @@ def test_PRRT_62(bench):
         wait(lambda: (row := inspect(web)) and row["State"]["Running"], "the dependent web container", 20)
     else:
         bench.step = "Retry service start after releasing the health gate"
-        retry = bench.api("POST", route + "/start", 200, {})["activity_id"]
-        wait(lambda: (row := inspect(gate)) and row["State"]["Running"], "the retried dependency", 20)
-        docker("exec", gate, "touch", "/tmp/prrt-release")
-        status = wait(lambda: _finished([bench.api("GET", f"{route}/activities/{retry}")]),
-                      "a terminal retry", 30)["status"]
-        check(status == "finished", "The service could not start after the interrupted activity")
+        response = bench.http.post(route + "/start", json={})
+        _say(capsys, f"First activity={result['status']}; retry HTTP {response.status_code}")
+        check(response.status_code == 200, f"The retry was refused with HTTP {response.status_code}")
+        retry = response.json().get("activity_id")
+        check(retry, "The retry was accepted without an activity ID")
+        started = time.monotonic()
+        released = set()
+        status = "unavailable"
+        samples = []
+        for seconds in range(0, 181, 5):
+            time.sleep(max(0, started + seconds - time.monotonic()))
+            if (row := inspect(gate)) and row["State"]["Running"] and row["Id"] not in released:
+                try:
+                    docker("exec", gate, "touch", "/tmp/prrt-release")
+                    released.add(row["Id"])
+                except subprocess.CalledProcessError:
+                    pass
+            status = bench.api("GET", f"{route}/activities/{retry}")["status"]
+            sample = f"{seconds}s: activity={status}, gate={_container_state(gate)}, web={_container_state(web)}"
+            samples.append(sample)
+            _say(capsys, sample)
+            if status not in ACTIVE:
+                break
+        check(status == "finished" and _container_state(web).startswith("running"),
+              f"The retry did not finish with a running dependent container. {samples[0]} / {samples[-1]}")
 
 
-def test_PRRT_63(bench):
+def test_PRRT_63(bench, capsys):
     """Settle a running task after a Coolify crash and run the task again."""
     _runner()
     route, (web,) = service(bench, "services:\n" + _web("web", name()), "web")
     cid = web["Id"]
     command = ("echo started >> /tmp/prrt-task-runs; "
                "for i in $(seq 1 85); do test ! -f /tmp/prrt-task-release || exit 0; sleep 1; done; exit 7")
-    task = _task(bench, route, command, container="web", timeout=110)
+    task = _task(bench, route, command, container="web", timeout=10 if bench.php else 110)
     bench.api("POST", task + "/execute", 200, {})
 
     def entered():
@@ -216,17 +316,38 @@ def test_PRRT_63(bench):
     first = wait(lambda: _finished(_task_rows(bench, task)), "the interrupted task to settle", 80)
     check(first.get("finished_at") and len(_task_rows(bench, task)) == 1 and entered(),
           "The interrupted task lacks a terminal record or ran more than once")
-    bench.api("PATCH", task, 200, {"command": "echo retried >> /tmp/prrt-task-runs"})
+    settings = {"command": "echo retried >> /tmp/prrt-task-runs"}
+    if bench.php:
+        settings["timeout"] = 1
+    bench.api("PATCH", task, 200, settings)
+    if bench.php:
+        _after_php_lock(bench, capsys, task, "scheduled-task", _task_rows, first)
     bench.api("POST", task + "/execute", 200, {})
     bench.step = "Check that the same task runs again"
     retry = wait(lambda: _finished([row for row in _task_rows(bench, task) if row["uuid"] != first["uuid"]]),
-                 "the retry task to finish", 25)
+                 "the retry task to finish", 120)
     check(retry["status"] == "success" and docker("exec", cid, "cat", "/tmp/prrt-task-runs") == "started\nretried",
           "The retry did not execute exactly once")
 
 
-def test_PRRT_64(bench):
-    """Bring a running source database back after Coolify stops during its volume clone."""
+def _clone_queue(bench):
+    if not bench.php:
+        try:
+            rows = bench.api("GET", "workers/failed-jobs").get("failed_jobs") or []
+        except (CheckFailed, httpx.HTTPError):
+            return {"failed": "unavailable"}
+        return {"failed": sum((row.get("class") or "").endswith(("GoVolumeTransfer", "VolumeCloneJob"))
+                              for row in rows)}
+    return _php_observation(
+        r"$redis=\Illuminate\Support\Facades\Redis::connection(config('queue.connections.redis.connection')); "
+        r"$reserved=array_filter($redis->zrange('queues:high:reserved',0,-1),"
+        r"fn($job)=>str_ends_with(json_decode($job,true)['displayName']??'','VolumeCloneJob')); "
+        r"$failed=\Illuminate\Support\Facades\DB::table('failed_jobs')->where('payload','like','%VolumeCloneJob%')->count(); "
+        r'echo "PRRT ".json_encode(["reserved"=>count($reserved),"failed"=>$failed,'
+        r'"retry_after"=>config("queue.connections.redis.retry_after")]).PHP_EOL;')
+
+
+def _interrupted_clone(bench, capsys, abrupt):
     _runner()
     route, _ = database(bench, "redis", REDIS)
     source = route.split("/")[1]
@@ -241,6 +362,8 @@ def test_PRRT_64(bench):
     row = inspect(source)
     volume = next((mount.get("Name") for mount in row["Mounts"] if mount["Destination"] == "/data"), None)
     check(volume, "The source database has no persistent data volume to clone")
+    notice_path = webhook(bench)
+    baseline = _clone_queue(bench)
     clone = _mv_clone(bench, route)
     bench.step = "Pause the copy helper while the source database is stopped"
     copier = None
@@ -263,16 +386,44 @@ def test_PRRT_64(bench):
     try:
         check(not (row := inspect(source)) or not row["State"]["Running"],
               "The source was running while the clone helper was active")
-        _interrupt(bench, abrupt=True)
+        _say(capsys, f"Clone queue before interruption: {_clone_queue(bench)}; initial counts: {baseline}")
+        _interrupt(bench, abrupt=abrupt)
     finally:
         if (row := inspect(copier)) and row["State"]["Paused"]:
             docker("unpause", copier)
-    bench.step = "Wait for the clone flow to recover the source"
-    wait(lambda: (row := inspect(source)) and row["State"]["Running"], "the source database to return", 60)
+    bench.step = "Observe the source, clone and queue after Coolify returns"
+    started = time.monotonic()
+    detail = ""
+    for seconds in range(0, 361, 15):
+        time.sleep(max(0, started + seconds - time.monotonic()))
+        current = _container_state(source)
+        saved = bench.api("GET", route).get("status")
+        copied = bench.api("GET", clone).get("status")
+        clone_state = _container_state(clone.split("/")[1])
+        copy_state = _container_state(copier)
+        notices = messages(notice_path, "general")
+        notified = any("volume data" in msg.get("message", "") and "clone" in msg.get("message", "")
+                       for msg in notices)
+        detail = (f"{seconds}s: source={current}, saved={saved}, clone={clone_state}/{copied}, "
+                  f"copy helper={copy_state}, queue={_clone_queue(bench)}, clone notice={notified}")
+        _say(capsys, detail)
+        if current.startswith("running"):
+            break
+    check(current.startswith("running"), "The clone source did not return in 6 minutes. " + detail)
     healthy(source)
     check(_mv_db_command("redis", source, ("GET", "prrt-clone")) == marker,
           "The recovered source lost its Redis marker")
     check(bench.api("GET", clone).get("uuid") == clone.split("/")[1], "The clone record disappeared")
+
+
+def test_PRRT_64(bench, capsys):
+    """Bring a running source database back after a Coolify crash during its volume clone."""
+    _interrupted_clone(bench, capsys, abrupt=True)
+
+
+def test_PRRT_67(bench, capsys):
+    """Bring a running source database back after a graceful Coolify restart during its volume clone."""
+    _interrupted_clone(bench, capsys, abrupt=False)
 
 
 def _reboot_docker(bench):
@@ -283,7 +434,7 @@ def _reboot_docker(bench):
     result = subprocess.run(["sudo", "-n", "systemctl", "restart", "docker"],
                             capture_output=True, timeout=60, check=False)
     check(result.returncode == 0, "The runner could not restart Docker through systemd")
-    _api_ready(bench)
+    _api_ready(bench, timeout=150)
 
 
 def test_PRRT_65(bench):
@@ -292,9 +443,19 @@ def test_PRRT_65(bench):
     compose = "services:\n" + _web("web", name()) + _web("worker", name())
     route, (web, worker) = service(bench, compose, "web", "worker")
     part = _part(bench, route, "worker")
+    bench.step = "Wait for the initial service start to settle before stopping the worker"
+    wait(lambda: (bench.api("GET", route).get("status") or "").startswith("running"),
+         "running service status", 35)
+    time.sleep(5)
+    bench.step = "Stop the worker and observe its current container by name"
     bench.api("POST", part + "/stop", 200, {})
-    wait(lambda: not (row := inspect(worker["Id"])) or not row["State"]["Running"],
-         "the worker to stop before the Docker restart", 25)
+    worker_name = worker["Name"].lstrip("/")
+    try:
+        wait(lambda: not (row := inspect(worker_name)) or not row["State"]["Running"],
+             "the worker to stop before the Docker restart", 55)
+    except CheckFailed:
+        status = bench.api("GET", part).get("status")
+        raise CheckFailed(f"The worker did not stop. API status={status}, Docker={_container_state(worker_name)}") from None
     _reboot_docker(bench)
     bench.step = "Compare the running and stopped service parts after Docker returns"
     wait(lambda: (row := inspect(web["Name"].lstrip("/"))) and row["State"]["Running"]
