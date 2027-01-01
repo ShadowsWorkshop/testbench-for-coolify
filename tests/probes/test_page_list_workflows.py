@@ -4,7 +4,10 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, unquote, urlsplit
 from zoneinfo import ZoneInfo
 
-from ..bench import BASE, CheckFailed, check, name, wait
+from ..bench import BASE, CheckFailed, check, docker, name, wait
+from ..deployment import encoded
+from ..running import IMAGE, inspect, running
+from .test_running_services import environment
 from .test_image_reports import quoted, row_id, sql
 from .test_page_action_results import stopped_postgres
 from .test_page_forms import save, settle, shown, variables
@@ -227,3 +230,59 @@ def test_PRFP_81(bench, page):
         finally:
             sql(f"DELETE FROM scheduled_task_executions WHERE scheduled_task_id={owner}")
             bench.api("PATCH", server, 201, {"server_timezone": old_zone})
+
+
+def test_PRFP_82(bench, page):
+    """Keep the Compose default after saving an edit to a different variable."""
+    with project_resources(bench) as (base, _):
+        _, _, project, _, env = base.split("/")
+        compose = (
+            f"services:\n  web:\n    image: {IMAGE}\n"
+            '    environment:\n      FIXTURE_RESULT: "${BENCH_FALLBACK-default text}"\n'
+            '      FIXTURE_OTHER: "${BENCH_OTHER-initial}"\n'
+        )
+        uuid = bench.api("POST", "services", 201, {
+            "name": name(), "project_uuid": project, "environment_uuid": env, "server_uuid": bench.server,
+            "docker_compose_raw": encoded(compose), "instant_deploy": False,
+        })["uuid"]
+        route, path, part = f"services/{uuid}", f"{base}/service/{uuid}", "web-" + uuid
+        try:
+            bench.api("PATCH", route + "/envs", 201, {"key": "BENCH_OTHER", "value": "initial"})
+            opened(page, path + "/environment-variables")
+            bench.step = "Use the Compose default to save the first variable without a value"
+            row = page.locator('button[data-env-name-trigger][title="BENCH_FALLBACK"]').filter(visible=True)
+            shown(row, "the Compose variable").click()
+            button(page, "Use Compose default").click()
+            wait(lambda: variables(bench, route)["BENCH_FALLBACK"]["value"] is None,
+                 "the unset Compose variable in the API", 15)
+            bench.step = "Deploy and check the two values in the first container"
+            bench.api("POST", route + "/start", 200, {})
+            first = running(bench, part)
+            first_env = environment(first)
+            check(first_env.get("FIXTURE_RESULT") == "default text", "The first container did not receive the Compose default")
+            check(first_env.get("FIXTURE_OTHER") == "initial", "The first container did not receive the other variable")
+            bench.step = "Edit only the other variable in Developer view"
+            area = production_editor(page, path)
+            text = wait(lambda: value if "BENCH_OTHER=" in (value := area.input_value()) else None,
+                        "the Compose variables in Developer view", 15)
+            changed, count = re.subn(r"(?m)^BENCH_OTHER=initial$", "BENCH_OTHER=edited", text)
+            check(count == 1, "The other variable was not available to edit")
+            area.fill(changed)
+            save(bench, page)
+            wait(lambda: variables(bench, route)["BENCH_OTHER"]["value"] == "edited",
+                 "the edited variable in the API", 20)
+            wait(lambda: bench.api("GET", route)["status"].startswith("running"), "the running service status", 90)
+            bench.step = "Redeploy and check both values in the replacement container"
+            bench.api("POST", route + "/restart", 200, {})
+            second = environment(running(bench, part, first["Id"]))
+            check(second.get("FIXTURE_OTHER") == "edited", "The replacement container did not receive the edited value")
+            check(second.get("FIXTURE_RESULT") == "default text",
+                  "Editing the other variable replaced the Compose default with " +
+                  ("an empty value." if second.get("FIXTURE_RESULT") == "" else "a different result."))
+        finally:
+            if inspect(part) is not None and bench.api("GET", route)["status"].startswith("running"):
+                bench.api("POST", route + "/stop", 200, {})
+                wait(lambda: inspect(part) is None, "the stopped service container to be removed", 90)
+            bench.api("DELETE", route)
+            bench.api("GET", route, 404)
+            wait(lambda: not docker("ps", "-aq", "--filter", f"name={uuid}"), "service cleanup", 30)
