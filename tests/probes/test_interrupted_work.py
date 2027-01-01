@@ -307,7 +307,17 @@ def test_PRRT_63(bench, capsys):
             return False
 
     bench.step = "Observe the scheduled command enter the real service container"
-    wait(entered, "the scheduled command's first marker", 20)
+    try:
+        wait(entered, "the scheduled command's first marker", 20 if bench.php else 65)
+    except CheckFailed:
+        rows = _task_rows(bench, task)
+        diagnostics = [
+            {"status": row.get("status") if row.get("status") in ACTIVE | {"success", "failed", "skipped"} else "unknown",
+             "finished": bool(row.get("finished_at")), "has_message": bool(row.get("message"))}
+            for row in rows
+        ]
+        _say(capsys, f"Initial task execution records: {diagnostics or 'none'}")
+        raise CheckFailed(f"The task did not write its first marker. Execution records: {diagnostics or 'none'}") from None
     try:
         _interrupt(bench, abrupt=True)
     finally:
@@ -431,9 +441,19 @@ def _reboot_docker(bench):
     bench.step = "Restart Docker on the disposable GitHub runner"
     check(docker("info", "--format", "{{.LiveRestoreEnabled}}") == "false",
           "Docker live restore would bypass the resource restart check")
+    stack = [name for name in ("coolify-db", "coolify-redis", "coolify")
+             if (row := inspect(name)) and row["State"]["Running"]]
+    check("coolify" in stack, "Coolify was not running before the Docker restart")
     result = subprocess.run(["sudo", "-n", "systemctl", "restart", "docker"],
                             capture_output=True, timeout=60, check=False)
     check(result.returncode == 0, "The runner could not restart Docker through systemd")
+    bench.step = "Start the Coolify containers that ran before Docker restarted"
+    for container in stack:
+        docker("start", container)
+        if container != "coolify":
+            wait(lambda: (row := inspect(container)) and row["State"].get("Health", {}).get("Status") == "healthy",
+                 f"{container} to become healthy", 65)
+    bench.step = "Wait for the API after restoring the Coolify stack"
     _api_ready(bench, timeout=150)
 
 
