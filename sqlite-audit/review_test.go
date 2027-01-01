@@ -128,6 +128,19 @@ func review(a *database.Audit, p *source, call *ast.CallExpr, at string) {
 		direct(map[string]string{"paid": "", "strconv.Itoa(serverBatch)": "500"})
 	case "internal/jobs/misc/delete_backups.go", "internal/jobs/backups/moving.go", "internal/backupschedules/destinations.go",
 		"handlers/web/backups/volume_executions.go", "handlers/web/dashboard/backups.go", "handlers/web/s3storages/backups.go":
+		if file == "internal/jobs/backups/moving.go" {
+			// runningDatabaseBackups reads a database name. Restart updates executions.
+			for model, table := range stopping.Tables {
+				if strings.HasPrefix(model, "Standalone") {
+					direct(map[string]string{"table": table})
+				}
+			}
+			direct(map[string]string{"table": "service_databases"})
+			for _, table := range []string{"scheduled_database_backup_executions", "scheduled_volume_backup_executions", "scheduled_task_executions"} {
+				direct(map[string]string{"r.executions": table})
+			}
+			return
+		}
 		for _, k := range []backupstorage.Kind{backupstorage.Database, backupstorage.Volume} {
 			table, name := k.Replicas, "''"
 			if file == "handlers/web/dashboard/backups.go" {
