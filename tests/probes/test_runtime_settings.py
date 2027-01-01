@@ -14,11 +14,13 @@ from ..bench import CheckFailed, check, docker, name, wait
 from ..deployment import DOCKERFILE, create, encoded, queue, set_marker
 from ..running import database, host, inspect, proxy, service, skipped_start
 from ..workloads import healthy
+from .test_caddy import _start_caddy
 from .test_compose_apps import deploy as _compose_deploy, part as _compose_part, register as _compose_register
 from .test_maintenance import _http as _proxy_http
 from .test_mounts import _matches, _mount
 from .test_running_parts import _cache, _closed, _part, _redis_port, _restart, _web
-from .test_static_sites import _git_site, repository
+from .test_static_sites import (_deploy as _deploy_replicas, _git_site, _hosts as _replica_routes,
+                                _replica_app, _terminal, repository)
 
 SECOND = 10 ** 9
 MIB = 1024 ** 2
@@ -669,19 +671,47 @@ def test_PRRT_32(bench):
     check(row and row["State"]["Running"] and row["State"]["StartedAt"] == cache["State"]["StartedAt"],
           "Changing public access restarted the database container")
     bench.step = "Check that the idle Redis connection closes at the new timeout"
+    identity = None
+    stable_since = 0
+
+    def stable_proxy():
+        nonlocal identity, stable_since
+        current = inspect(proxy_name)
+        if not current or not current["State"]["Running"]:
+            identity = None
+            return None
+        seen = current["Id"], current["State"]["StartedAt"]
+        if identity != seen:
+            identity, stable_since = seen, time.monotonic()
+        return seen if time.monotonic() - stable_since >= 2 else None
+
+    outcomes = []
+    for _ in range(2):
+        expected_proxy = wait(stable_proxy, "the same running proxy for 2s", 15)
+        outcome = _redis_idle_timeout(port)
+        if stable_proxy() != expected_proxy:
+            outcome = "proxy restarted during the connection"
+        outcomes.append(outcome)
+    check("closed at the saved timeout" in outcomes, "Idle timeout checks: " + ", ".join(outcomes))
+
+
+def _redis_idle_timeout(port):
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=2) as client:
             client.sendall(b"*1\r\n$4\r\nPING\r\n")
             with client.makefile("rb") as stream:
-                check(stream.readline() == b"+PONG\r\n", "The public proxy did not return PONG")
+                if stream.readline() != b"+PONG\r\n":
+                    return "no PONG"
             started = time.monotonic()
             client.settimeout(12)
-            check(client.recv(1) == b"" and time.monotonic() - started >= 5,
-                  "The public proxy did not hold the idle connection until the saved timeout")
+            if client.recv(1) != b"":
+                return "unexpected data"
+            elapsed = time.monotonic() - started
+            return "closed at the saved timeout" if 5 <= elapsed <= 10 else "closed outside the expected window"
     except TimeoutError:
-        raise CheckFailed("The public proxy did not close the idle connection within 12s") from None
+        return "connection did not close within the read timeout"
     except OSError:
-        raise CheckFailed("The public proxy connection failed while checking the saved timeout") from None
+        return "connection failed"
 
 
 def test_PRRT_33(bench):
@@ -802,3 +832,295 @@ print("both answered")
     except subprocess.CalledProcessError:
         answered = ""
     check(answered == "both answered", "Both IPv4 and IPv6 fixture listeners did not answer HTTP")
+
+
+ROLLING_SERVER = """
+import http.server
+import os
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+
+marker = os.environ["TEST_MARKER"]
+stream_done = threading.Event()
+stream_done.set()
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"partdone" if self.path == "/slow" else marker.encode()
+        if self.path == "/slow":
+            stream_done.clear()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.path == "/slow":
+            try:
+                self.wfile.write(body[:4])
+                self.wfile.flush()
+                deadline = time.monotonic() + 30
+                while not Path("/tmp/prrt-release-response").exists() and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                self.wfile.write(body[4:])
+                self.wfile.flush()
+            finally:
+                stream_done.set()
+        else:
+            self.wfile.write(body)
+
+def stop(signum, frame):
+    trace = Path("/trace")
+    if trace.is_dir():
+        (trace / ("signal-" + marker)).write_text(signal.Signals(signum).name)
+        time.sleep(2)
+        (trace / ("done-" + marker)).write_text("completed")
+    stream_done.wait(14)
+    sys.exit(0)
+
+signal.signal(signal.SIGUSR1, stop)
+signal.signal(signal.SIGTERM, stop)
+http.server.ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+"""
+
+
+def _rolling_app(bench, grace, hostname=None, trace=False):
+    host(bench)
+    source = ("FROM python:3.12.11-alpine3.22\nEXPOSE 8080\nSTOPSIGNAL SIGUSR1\nCMD "
+              + json.dumps(["python", "-c", ROLLING_SERVER]) + "\n")
+    _, app, _, marker = create(bench, dockerfile=source)
+    route = "applications/" + app
+    fields = HTTP_HEALTH | dict(stop_grace_period=grace)
+    if hostname:
+        fields["domains"] = "http://" + hostname
+    _save(bench, route, **fields)
+    if trace:
+        bench.api("POST", route + "/storages", 201,
+                  dict(type="persistent", name="shutdown-trace", mount_path="/trace"))
+    return route, marker, _deploy(bench, route, health_port=8080)
+
+
+def test_PRRT_39(bench):
+    """Deliver the image stop signal and let the old release finish its shutdown during a rollout."""
+    route, marker, old = _rolling_app(bench, grace=7, trace=True)
+    check(old["Config"].get("StopSignal") == "SIGUSR1" and old["Config"].get("StopTimeout") == 7,
+          "The first release did not have the selected stop signal and grace time")
+    set_marker(bench, route.split("/")[1], name())
+    row = _deploy(bench, route, old["Id"], health_port=8080)
+    bench.step = "Read the signal and shutdown completion written by the old container"
+    check(_matches(row, "/trace/signal-" + marker, "SIGUSR1"), "The old release did not receive its image stop signal")
+    check(_matches(row, "/trace/done-" + marker, "completed"), "The old release was stopped before it finished its shutdown")
+
+
+def test_PRRT_40(bench):
+    """Keep an open HTTP response and keep serving new requests during a healthy rolling update."""
+    proxy(bench)
+    hostname = name() + ".127.0.0.1.sslip.io"
+    route, old_marker, old = _rolling_app(bench, grace=18, hostname=hostname)
+    _http(bench, hostname, old_marker)
+    app = route.split("/")[1]
+    new_marker = name()
+    set_marker(bench, app, new_marker)
+    try:
+        with httpx.Client(timeout=12, trust_env=False, headers={"Host": hostname}) as client:
+            bench.step = "Open a response on the old container before the rolling update"
+            with client.stream("GET", "http://127.0.0.1/slow") as reply:
+                chunks = reply.iter_raw(chunk_size=4)
+                check(reply.status_code == 200 and next(chunks, None) == b"part",
+                      "The old release did not begin streaming")
+                job = queue(bench, app)
+                bench.step = "Keep making successful proxy requests until the healthy release answers"
+
+                def new_release():
+                    response = client.get("http://127.0.0.1/", timeout=2)
+                    check(response.status_code == 200 and response.text in (old_marker, new_marker),
+                          "A request was lost or sent to the wrong application during the rollout")
+                    return response.text == new_marker
+
+                wait(new_release, "the healthy replacement through the proxy", 28)
+                bench.step = "Finish the open response on the old release"
+                docker("exec", old["Id"], "touch", "/tmp/prrt-release-response")
+                check(b"".join(chunks) == b"done", "The rollout cut off the open response")
+    except (httpx.TransportError, subprocess.CalledProcessError):
+        raise CheckFailed("The proxy connection or its original container was lost during the rollout") from None
+    _terminal(bench, job, stage="rolling update")
+
+
+def _wait_for_hook(bench, stage):
+    route, _, old = _app(bench)
+    app = route.split("/")[1]
+    command = ("touch /tmp/prrt-hook-entered; "
+               "for attempt in $(seq 1 32); do "
+               "if test -f /tmp/prrt-hook-release; then touch /tmp/prrt-hook-done; exit 0; fi; "
+               "sleep 0.5; done; exit 7")
+    _save(bench, route, **{stage + "_deployment_command": command})
+    job = queue(bench, app)
+    bench.step = f"Wait for the {stage}-deployment command to reach its gate"
+
+    def entered():
+        if stage == "pre":
+            ids = [old["Id"]]
+        else:
+            ids = [cid for cid in docker("ps", "--filter", f"label=coolify.applicationUuid={app}",
+                                        "--format", "{{.ID}}").splitlines() if not old["Id"].startswith(cid)]
+        for cid in ids:
+            try:
+                docker("exec", cid, "test", "-f", "/tmp/prrt-hook-entered")
+                return cid
+            except subprocess.CalledProcessError:
+                continue
+        return None
+
+    cid = wait(entered, "the hook to start", 35)
+    bench.step = f"Verify that the deployment waits for the {stage}-deployment command"
+    try:
+        state = bench.api("GET", "deployments/" + job)["status"]
+        check(state == "in_progress", "The deployment left progress before the waiting hook was released")
+    finally:
+        docker("exec", cid, "touch", "/tmp/prrt-hook-release")
+    _terminal(bench, job, stage=stage + "-deployment hook")
+    if stage == "post":
+        docker("exec", cid, "test", "-f", "/tmp/prrt-hook-done")
+
+
+def test_PRRT_41(bench):
+    """Keep the deployment in progress while the pre-deployment command is waiting."""
+    _wait_for_hook(bench, "pre")
+
+
+def test_PRRT_42(bench):
+    """Keep the deployment in progress until the waiting post-deployment command returns."""
+    _wait_for_hook(bench, "post")
+
+
+def test_PRRT_43(bench):
+    """Apply ulimit, shared memory, capability, device and tmpfs options together."""
+    route, _, old = _app(bench)
+    options = ("--ulimit nofile=1024:2048 --shm-size=48m --cap-add=NET_ADMIN "
+               "--device=/dev/null:/dev/prrt-null:r --tmpfs /run/prrt:rw,size=8388608")
+    _save(bench, route, custom_docker_run_options=options)
+    row = _deploy(bench, route, old["Id"])
+    bench.step = "Inspect the options and read the actual process limit and mount"
+    config = row["HostConfig"]
+    check(config["ShmSize"] == 48 * MIB, "The combined options lost the shared memory size")
+    check(bool({"NET_ADMIN", "CAP_NET_ADMIN"} & set(config["CapAdd"] or [])),
+          "The combined options lost the added capability")
+    check(any(device["PathInContainer"] == "/dev/prrt-null" and device["CgroupPermissions"] == "r"
+              for device in config["Devices"] or []), "The combined options lost the read-only device")
+    code = ("import os,resource,stat; v=os.statvfs('/run/prrt'); "
+            "print(resource.getrlimit(resource.RLIMIT_NOFILE), v.f_blocks*v.f_frsize, "
+            "stat.S_ISCHR(os.stat('/dev/prrt-null').st_mode))")
+    check(docker("exec", row["Id"], "python", "-c", code) == "(1024, 2048) 8388608 True",
+          "The process limit, tmpfs size or device differs from the saved options")
+
+
+def test_PRRT_44(bench):
+    """Serve the domain from every healthy replica after adding one replica."""
+    proxy(bench)
+    hostname = name() + ".127.0.0.1.sslip.io"
+    app = _replica_app(bench, count=2, hostname=hostname, load_balancer_strategy="round_robin")
+    before = _deploy_replicas(bench, app, count=2)
+    _save(bench, "applications/" + app, replicas=3)
+    rows = _deploy_replicas(bench, app, count=3, previous=tuple(row["Id"] for row in before))
+    for row in rows:
+        _healthy(row)
+    _replica_routes(bench, hostname, rows)
+
+
+def test_PRRT_45(bench):
+    """Restart a crashed service container and keep it stopped after a manual stop."""
+    compose = "services:\n" + _web("web", name(), "    restart: unless-stopped\n")
+    route, (old,) = service(bench, compose, "web")
+    part = _part(bench, route, "web")
+    bench.step = "Let the service run long enough for Docker to arm its restart policy"
+    time.sleep(11)
+    bench.step = "Stop the fixture process without requesting a container stop"
+    try:
+        docker("exec", old["Id"], "sh", "-c", "kill -KILL 1")
+    except subprocess.CalledProcessError:
+        pass
+
+    def restarted():
+        row = inspect(old["Id"])
+        return row if row and row["State"]["Running"] and row["RestartCount"] > old["RestartCount"] else None
+
+    row = wait(restarted, "the same container to restart after the crash", 18)
+    bench.step = "Stop the service part through the API"
+    bench.api("POST", part + "/stop", 200, {})
+    wait(lambda: (current := inspect(row["Id"])) and not current["State"]["Running"],
+         "the container to stop on request", 18)
+    time.sleep(4)
+    stopped = inspect(row["Id"])
+    check(stopped and not stopped["State"]["Running"] and stopped["RestartCount"] == row["RestartCount"],
+          "Docker restarted a container after the manual stop")
+
+
+def test_PRRT_46(bench):
+    """Rotate a running service container's logs at the edited size and file count."""
+    compose = "services:\n" + _web("web", name())
+    route, (old,) = service(bench, compose, "web")
+    logging = '    logging:\n      driver: json-file\n      options:\n        max-size: "8k"\n        max-file: "2"\n'
+    _save_compose(bench, route, compose + logging, "max-size")
+    row, = _restart(bench, route, old)
+    conf = row["HostConfig"]["LogConfig"]
+    check(conf["Type"] == "json-file" and {key: conf["Config"].get(key) for key in ("max-size", "max-file")}
+          == {"max-size": "8k", "max-file": "2"}, "Docker did not apply both log limits")
+    bench.step = "Write fixture logs through the running process log stream"
+    docker("exec", row["Id"], "python", "-c",
+           "f=open('/proc/1/fd/1','w'); f.write('prrt-first\\n'+('x'*3000+'\\n')*40+'prrt-last\\n'); f.close()")
+    bench.step = "Check that the latest fixture log remains after rotation"
+    latest = wait(lambda: logs if "prrt-last" in (logs := docker("logs", row["Id"])) else None,
+                  "the final fixture log marker", 10)
+    check("prrt-first" not in latest and len(latest) < 24 * 1024, "Docker kept logs beyond the configured rotation limits")
+
+
+def test_PRRT_47(bench):
+    """Keep quotes, equals signs and dollar signs in edited custom container labels."""
+    route, _, old = _app(bench)
+    key = "com.testbench.prrt.special"
+    value = """value="$PRRT_LITERAL" 'single' = final"""
+    _save(bench, route, is_container_label_readonly_enabled=False, is_container_label_escape_enabled=True)
+    bench.step = "Save escaped labels with literal special characters"
+    bench.api("PATCH", route, 200, {"custom_labels": encoded(f"{key}={value}")})
+    row = _deploy(bench, route, old["Id"])
+    check(row["Config"]["Labels"].get(key) == value, "Docker changed the special characters in the label")
+
+
+def _special_auth(bench, start_proxy):
+    start_proxy(bench)
+    hostname = name() + ".127.0.0.1.sslip.io"
+    route, marker, old = _app(bench, domains="http://" + hostname)
+    _http(bench, hostname, marker)
+    user = "reader@example.test"
+    password = name() + """ :$!'"\\=+#"""
+    bench.step = "Save Basic authentication with special characters"
+    bench.api("PATCH", route, 200, dict(is_http_basic_auth_enabled=True, http_basic_auth_username=user,
+                                      http_basic_auth_password=password))
+    _read(bench, route, dict(is_http_basic_auth_enabled=True, http_basic_auth_username=user))
+    _deploy(bench, route, old["Id"])
+    bench.step = "Verify real proxy requests with valid, missing and changed credentials"
+
+    def accepted():
+        valid = _proxy_http(hostname, auth=(user, password))
+        missing = _proxy_http(hostname)
+        wrong = _proxy_http(hostname, auth=(user, password + "x"))
+        return (valid is not None and valid.status_code == 200 and valid.text == marker
+                and missing is not None and missing.status_code == 401
+                and wrong is not None and wrong.status_code == 401)
+
+    wait(accepted, "the proxy to apply the exact credentials", 20)
+
+
+def test_PRRT_48(bench):
+    """Apply Basic authentication credentials with special characters through Traefik."""
+    route = "servers/" + host(bench) + "/proxy"
+    if (bench.api("GET", route).get("proxy_type") or "").upper() == "CADDY":
+        bench.api("PATCH", route, 200, {"proxy_type": "TRAEFIK"})
+        wait(lambda: (row := inspect("coolify-proxy")) and row["State"]["Running"]
+             and "traefik" in row["Config"]["Image"], "the Traefik proxy", 35)
+    _special_auth(bench, proxy)
+
+
+def test_PRRT_49(bench):
+    """Apply Basic authentication credentials with special characters through Caddy."""
+    _special_auth(bench, _start_caddy)
