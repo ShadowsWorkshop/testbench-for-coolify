@@ -46,6 +46,25 @@ OneTimeSecret Redis (templates/compose/onetimesecret.yaml:17,35–45) omit mount
 for their database parts. The probes keep each original database section and
 exercise the same service-wide Restart as PRTE-01. The Redis probes check data
 saved to disk.
+
+PRTE-09 File Browser creates a user through the running application's API,
+then verifies the login after Coolify Restart. templates/compose/filebrowser.yaml:
+11,14–32 mounts /database.db and omits the database option from its JSON.
+PHP bootstrap/helpers/parsers.php:3394–3419 and Go
+backend/internal/compose/service.go:202–210 use the mount target from Compose.
+The running process may instead open its database below /database.
+
+Other registry findings reviewed without adding a probe:
+Rocket.Chat (rocketchat.yaml:10–14,32–35): stores data in mounted MongoDB; the template does not choose filesystem uploads.
+Kimai (kimai.yaml:10–15,25–39): mounts the database and /opt/kimai/var/data; the parent declaration alone is insufficient.
+Mosquitto (mosquitto.yaml:17–25,27–44): writes its config and password file to a bind mount; it does not enable message persistence.
+Hermes Agent (hermes-agent.yaml:20,33–34): HERMES_HOME is /opt/data and is mounted.
+LimeSurvey (limesurvey.yaml:26–31,50–57,68–78): Redis holds sessions; survey data and uploads have mounts.
+Gramps Web (gramps-web.yaml:15–28,39–56): Redis holds worker jobs, results and rate limits; trees, media and user data have mounts.
+Superset (superset-with-postgresql.yaml:20–54,67–83): metadata is in mounted PostgreSQL; the unmounted SQLite default is for optional examples.
+Wiki.js (wikijs.yaml:19–23,32–45): uses PostgreSQL and mounts its data directory.
+Jitsi (jitsi.yaml:10–45,49–68): the template does not enable a transcript service or set a transcript output path.
+PeerTube (peertube.yaml:18–31,50–69,80–85): app data and databases are mounted; Postfix relays mail, and its unmounted queue would need a separate delivery test.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -54,9 +73,11 @@ import os
 from pathlib import PurePosixPath
 import platform
 import re
+import secrets
 import subprocess
 import time
 
+import httpx
 import pytest
 
 from ..bench import CheckFailed, check, docker, wait
@@ -293,7 +314,7 @@ def test_PRTE_04(bench, capsys):
 
 # Parse bundled YAML as data. The runner's Ruby standard library supplies YAML
 # support without adding a dependency or asking Compose to resolve env files.
-_CATALOG_PARTS = """
+_CATALOG_PARTS = r"""
 require "base64"
 require "json"
 require "yaml"
@@ -310,7 +331,7 @@ JSON.parse(STDIN.read).each do |template, entry|
           mount["target"]
         elsif mount.is_a?(String)
           # Colons in a \${VAR:-default} source do not split the mount.
-          fields = mount.gsub(/\\$\\{[^{}]*\\}/, "VARIABLE").split(":")
+          fields = mount.gsub(/\$\{[^{}]*\}/, "VARIABLE").split(":")
           fields[0].start_with?("/") && fields.length == 1 ? fields[0] : fields[1]
         end
       end
@@ -335,8 +356,12 @@ def _catalog_parts():
         raise CheckFailed("Could not read the bundled catalog on the runner") from None
 
 
+_IMAGE_REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9./_:@-]*")
+_CATALOG_NAME = re.compile(r"[A-Za-z0-9_.-]+")
+
+
 def _registry_config(reference, deadline):
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9./_:@-]*", reference) or time.monotonic() >= deadline:
+    if "://" in reference or not _IMAGE_REFERENCE.fullmatch(reference) or time.monotonic() >= deadline:
         return None
     try:
         reply = subprocess.run(
@@ -382,15 +407,20 @@ def test_PRTE_05(bench, capsys):
         results = dict(zip(refs, pool.map(lambda ref: _registry_config(ref, deadline), refs)))
     arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine(), platform.machine())
     unanswered = set()
+    unanswered_parts = set()
     findings = set()
     for template, part, image, target, mounts in rows:
         volumes = _image_volumes(results[image], target or f"linux/{arch}")
         if volumes is None:
             unanswered.add(image)
+            if _CATALOG_NAME.fullmatch(template) and _CATALOG_NAME.fullmatch(part):
+                reference = (image if "://" not in image and _IMAGE_REFERENCE.fullmatch(image)
+                             else "<unresolved image reference>")
+                unanswered_parts.add((template, part, reference))
             continue
         if (template, part) in {("faraday", "postgresql"), ("langflow", "postgres")}:
             continue  # Confirmed in drafts 262 and 263.
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+", template) or not re.fullmatch(r"[A-Za-z0-9_.-]+", part):
+        if not _CATALOG_NAME.fullmatch(template) or not _CATALOG_NAME.fullmatch(part):
             continue
         for path in volumes:
             if re.fullmatch(r"/[A-Za-z0-9_./ -]+", path) and not any(
@@ -398,6 +428,8 @@ def test_PRTE_05(bench, capsys):
                 findings.add((template, part, path))
     for template, part, path in sorted(findings):
         _say(capsys, f"{template}\t{part}\t{path}")
+    for template, part, reference in sorted(unanswered_parts):
+        _say(capsys, f"No metadata\t{template}\t{part}\t{reference}")
     _say(capsys, f"Images without usable metadata: {len(unanswered)}/{len(refs)}; unreadable templates: {unreadable}")
     check(len(unanswered) < len(refs), "The registry audit received no usable image metadata")
 
@@ -463,3 +495,91 @@ def test_PRTE_07(bench, capsys):
 def test_PRTE_08(bench, capsys):
     """Keep OneTimeSecret's saved Redis data after Coolify Restart."""
     _redis_restart(bench, capsys, "onetimesecret", "SERVICE_PASSWORD_REDIS")
+
+
+
+def _filebrowser_container(container, uuid, previous=None):
+    row = inspect(container)
+    if not row or not row["State"]["Running"] or row["Id"] == previous:
+        return None
+    address = row["NetworkSettings"]["Networks"].get(uuid, {}).get("IPAddress")
+    if not address:
+        return None
+    try:
+        response = httpx.get(f"http://{address}:80/", timeout=2, trust_env=False)
+    except httpx.TransportError:
+        return None
+    return (row, address) if response.status_code in {200, 302, 307} else None
+
+
+def _filebrowser_login(client, username, password):
+    response = client.post("/api/login", json={"username": username, "password": password, "recaptcha": ""})
+    return response.status_code, response.text.strip().strip('"') if response.status_code == 200 else None
+
+
+def _filebrowser_admin(container, client):
+    try:
+        output = docker("logs", "--tail", "100", container, logs=True)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        output = ""
+    generated = re.findall(r"(?im)(?:randomly generated |initial |admin )?password:\s*(\S+)", output)
+    for password in [*reversed(generated), "admin"]:
+        _, token = _filebrowser_login(client, "admin", password)
+        if token:
+            return token
+    raise CheckFailed("Could not sign in with the File Browser bootstrap account")
+
+
+def _filebrowser_db(row):
+    # A running File Browser holds its Bolt database open. Read only the known
+    # candidate paths so no command lines or other open files reach the report.
+    path = _exec(row["Id"], "sh", "-ec",
+                 'for fd in /proc/[0-9]*/fd/*; do target=$(readlink "$fd") || continue; '
+                 'case "$target" in /database.db|/database/*.db) printf "%s" "$target"; exit;; esac; done')
+    candidates = [mount for mount in row["Mounts"] if path and PurePosixPath(path).is_relative_to(mount["Destination"])]
+    mount = max(candidates, key=lambda item: len(item["Destination"]), default={})
+    return path, mount.get("Type", "unknown"), mount.get("Source")
+
+
+def test_PRTE_09(bench, capsys):
+    """Keep a user created in File Browser after Coolify Restart."""
+    route = _create(bench, "filebrowser")
+    uuid = route.split("/")[1]
+    container = "filebrowser-" + uuid
+    bench.step = "Start the unmodified File Browser template"
+    start = bench.api("POST", route + "/start", 200, {})
+    check(_activity(bench, route, start, timeout=70) == "finished", "Coolify did not start File Browser")
+    old, address = wait(lambda: _filebrowser_container(container, uuid), "the original File Browser HTTP listener", 30)
+
+    username = "prte-restart-user"
+    password = secrets.token_urlsafe(20)
+    bench.step = "Create a user inside File Browser and verify the user's login"
+    with httpx.Client(base_url=f"http://{address}:80", trust_env=False, timeout=5) as client:
+        token = _filebrowser_admin(container, client)
+        user = {"username": username, "password": password, "scope": ".", "locale": "en",
+                "viewMode": "list", "commands": [], "perm": {"download": True}}
+        headers = {"X-Auth": token}
+        reply = client.post("/api/users", json={"what": "user", "which": [], "data": user}, headers=headers)
+        if reply.status_code in {400, 422}:
+            reply = client.post("/api/users", json=user, headers=headers)
+        check(reply.status_code in {200, 201, 204}, f"File Browser user creation returned HTTP {reply.status_code}")
+        code, token = _filebrowser_login(client, username, password)
+        check(code == 200 and token, "The new File Browser user could not log in before Restart")
+    old_path, old_type, old_source = _filebrowser_db(old)
+
+    bench.step = "Restart the same service through Coolify"
+    restart = bench.api("POST", route + "/restart", 200, {})
+    check(_activity(bench, route, restart, timeout=65) == "finished", "Coolify did not complete File Browser Restart")
+    new, address = wait(lambda: _filebrowser_container(container, uuid, old["Id"]),
+                        "the replacement File Browser HTTP listener", 35)
+    bench.step = "Check that the new user can still log in"
+    with httpx.Client(base_url=f"http://{address}:80", trust_env=False, timeout=5) as client:
+        code, token = _filebrowser_login(client, username, password)
+        if not token:
+            _filebrowser_admin(container, client)
+    path, mount_type, source = _filebrowser_db(new)
+    same_source = old_source == source if old_source and source else "unknown"
+    detail = (f"login HTTP={code}, previous database={old_path or 'unknown'} ({old_type}), "
+              f"database after restart={path or 'unknown'} ({mount_type}), same mount={same_source}")
+    _say(capsys, detail)
+    check(code == 200 and token, "The user could not log in after Coolify Restart. " + detail)
