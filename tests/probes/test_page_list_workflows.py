@@ -44,9 +44,19 @@ def test_PRFP_76(bench, page):
         wait(lambda: variables(bench, route)["BENCH_EDIT"]["value"] == "after", "the single edited value", 20)
         expected = {**original, target: {**original[target], "value": "after"}}
         actual = env_snapshot(bench, route)
-        changed = sorted({row["key"] for uuid, row in (expected | actual).items()
-                          if expected.get(uuid) != actual.get(uuid)})
-        check(not changed, "The edit changed other rows or fields: " + ", ".join(changed))
+        changed = []
+        for uuid, row in (expected | actual).items():
+            before, after = expected.get(uuid), actual.get(uuid)
+            if before is None:
+                fields = ["row added"]
+            elif after is None:
+                fields = ["row removed"]
+            else:
+                fields = [field for field in before if before[field] != after[field]]
+            if fields:
+                scope = "preview" if row["is_preview"] else "production"
+                changed.append(f"{row['key']} ({scope}): {', '.join(fields)}")
+        check(not changed, "Unexpected changes after the edit. " + ". ".join(sorted(changed)))
 
 
 def test_PRFP_77(bench, page):
@@ -76,9 +86,17 @@ def test_PRFP_77(bench, page):
 def search_variables(page, key):
     search = shown(page.get_by_placeholder("Search environment variables"), "the variable search")
     search.fill(key)
-    shown(page.get_by_text(key, exact=True).filter(visible=True), "the matching variable")
-    matches = page.get_by_text(re.compile(r"^BENCH_[A-Z0-9_]+$")).filter(visible=True)
-    wait(lambda: set(matches.all_text_contents()) == {key}, "the filtered rows to replace the previous list", 15)
+    rows = page.locator("button[data-env-name-trigger]").filter(visible=True)
+
+    def visible_keys():
+        return rows.evaluate_all("(buttons) => buttons.map(button => button.title || button.textContent.trim())")
+
+    try:
+        wait(lambda: set(visible_keys()) == {key}, "only matching variable rows", 15)
+    except CheckFailed:
+        keys = visible_keys()
+        raise CheckFailed(f"Search did not show only the matching variable. Visible rows: {len(keys)}. "
+                          f"Matching rows: {keys.count(key)}. Search text still in field: {search.input_value() == key}.") from None
 
 
 def select_production(page, row):
