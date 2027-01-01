@@ -1,5 +1,11 @@
 """Compare dashboard edits, API edits, validation, clearing and unchanged saves."""
+import json
+import re
+from pathlib import Path
 from subprocess import CalledProcessError, TimeoutExpired
+from urllib.parse import urlsplit
+
+from playwright.sync_api import Error as BrowserError
 
 from ..bench import check, docker, name, wait
 from ..running import host
@@ -7,13 +13,12 @@ from .test_page_forms import field, settle, text, visit
 from .test_page_settings import button, dialog, resource, save_bar, stable
 
 
-def _destination_changes(before, after, path="destination", *, timestamps=False):
+def _destination_changes(before, after, path="destination"):
     if isinstance(before, dict) and isinstance(after, dict):
-        if not timestamps:
-            before, after = stable(before), stable(after)
+        before, after = stable(before), stable(after)
         return [changed for key in sorted(before.keys() | after.keys())
                 for changed in (
-                    _destination_changes(before[key], after[key], f"{path}.{key}", timestamps=timestamps)
+                    _destination_changes(before[key], after[key], f"{path}.{key}")
                     if key in before and key in after else [f"{path}.{key}"]
                 )]
     return [path] if before != after else []
@@ -60,7 +65,6 @@ def _compare(bench, page, path, route, key, label, values, *, parent=None, resto
              networking=False, autosave=False, dashboard_clear_only=False):
     dashboard, api, invalid = values
     problems = []
-    destination_notes = set()
 
     def read():
         row = bench.api("GET", route)
@@ -76,16 +80,8 @@ def _compare(bench, page, path, route, key, label, values, *, parent=None, resto
     def record(before, after, stage, *, edited=True):
         before, after = stable(before), stable(after)
         old_dest, new_dest = before.pop("destination", None), after.pop("destination", None)
-        destination = _destination_changes(old_dest, new_dest)
-        if key == "ports_mappings" and networking:
-            timestamp_changes = set(_destination_changes(old_dest, new_dest, timestamps=True)) - set(destination)
-            destination_notes.update(timestamp_changes)
-            background = {"docker_version", "compose_version", "checked_at", "docker_version_checked_at",
-                          "compose_version_checked_at", "default_redirect_hash"}
-            destination = [path for path in destination if not (
-                path.startswith("destination.server.") and
-                (path.rsplit(".", 1)[-1] in background or path == "destination.server.proxy.status")
-            )]
+        # The nested server projection changes independently of a port-mapping save.
+        destination = [] if key == "ports_mappings" and networking else _destination_changes(old_dest, new_dest)
         ignored = {key} if edited else set()
         if edited and key == "postgres_db" and before.get(key) != after.get(key):
             ignored.update(("config_hash", "internal_db_url"))
@@ -197,8 +193,6 @@ def _compare(bench, page, path, route, key, label, values, *, parent=None, resto
         if restore and read().get(key) != original[key]:
             check(patch(original[key]), f"Could not restore the original {label}")
 
-    if problems and destination_notes:
-        problems.append("Ignored destination timestamps: " + ", ".join(sorted(destination_notes)))
     check(not problems, ". ".join(problems))
 
 
@@ -291,3 +285,118 @@ def test_PRPF_11(bench, page):
 def test_PRPF_12(bench, page):
     """Compare the server disk notification interval in advanced settings and the API."""
     _server(bench, page, "server_disk_usage_notification_interval_hours", "Notification interval (hours)", (7, 9, 721))
+
+
+def _network_submit(request, path):
+    if request.method != "POST":
+        return False
+    target = urlsplit(request.url).path
+    if target == path + "/general":
+        return True
+    if not re.fullmatch(r"/livewire(?:-[a-z0-9]+)?/update", target):
+        return False
+    payload = request.post_data_json
+    return isinstance(payload, dict) and any(
+        call.get("method") == "submit"
+        for component in payload.get("components", [])
+        for call in component.get("calls", [])
+    )
+
+
+def _network_message(page, modal, confirmation):
+    notices = page.get_by_role("region", name="Notifications")
+    success = notices.get_by_text("Application settings updated!", exact=True).filter(visible=True)
+    inline = modal.locator(".text-red-500.label-text-alt:visible")
+    errors = notices.get_by_role("alert").filter(visible=True)
+    if confirmation or page.get_by_role("dialog").filter(
+            has_text=re.compile(r"domain conflict|confirm|continue with", re.I)).filter(visible=True).count():
+        return "confirmation"
+    if inline.count():
+        return "validation error"
+    if success.count():
+        return "success"
+    if errors.count():
+        return "error"
+    if notices.get_by_role("status").filter(visible=True).count():
+        return "other notice"
+    return "none"
+
+
+def _clear_networking(bench, page, case, label, key, initial):
+    path, route = resource(bench)
+    bench.api("PATCH", route, 200, {key: initial})
+    before = bench.api("GET", route).get(key)
+    check(before not in (None, "", [], "[]"), "The fixture field was not saved")
+
+    def open_form():
+        visit(bench, page, path)
+        button(page, "Edit networking").click(timeout=5000)
+        return dialog(page, "Networking")
+
+    modal = open_form()
+    control = field(page, label, modal)
+    check(control.input_value(timeout=5000) == initial, "Networking did not show the saved fixture value")
+    control.press("ControlOrMeta+a", timeout=5000)
+    control.press("Backspace", timeout=5000)
+    check(control.input_value(timeout=5000) == "", "The browser did not clear the input")
+    bench.step = "Save the empty Networking field"
+    sent = []
+    confirmation = []
+    status = None
+
+    def capture(request):
+        if _network_submit(request, path):
+            sent.append(True)
+
+    def dismiss(prompt):
+        confirmation.append(True)
+        prompt.dismiss()
+
+    page.on("request", capture)
+    page.on("dialog", dismiss)
+    try:
+        save = modal.get_by_role("button", name="Save", exact=True).filter(visible=True)
+        offered = save.count() == 1 and save.is_enabled()
+        if offered:
+            try:
+                with page.expect_response(lambda reply: _network_submit(reply.request, path), timeout=9000) as pending:
+                    save.click(timeout=5000)
+                status = pending.value.status
+            except BrowserError:
+                pass  # The request and page state below also diagnose a missing response.
+        settle(page)
+        message = _network_message(page, modal, confirmation)
+        dialog_state = "open" if modal.count() and modal.is_visible() else "closed"
+    finally:
+        page.remove_listener("request", capture)
+        page.remove_listener("dialog", dismiss)
+
+    bench.step = "Reload Networking and check the saved field"
+    modal = open_form()
+    reloaded = field(page, label, modal).input_value(timeout=5000)
+    saved = bench.api("GET", route)
+    value = saved.get(key)
+    observation = {
+        "save": "available" if offered else "unavailable",
+        "request": "sent" if sent else "not sent",
+        "response": f"HTTP {status}" if status is not None else "none",
+        "message": message,
+        "dialog": dialog_state,
+        "field after reload": "empty" if reloaded == "" else "original" if reloaded == initial else "other",
+        "API value": ("missing" if key not in saved else "empty" if value in (None, "", [], "[]")
+                      else "original" if value == before else "other"),
+    }
+    Path(f"results/{case}-networking.json").write_text(json.dumps(observation) + "\n")
+    check(sent and status is not None and 200 <= status < 300 and
+          observation["field after reload"] == "empty" and observation["API value"] == "empty",
+          ". ".join(f"{label} {result}" for label, result in observation.items()))
+
+
+def test_PRPF_27(bench, page):
+    """Clear a saved application port mapping from the Networking dialog."""
+    _clear_networking(bench, page, "PRPF-27", "Port mappings", "ports_mappings", "24182:80")
+
+
+def test_PRPF_28(bench, page):
+    """Clear a saved application network alias from the Networking dialog."""
+    _clear_networking(bench, page, "PRPF-28", "Network aliases", "custom_network_aliases", "bench-network-alias")
