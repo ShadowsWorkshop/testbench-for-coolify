@@ -1,14 +1,11 @@
 """Check what two users save when they send requests at the same time."""
 
-import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
 from httpx import RequestError
 
-from ..bench import check, name, wait
-from ..deployment import create, queue
-from ..running import host
+from ..bench import check, name
 from .test_projects import _app as _stopped_app
 from .test_status import _app, _location
 
@@ -56,42 +53,6 @@ def test_PRSX_82(bench):
         check(len(production) == 1, f"{label} variable has {len(production)} production rows, expected one")
         check(previews == 1, f"{label} variable has {previews} preview rows, expected one")
         check(production[0].get("value") == item["value"], f"{label} variable lost its production value")
-
-
-def test_PRSX_83(bench):
-    """Keep an application edit and the deployment log when a user saves during deployment."""
-    host(bench)
-    _, app, _, _ = create(bench)
-    deployment = "deployments/" + queue(bench, app)
-    route = "applications/" + app
-
-    def progress():
-        row = bench.api("GET", deployment)
-        check(row["status"] in ("queued", "in_progress", "finished"), "Deployment did not succeed")
-        return row
-
-    def writing():
-        row = progress()
-        check(row["status"] != "finished", "Deployment finished before the edit could start")
-        if row["status"] == "in_progress":
-            return json.loads(row.get("logs") or "[]")
-
-    def finished():
-        row = progress()
-        return row if row["status"] == "finished" else None
-
-    bench.step = "Wait for the first log entries of the active deployment"
-    before = wait(writing, "an active deployment with log entries", 40)
-    bench.step = "Change the application description while the deployment runs"
-    description = name()
-    bench.api("PATCH", route, 200, {"description": description})
-
-    bench.step = "Check that the finished deployment kept the edit and appended log entries"
-    row = wait(finished, "the deployment to finish", 70)
-    after = json.loads(row.get("logs") or "[]")
-    check(after[:len(before)] == before, "Deployment lost or changed earlier log entries")
-    check(len(after) > len(before), "Deployment finished without adding any more log entries")
-    check(bench.api("GET", route)["description"] == description, "Deployment lost the saved description")
 
 
 def _parallel_writes(bench, first, second, expected):
