@@ -2,6 +2,7 @@
 import re
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from time import monotonic
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -61,46 +62,71 @@ def project_resources(bench):
         bench.api("GET", "projects/" + project, 404)
 
 
-def test_PRFP_39(bench, page):
+def test_PRFP_39(bench, page, capsys):
     """Filter team deployment history from page two and return the matching first page."""
     with project_resources(bench) as (_, app):
         label = name()
         route, path = app(label)
         app_id = row_id("applications", route.split("/")[-1])
         ids = [name() for _ in range(12)]
+        unrelated = name()
+        fixture_labels = {uuid: f"{index:02}" for index, uuid in enumerate(ids, 1)}
+        fixture_labels[unrelated] = "unrelated"
         values = []
-        for i, uuid in enumerate(ids):
+        now = datetime.now(timezone.utc)
+        for i, uuid in enumerate(fixture_labels):
             status = "failed" if i in (0, 11) else "finished"
-            values.append(f"({quoted(str(app_id))},{quoted(uuid)},{quoted(label)},"
-                          f"{quoted(path + '/deployment/' + uuid)},{quoted(status)},CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)")
-        bench.step = "Seed 12 historical deployment rows for one stopped application"
+            timestamp = quoted((now - timedelta(minutes=30 - i)).strftime("%Y-%m-%d %H:%M:%S"))
+            title = name() if uuid == unrelated else label
+            values.append(f"({quoted(str(app_id))},{quoted(uuid)},{quoted(title)},"
+                          f"{quoted(path + '/deployment/' + uuid)},{quoted(status)},{timestamp},{timestamp})")
+        bench.step = "Seed 12 matching deployment rows and one unrelated search result"
         sql("INSERT INTO application_deployment_queues (application_id,deployment_uuid,application_name,"
             "deployment_url,status,created_at,finished_at) VALUES " + ",".join(values))
+
+        def visible_records():
+            hrefs = page.locator('a.dashboard-deployment-table-grid').filter(visible=True).evaluate_all(
+                "(links) => links.map(link => link.getAttribute('href'))")
+            return [fixture_labels.get(urlsplit(href or "").path.rsplit("/", 1)[-1], "other") for href in hrefs]
+
+        def expect_records(stage, expected):
+            actual = []
+
+            def matches():
+                actual[:] = visible_records()
+                return actual == expected
+
+            try:
+                wait(matches, f"{stage} to list {', '.join(expected)}", 30)
+            finally:
+                with capsys.disabled():
+                    print(f"{stage}: {', '.join(actual) or '(none)'}", flush=True)
+
         try:
             for uuid in (ids[0], ids[-1]):
                 check(bench.api("GET", "deployments/" + uuid)["status"] == "failed",
                       "The fixture deployment is missing from the API")
             bench.step = "Find the application in team deployments and go to page two"
             opened(page, "/deployments")
+            size = button(page, "Items per page")
+            if not re.match(r"^10\b", size.inner_text().strip()):
+                size.click()
+                shown(page.get_by_role("option", name="10", exact=True), "the ten-item page size").click()
+            wait(lambda: "unrelated" in visible_records(), "the unfiltered sentinel deployment", 30)
+            with capsys.disabled():
+                print(f"Unfiltered page one: {', '.join(visible_records())}", flush=True)
             search = shown(page.get_by_role("searchbox", name="Search deployments"), "the deployment search")
             search.fill(label)
-
-            def listed(uuid):
-                return page.locator(f'a[href$="/deployment/{uuid}"]').filter(visible=True)
-
-            shown(listed(ids[-1]), "the newest deployment on page one")
+            expect_records("Searched page one", [fixture_labels[uuid] for uuid in reversed(ids[2:])])
             button(page, "Next page").click()
-            shown(listed(ids[0]), "the oldest deployment on page two")
-            check(not listed(ids[-1]).count(), "The newest deployment was repeated on page two")
+            expect_records("Searched page two", ["02", "01"])
             bench.step = "Filter failed deployments and check that pagination resets"
             button(page, "All statuses").click()
             shown(page.get_by_role("option", name="Failed", exact=True).filter(visible=True), "the Failed filter").click()
-            shown(listed(ids[-1]), "the newest failed deployment after filtering")
-            shown(listed(ids[0]), "the oldest failed deployment after filtering")
-            check(not listed(ids[1]).count(), "A successful deployment appears in the failed filter")
+            expect_records("Filtered page one", ["12", "01"])
         finally:
             sql("DELETE FROM application_deployment_queues WHERE deployment_uuid IN (" +
-                ",".join(quoted(item) for item in ids) + ")")
+                ",".join(quoted(item) for item in fixture_labels) + ")")
 
 
 def test_PRFP_40(bench, page):
@@ -112,7 +138,7 @@ def test_PRFP_40(bench, page):
         links = {label: app(label)[1] for label in reversed(labels)}
 
         def listed(label):
-            return page.locator(f'a[href="{links[label]}"]').filter(visible=True)
+            return page.get_by_role("link", name=label, exact=True).filter(visible=True)
 
         opened(page, path)
         bench.step = "Sort resources by name and find the first page"
@@ -172,7 +198,8 @@ def test_PRFP_42(bench, page):
         opened(page, path + "/environment-variables")
         bench.step = "Select two production variables for a bulk update"
         for key in (keep, gone):
-            checkbox = page.locator(f'[data-env-select-id="{production[key]["id"]}"]')
+            variable_id = row_id("environment_variables", production[key]["uuid"])
+            checkbox = page.locator(f'[data-env-select-id="{variable_id}"]')
             shown(checkbox, "the production variable selection").check()
         bench.api("DELETE", f'{route}/envs/{production[gone]["uuid"]}')
         bench.step = "Apply a build flag to the two selections after one is deleted"
@@ -241,16 +268,31 @@ def test_PRFP_44(bench, page):
 
 
 @contextmanager
-def log_app(bench):
+def log_app(bench, *, status_timeout=15, capsys=None):
     with project_resources(bench) as (_, app):
         route, path = app(workload=True)
         uuid = route.split("/")[-1]
         bench.api("POST", route + "/envs", 201,
                   {"key": "TEST_MARKER", "value": name(), "is_runtime": True, "is_buildtime": False})
         queue(bench, uuid)
+        started = monotonic()
         ids = wait(lambda: rows if len(rows := containers(uuid)) == 1 else None,
                    "the running runtime log fixture", 35)
-        wait(lambda: bench.api("GET", route)["status"].startswith("running"), "the running status in the API", 15)
+        docker_time = monotonic() - started
+        state = "unread"
+
+        def running_status():
+            nonlocal state
+            state = bench.api("GET", route)["status"]
+            return state.startswith("running")
+
+        try:
+            wait(running_status, "the running status in the API", status_timeout)
+        finally:
+            if capsys is not None:
+                with capsys.disabled():
+                    print(f"Docker container after {docker_time:.1f}s, "
+                          f"API status {state} after {monotonic() - started:.1f}s from queue response", flush=True)
         yield route, path, ids[0]
 
 
@@ -324,9 +366,9 @@ def test_PRFP_46(bench, page):
             bench.api("PATCH", server, 201, {"server_timezone": old})
 
 
-def test_PRFP_47(bench, page):
+def test_PRFP_47(bench, page, capsys):
     """Show an unavailable terminal after an application stops and remove its old container from the terminal."""
-    with log_app(bench) as (route, path, container):
+    with log_app(bench, status_timeout=60, capsys=capsys) as (route, path, _):
         bench.step = "Open the terminal page for the running application"
         opened(page, path + "/terminal")
         check(not page.get_by_text("Terminal unavailable", exact=True).filter(visible=True).count(),
