@@ -799,16 +799,30 @@ def test_PRFP_20(bench, page):
         return next((row for row in bench.api("GET", CLOUD_API) if row["name"] == title), None)
 
     bench.step = "Verify the saved cloud-init script through the API"
-    row = wait(saved, "the saved cloud-init script", 12)
+    wait(saved, "the saved cloud-init script", 12)
     try:
         bench.step = "Check that the cloud-init creation dialog closed"
         try:
             dialog.wait_for(state="hidden", timeout=3500)
         except BrowserTimeout:
-            raise CheckFailed("The script saved in the API, but the creation dialog stayed open") from None
+            bench.step = "Check what Create script does after the successful save leaves the dialog open"
+            name_field = field(page, "Script name", dialog)
+            script_field = field(page, "Script content", dialog)
+            blank = not name_field.input_value() and not script_field.input_value()
+            required = name_field.evaluate("(element) => element.validity.valueMissing") or script_field.evaluate(
+                "(element) => element.validity.valueMissing")
+            button(dialog, "Create script").click()
+            second = [item for item in bench.api("GET", CLOUD_API) if item["name"] == title]
+            state = "cleared" if blank else "retained"
+            result = "one matching script" if len(second) == 1 else "unexpected matching script count"
+            constraint = "required field empty" if required else "no empty required field"
+            raise CheckFailed(f"The script saved in the API, but the creation dialog stayed open. "
+                              f"Fields {state}, {constraint}; second click left {result}.") from None
         shown(page.get_by_text(title, exact=True), "the new script in the dashboard list")
     finally:
-        bench.api("DELETE", CLOUD_API + "/" + row["uuid"])
+        for item in bench.api("GET", CLOUD_API):
+            if item["name"] == title:
+                bench.api("DELETE", CLOUD_API + "/" + item["uuid"])
 
 
 def test_PRFP_21(bench, page):
@@ -833,12 +847,36 @@ def test_PRFP_21(bench, page):
         bench.api("DELETE", route)
 
 
+def visible_dialogs(page):
+    allowed = {"Confirm Script Deletion?", "Edit Cloud-Init Script", "Delete scheduled task?",
+               "Edit scheduled task", "Delete backup schedule?", "New project", "Global search",
+               "Search", "New scheduled task"}
+    labels = page.locator('[role="dialog"]:visible').evaluate_all(
+        "dialogs => dialogs.map(dialog => dialog.getAttribute('aria-label') || "
+        "document.getElementById(dialog.getAttribute('aria-labelledby'))?.textContent?.trim() || '')")
+    return ", ".join(label if label in allowed else "other or unnamed" for label in labels) or "none"
+
+
+def confirmation_dialog(page, title):
+    # Alpine and Svelte both set aria-label. A nested trap can exclude the confirmation from role queries.
+    dialog = page.locator(f'[role="dialog"][aria-label="{title}"]:visible')
+    try:
+        return shown(dialog, title)
+    except CheckFailed:
+        raise CheckFailed(f"The confirmation did not become visible. Visible dialogs: {visible_dialogs(page)}") from None
+
+
+def editable_confirmation(dialog):
+    return dialog.locator('input[type="text"]:not([readonly])').filter(visible=True)
+
+
 def confirm_named_delete(page, title, action, value):
-    dialog = shown(page.get_by_role("dialog", name=title, exact=True), title)
-    text = dialog.locator('input[type="text"]').filter(visible=True)
+    dialog = confirmation_dialog(page, title)
+    text = editable_confirmation(dialog)
     if text.count():
         text.first.fill(value)
-    button(dialog, action).click()
+    submit = dialog.locator("button").filter(has_text=re.compile(r"^\s*" + re.escape(action) + r"\s*$")).filter(visible=True)
+    shown(submit, "the final confirmation button").click()
 
 
 def test_PRFP_22(bench, page):
@@ -851,6 +889,7 @@ def test_PRFP_22(bench, page):
         button(page, "Edit " + title).click()
         editor = page.get_by_role("dialog", name="Edit Cloud-Init Script", exact=True)
         button(editor, "Delete").click()
+        bench.step = "Observe the cloud-init confirmation after clicking Delete"
         confirm_named_delete(page, "Confirm Script Deletion?", "Delete script", title)
         bench.step = "Check the API and the list after deletion"
         wait(lambda: bench.http.get(route).status_code == 404, "the deleted script in the API", 12)
@@ -890,13 +929,36 @@ def test_PRFP_24(bench, page):
         dialog = page.get_by_role("dialog", name="New scheduled task", exact=True)
         field(page, "Name", dialog).fill(label)
         field(page, "Command", dialog).fill("true")
-        field(page, "Schedule", dialog).fill("invalid")
-        button(dialog, "Add task").click()
+        schedule = field(page, "Schedule", dialog)
+        schedule.fill("invalid")
+        allowed = ("Invalid Cron / Human expression.",)
+        toast = page.locator('[aria-label="Notifications"] .toast-card').filter(visible=True)
+        try:
+            with page.expect_response(lambda reply: reply.request.method == "POST"
+                                      and ("/livewire/" in reply.url or "/scheduled-tasks" in reply.url),
+                                      timeout=12000) as pending:
+                button(dialog, "Add task").click()
+            response_state = f"HTTP {pending.value.status}"
+        except BrowserTimeout:
+            response_state = "no submit response"
         check(not any(item["name"] == label for item in bench.api("GET", endpoint)),
               "Coolify saved a task with an invalid schedule")
-        bench.step = "Check that the dialog still shows its validation error"
-        shown(dialog.get_by_text(re.compile("invalid|valid cron", re.I)).filter(visible=True),
-              "the schedule validation feedback inside the open dialog")
+        try:
+            toast.first.wait_for(state="visible", timeout=2500)
+        except BrowserTimeout:
+            pass
+        is_open = dialog.is_visible()
+        rendered_toasts = toast.all_text_contents()
+        toast_text = next((message for message in allowed if any(message in item for item in rendered_toasts)),
+                          "other visible toast" if rendered_toasts else "none")
+        field_error = dialog.locator(".label-text-alt, [role=alert]").filter(
+            has_text=re.compile(r"invalid|must be|valid cron", re.I)).filter(visible=True)
+        state = (f"Dialog {'visible' if is_open else 'closed'}, {response_state}, toast {toast_text}, "
+                 f"field error {'visible' if field_error.count() else 'none visible'}")
+        print("PRFP-24 invalid submit. " + state)
+        bench.step = "Check that validation feedback is visible and the task can be corrected"
+        check(is_open, state)
+        check(toast_text in allowed or field_error.count() > 0, state)
         field(page, "Schedule", dialog).fill("0 1 * * *")
         button(dialog, "Add task").click()
         bench.step = "Check the new task row and close state"
@@ -919,6 +981,7 @@ def test_PRFP_25(bench, page):
         editor = page.get_by_role("dialog", name="Edit scheduled task", exact=True)
         button(editor, "Danger Zone").click()
         button(editor, "Delete task").click()
+        bench.step = "Observe the scheduled task confirmation after clicking Delete task"
         confirm_named_delete(page, "Delete scheduled task?", "Permanently delete", label)
         bench.step = "Verify the task deletion refreshes the open task list"
         wait(lambda: not any(row["uuid"] == task for row in bench.api("GET", endpoint)),
@@ -941,12 +1004,11 @@ def test_PRFP_26(bench, page):
             bench.step = "Open the backup schedule danger page and confirm deletion"
             opened(page, f"{target}/{backup['uuid']}/danger")
             button(page, "Delete schedule").click()
-            dialog = shown(page.get_by_role("dialog", name="Delete backup schedule?", exact=True),
-                           "the schedule delete confirmation")
+            dialog = confirmation_dialog(page, "Delete backup schedule?")
             next_step = dialog.get_by_role("button", name="Continue", exact=True).filter(visible=True)
-            if next_step.count() and not dialog.locator('input[type="text"]').filter(visible=True).count():
+            if next_step.count() and not editable_confirmation(dialog).count():
                 next_step.first.click()
-            confirmation = dialog.locator('input[type="text"]').filter(visible=True)
+            confirmation = editable_confirmation(dialog)
             if confirmation.count():
                 confirmation.first.fill(storage["name"])
             action = dialog.get_by_role("button", name=re.compile(r"^(Continue|Confirm)$")).filter(visible=True)
@@ -970,9 +1032,15 @@ def test_PRFP_27(bench, page):
     opened(page, "/")
     page.keyboard.press("/")
     search = shown(page.get_by_placeholder(re.compile("^Search resources")), "the global search field")
-    search.fill("new project")
+    search.fill("new")
+    action = page.locator(".search-result-item").filter(has=page.get_by_text("Project", exact=True)).filter(visible=True)
+    shown(action, "the Project quick action").click()
     bench.step = "Wait for the project creation dialog from the command palette"
-    dialog = shown(page.get_by_role("dialog", name="New project", exact=True), "the project creation dialog")
+    try:
+        dialog = shown(page.get_by_role("dialog", name="New project", exact=True), "the project creation dialog")
+    except CheckFailed:
+        palette = "visible" if search.is_visible() else "closed"
+        raise CheckFailed(f"The project dialog did not open. Palette {palette}. Visible dialogs: {visible_dialogs(page)}") from None
     field(page, "Name", dialog).fill(title)
     button(dialog, "Create project").click()
 
@@ -984,7 +1052,11 @@ def test_PRFP_27(bench, page):
     try:
         environments = bench.api("GET", f"projects/{project}/environments")
         check(any(item["name"] == "production" for item in environments), "The created project has no production environment")
-        wait(lambda: urlsplit(page.url).path.startswith(f"/project/{project}"),
-             "navigation to the new project", 12)
+        try:
+            wait(lambda: urlsplit(page.url).path.startswith(f"/project/{project}"),
+                 "navigation to the new project", 12)
+        except CheckFailed:
+            raise CheckFailed("The project exists in the API, but the browser did not open it. "
+                              f"Visible dialogs: {visible_dialogs(page)}") from None
     finally:
         remove(bench, project)
