@@ -1,5 +1,7 @@
 """Compare saved settings with the next deployment on the disposable runner."""
 import os
+import re
+import subprocess
 import time
 
 import httpx
@@ -16,6 +18,63 @@ from .test_static_sites import _git_site, repository
 SECOND = 10 ** 9
 MIB = 1024 ** 2
 REDIS = "redis:7.4.7-alpine"
+HTTP_HEALTH = dict(health_check_enabled=True, health_check_host="127.0.0.1", health_check_port="8080",
+                   health_check_type="http", health_check_interval=1, health_check_timeout=3,
+                   health_check_retries=20, health_check_start_period=0)
+
+
+def _health_diagnostic(row, port):
+    health = row["State"].get("Health") or {}
+    status = health.get("Status")
+    status = status if status in ("starting", "healthy", "unhealthy") else "unavailable"
+    probes = health.get("Log") or []
+    code = probes[-1].get("ExitCode") if probes else None
+    code = code if type(code) is int else "unavailable"
+    command = " ".join((row["Config"].get("Healthcheck") or {}).get("Test") or [])
+    target = ("localhost" if "://localhost:" in command else
+              "IPv4 loopback" if "://127.0.0.1:" in command else "other or missing")
+    script = """
+import http.client
+import shutil
+import subprocess
+import sys
+
+for host in ("localhost", "127.0.0.1"):
+    client = http.client.HTTPConnection(host, int(sys.argv[1]), timeout=0.5)
+    try:
+        client.request("GET", "/")
+        client.getresponse()
+        answer = "answers"
+    except (OSError, http.client.HTTPException):
+        answer = "no reply"
+    finally:
+        client.close()
+    print(answer)
+for tool in ("curl", "wget"):
+    if not shutil.which(tool):
+        print("missing")
+        continue
+    for host in ("localhost", "127.0.0.1"):
+        url = f"http://{host}:{sys.argv[1]}/"
+        args = ["curl", "-sf", url] if tool == "curl" else ["wget", "-q", "-O", "/dev/null", url]
+        try:
+            result = subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1)
+            print("answers" if result.returncode == 0 else "no reply")
+        except subprocess.TimeoutExpired:
+            print("no reply")
+"""
+    try:
+        result = docker("exec", row["Id"], "python", "-c", script, str(port))
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        result = ""
+    match = re.fullmatch(r"(answers|no reply)\n(answers|no reply)\n"
+                         r"(missing|(?:answers|no reply)\n(?:answers|no reply))\n"
+                         r"(missing|(?:answers|no reply)\n(?:answers|no reply))", result)
+    clients = "loopback answers and HTTP clients unavailable"
+    if match:
+        curl, wget = (match[i].replace("\n", "/") for i in (3, 4))
+        clients = f"localhost {match[1]}, 127.0.0.1 {match[2]}, curl {curl}, wget {wget}"
+    return f"health {status}, last probe exit {code}, target {target}, {clients}"
 
 
 def _read(bench, route, fields):
@@ -33,19 +92,47 @@ def _save(bench, route, **fields):
     _read(bench, route, fields)
 
 
-def _deploy(bench, route, old=None, expected="finished"):
+def _deploy(bench, route, old=None, expected="finished", health_port=None):
     app = route.split("/")[1]
     job = queue(bench, app)
     bench.step = "Wait for the deployment result"
+    diagnostic = "no candidate container observed"
+    last_sample = None
+
+    def sample_health():
+        nonlocal diagnostic, last_sample
+        ids = docker("ps", "-a", "--filter", f"label=coolify.applicationUuid={app}",
+                     "--format", "{{.ID}}").splitlines()
+        for cid in ids:
+            if old and old.startswith(cid):
+                continue
+            row = inspect(cid)
+            if not row or not row["State"]["Running"]:
+                continue
+            health = row["State"].get("Health") or {}
+            probes = health.get("Log") or []
+            sample = (cid, health.get("Status"), probes[-1].get("End") if probes else None)
+            if sample != last_sample:
+                diagnostic = _health_diagnostic(row, health_port)
+                last_sample = sample
+            return
 
     def finished():
         status = bench.api("GET", "deployments/" + job)["status"]
+        if health_port and status != expected:
+            sample_health()
         if status in ("queued", "pending", "in_progress"):
             return False
-        check(status == expected, f"Expected deployment state {expected}, got {status}")
+        detail = f". {diagnostic}" if health_port else ""
+        check(status == expected, f"Expected deployment state {expected}, got {status}{detail}")
         return True
 
-    wait(finished, "the deployment result", 38)
+    try:
+        wait(finished, "the deployment result", 45)
+    except CheckFailed as error:
+        if health_port and str(error).startswith("Expected the deployment result within"):
+            raise CheckFailed(f"Deployment did not finish in time. {diagnostic}") from None
+        raise
     if expected == "failed":
         return None
     bench.step = "Inspect the new running container"
@@ -66,11 +153,10 @@ def _app(bench, **fields):
     host(bench)
     _, app, _, marker = create(bench)
     route = "applications/" + app
-    defaults = dict(health_check_enabled=False)
-    if fields.get("health_check_enabled"):
-        defaults.update(health_check_interval=1, health_check_retries=5, health_check_start_period=0)
+    health_enabled = fields.get("health_check_enabled")
+    defaults = HTTP_HEALTH if health_enabled else dict(health_check_enabled=False)
     _save(bench, route, **(defaults | fields))
-    return route, marker, _deploy(bench, route)
+    return route, marker, _deploy(bench, route, health_port=8080 if health_enabled else None)
 
 
 def _http(bench, hostname, marker):
@@ -131,19 +217,16 @@ def _redis_restart(bench, route, previous):
 def test_PRRT_01(bench):
     """Allow the saved HTTP 404 status in the health check after deployment."""
     route, _, old = _app(bench)
-    _save(bench, route, health_check_enabled=True, health_check_path="/missing-prrt",
-          health_check_return_code=404, health_check_interval=1, health_check_retries=4,
-          health_check_start_period=0)
-    _healthy(_deploy(bench, route, old["Id"]))
+    _save(bench, route, **(HTTP_HEALTH | dict(health_check_path="/missing-prrt",
+                                            health_check_return_code=404)))
+    _healthy(_deploy(bench, route, old["Id"], health_port=8080))
 
 
 def test_PRRT_02(bench):
     """Use newly saved health check response text in the Docker health check."""
     route, marker, old = _app(bench)
-    _save(bench, route, health_check_enabled=True, health_check_path="/",
-          health_check_response_text=marker, health_check_interval=1, health_check_retries=4,
-          health_check_start_period=0)
-    row = _deploy(bench, route, old["Id"])
+    _save(bench, route, **(HTTP_HEALTH | dict(health_check_path="/", health_check_response_text=marker)))
+    row = _deploy(bench, route, old["Id"], health_port=8080)
     _healthy(row)
     bench.step = "Read the response text match in the Docker health check"
     check(marker in " ".join(_health(row).get("Test") or []),
@@ -164,7 +247,7 @@ def test_PRRT_03(bench):
     check(any(row.get("key") == "TEST_MARKER" and row.get("value") == new_marker for row in envs),
           "API readback differs for the deployment marker")
     _save(bench, route, health_check_response_text=marker, health_check_retries=2)
-    _deploy(bench, route, expected="failed")
+    _deploy(bench, route, old["Id"], expected="failed", health_port=8080)
     bench.step = "Inspect the retained container"
     row = inspect(old["Id"])
     check(row and row["State"]["Running"], "The old container stopped after the failed update")
@@ -175,7 +258,7 @@ def test_PRRT_04(bench):
     """Apply changed application health check interval and timeout in Docker."""
     route, _, old = _app(bench, health_check_enabled=True, health_check_timeout=2)
     _save(bench, route, health_check_interval=2, health_check_timeout=3)
-    health = _health(_deploy(bench, route, old["Id"]))
+    health = _health(_deploy(bench, route, old["Id"], health_port=8080))
     check(health.get("Interval") == 2 * SECOND and health.get("Timeout") == 3 * SECOND,
           "Docker health check interval or timeout differs from the saved settings")
 
@@ -185,7 +268,7 @@ def test_PRRT_05(bench):
     route, _, old = _app(bench, health_check_enabled=True)
     _healthy(old)
     _save(bench, route, health_check_enabled=False)
-    row = _deploy(bench, route, old["Id"])
+    row = _deploy(bench, route, old["Id"], health_port=8080)
     check(not _health(row).get("Test") or _health(row)["Test"] == ["NONE"],
           "Docker still has an active health command")
 
@@ -273,10 +356,8 @@ def test_PRRT_13(bench):
     path = "/prrt-literal.txt"
     body = """ready "$PRRT_LITERAL" 'quoted'"""
     _file(bench, route, "/tmp" + path, body)
-    _save(bench, route, health_check_enabled=True, health_check_path=path,
-          health_check_response_text=body, health_check_interval=1, health_check_retries=5,
-          health_check_start_period=0)
-    row = _deploy(bench, route, old["Id"])
+    _save(bench, route, **(HTTP_HEALTH | dict(health_check_path=path, health_check_response_text=body)))
+    row = _deploy(bench, route, old["Id"], health_port=8080)
     bench.step = "Read the literal body bytes and Docker health status"
     check(_matches(row, "/tmp" + path, body), "The mounted response body changed")
     _healthy(row)
@@ -424,12 +505,11 @@ CMD ["sh", "-c", "python -m http.server 8081 --directory /srv/ready & exec pytho
 def test_PRRT_25(bench):
     """Use a changed HTTP health check port that serves a different body."""
     route = _two_ports(bench)
-    _save(bench, route, ports_exposes="8080,8081", health_check_enabled=True, health_check_port="8080",
-          health_check_path="/", health_check_response_text="main", health_check_interval=1,
-          health_check_start_period=0, health_check_retries=5)
-    old = _deploy(bench, route)
+    _save(bench, route, **(HTTP_HEALTH | dict(ports_exposes="8080,8081", health_check_path="/",
+                                            health_check_response_text="main")))
+    old = _deploy(bench, route, health_port=8080)
     _save(bench, route, health_check_port="8081", health_check_response_text="ready")
-    row = _deploy(bench, route, old["Id"])
+    row = _deploy(bench, route, old["Id"], health_port=8081)
     bench.step = "Read the changed health port from Docker inspect"
     check(":8081/" in " ".join(_health(row).get("Test") or []), "The Docker health command did not change ports")
     _healthy(row)
@@ -471,3 +551,11 @@ def test_PRRT_27(bench):
         bench.step = "Read the deep link with SPA mode enabled"
         wait(lambda: (reply := page(200)) is not None and reply.text == marker,
              "the index page at the deep link", 12)
+
+
+def test_PRRT_28(bench):
+    """Keep an IPv4-only application healthy after changing the health host to localhost."""
+    route, _, old = _app(bench, health_check_enabled=True)
+    _healthy(old)
+    _save(bench, route, health_check_host="localhost")
+    _healthy(_deploy(bench, route, old["Id"], health_port=8080))
