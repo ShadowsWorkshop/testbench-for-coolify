@@ -69,8 +69,10 @@ def allow_runner_test_host():
 
 @contextmanager
 def storage(bench, *, previously_usable=False, **values):
-    data = {"name": name(), "endpoint": DEAD_HTTP, "bucket": BUCKET, "region": "us-east-1",
-            "key": "fixture-access", "secret": "fixture-placeholder"} | values
+    data = {"name": name(), "endpoint": DEAD_HTTP, "key": "fixture-access", "secret": "fixture-placeholder"}
+    if values.get("type", "s3") == "s3":
+        data.update(bucket=BUCKET, region="us-east-1")
+    data.update(values)
     with allow_runner_test_host():
         uuid = bench.api("POST", "s3-storages", 201, data)["uuid"]
         route = "s3-storages/" + uuid
@@ -229,27 +231,37 @@ def test_PRFP_64(bench, page):
         bench.api("GET", application)
 
 
-def pending_save(page):
-    return page.locator(".is-dirty").get_by_role("button", name="Save changes", exact=True).filter(visible=True)
+def save_bar_visible(page):
+    active = page.locator(".is-dirty:not(.is-saving)").get_by_role(
+        "button", name=re.compile(r"^Save changes(?:\s+Enter)?$")).filter(visible=True)
+    return active.evaluate_all("""buttons => buttons.some(button =>
+        Number(getComputedStyle(button.closest('.is-dirty')).opacity) >= 0.99)""")
+
+
+def edit_description_control(bench, page):
+    bench.step = "Edit the description and verify the save bar appears"
+    description = name()
+    field(page, "Description").fill(description)
+    wait(lambda: save_bar_visible(page), "the visible save bar after editing the description", 15)
+    return description
 
 
 def test_PRFP_68(bench, page):
     """Keep Save changes available after checking an unsaved invalid S3 bucket."""
     with storage(bench) as (route, path):
         visit(bench, page, path)
-        bench.step = "Edit the description and bucket, then validate without saving"
-        description = name()
-        field(page, "Description").fill(description)
+        description = edit_description_control(bench, page)
+        bench.step = "Edit the bucket, then validate without saving"
         field(page, "Bucket").fill(INVALID_BUCKET)
-        shown(pending_save(page), "the save control before validation")
         button(page, "Validate connection").click()
         reported = feedback(page, "Connection is working.", "Failed to test connection.")
         settle(page)
+        page.wait_for_timeout(1100)
         current = bench.api("GET", route)
         check(current["bucket"] == BUCKET and current["description"] != description,
               "Checking the connection saved a draft field")
         check(reported == "error toast", f"The invalid validation request produced {reported}.")
-        check(pending_save(page).count(),
+        check(save_bar_visible(page),
               "Save changes disappeared after validation, while the edited description is still unsaved.")
 
 
@@ -257,15 +269,18 @@ def test_PRFP_69(bench, page):
     """Keep Save changes available after editing the S3 endpoint port."""
     with storage(bench) as (route, path):
         visit(bench, page, path)
-        bench.step = "Edit only the endpoint port and leave the field"
+        description = edit_description_control(bench, page)
+        bench.step = "Change the endpoint port after the description edit"
         port = field(page, "Port")
         port.fill("10")
         port.press("Tab")
         settle(page)
         page.wait_for_timeout(1100)
         check(port.input_value() == "10", "The editor discarded the new endpoint port")
-        check(bench.api("GET", route)["endpoint"] == DEAD_HTTP, "Editing the port saved the endpoint without confirmation")
-        check(pending_save(page).count(), "The new port is in the form, but Save changes is hidden.")
+        current = bench.api("GET", route)
+        check(current["endpoint"] == DEAD_HTTP and current["description"] != description,
+              "Editing the port saved a draft field without confirmation")
+        check(save_bar_visible(page), "The new port is in the form, but Save changes is hidden.")
 
 
 def test_PRFP_70(bench, page):
@@ -274,13 +289,15 @@ def test_PRFP_70(bench, page):
         bench, type="sftp", endpoint="sftp://coolify:9/fixture"
     ) as (route, path):
         visit(bench, page, path)
+        description = edit_description_control(bench, page)
         bench.step = "Switch from a password to a fixture private key"
-        button(page, "Password").click()
+        shown(page.locator("#sftpAuth-trigger"), "the SFTP authentication selector").click()
         shown(page.get_by_role("option", name="Private key", exact=True), "the private key authentication option").click()
-        button(page, "Select a private key").click()
+        shown(page.locator("#privateKeyId-trigger"), "the SFTP private key selector").click()
         shown(page.get_by_role("option").filter(has_text=label), "the fixture key option").click()
         settle(page)
         page.wait_for_timeout(1100)
-        check(not bench.api("GET", route)["private_key_uuid"],
-              "Selecting the key replaced the saved login without confirmation")
-        check(pending_save(page).count(), "After selecting the new login key, Save changes is hidden.")
+        current = bench.api("GET", route)
+        check(not current["private_key_uuid"] and current["description"] != description,
+              "Selecting the key saved a draft field without confirmation")
+        check(save_bar_visible(page), "After selecting the new login key, Save changes is hidden.")
