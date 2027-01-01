@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import socket
 import subprocess
 import time
 from types import SimpleNamespace
@@ -16,7 +17,7 @@ from ..workloads import healthy
 from .test_compose_apps import deploy as _compose_deploy, part as _compose_part, register as _compose_register
 from .test_maintenance import _http as _proxy_http
 from .test_mounts import _matches, _mount
-from .test_running_parts import _cache, _part, _redis_port, _restart, _web
+from .test_running_parts import _cache, _closed, _part, _redis_port, _restart, _web
 from .test_static_sites import _git_site, repository
 
 SECOND = 10 ** 9
@@ -641,24 +642,46 @@ def test_PRRT_31(bench):
 
 
 def test_PRRT_32(bench):
-    """Use the changed public timeout on a running service database proxy."""
+    """Apply the saved service database timeout when public access is enabled again."""
     route, (cache,) = service(bench, "services:\n" + _cache(), "cache")
     part = _part(bench, route, "cache", "databases")
     port = 18774
     _save(bench, part, is_public=True, public_port=port)
     wait(lambda: _redis_port(port), "a Redis reply through the public proxy", 20)
-    _save(bench, part, public_port_timeout=7)
     proxy_name = part.rsplit("/", 1)[1] + "-proxy"
-    bench.step = "Read the changed timeout in the running proxy"
 
-    def configured():
+    def configured(seconds):
         try:
-            return "proxy_timeout 7s;" in docker("exec", proxy_name, "cat", "/etc/nginx/nginx.conf")
+            return f"proxy_timeout {seconds}s;" in docker("exec", proxy_name, "cat", "/etc/nginx/nginx.conf")
         except subprocess.CalledProcessError:
             return False
 
-    wait(configured, "the saved timeout in the proxy file", 25)
-    check(_redis_port(port), "The changed public proxy does not answer Redis requests")
+    bench.step = "Read the initial public proxy configuration"
+    wait(lambda: configured(3600), "the default timeout in the proxy file", 15)
+    _save(bench, part, public_port_timeout=7)
+    _save(bench, part, is_public=False)
+    bench.step = "Wait for the public database proxy to stop"
+    wait(lambda: inspect(proxy_name) is None and _closed(port), "public proxy removal", 20)
+    _save(bench, part, is_public=True, public_port=port)
+    bench.step = "Read the saved timeout in the new proxy"
+    wait(lambda: configured(7) and _redis_port(port), "the new proxy to load the saved timeout", 25)
+    row = inspect(cache["Id"])
+    check(row and row["State"]["Running"] and row["State"]["StartedAt"] == cache["State"]["StartedAt"],
+          "Changing public access restarted the database container")
+    bench.step = "Check that the idle Redis connection closes at the new timeout"
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=2) as client:
+            client.sendall(b"*1\r\n$4\r\nPING\r\n")
+            with client.makefile("rb") as stream:
+                check(stream.readline() == b"+PONG\r\n", "The public proxy did not return PONG")
+            started = time.monotonic()
+            client.settimeout(12)
+            check(client.recv(1) == b"" and time.monotonic() - started >= 5,
+                  "The public proxy did not hold the idle connection until the saved timeout")
+    except TimeoutError:
+        raise CheckFailed("The public proxy did not close the idle connection within 12s") from None
+    except OSError:
+        raise CheckFailed("The public proxy connection failed while checking the saved timeout") from None
 
 
 def test_PRRT_33(bench):
