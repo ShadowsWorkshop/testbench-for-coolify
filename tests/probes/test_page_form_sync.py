@@ -80,6 +80,12 @@ def _compare(bench, page, path, route, key, label, values, *, parent=None, resto
         if key == "ports_mappings" and networking:
             timestamp_changes = set(_destination_changes(old_dest, new_dest, timestamps=True)) - set(destination)
             destination_notes.update(timestamp_changes)
+            background = {"docker_version", "compose_version", "checked_at", "docker_version_checked_at",
+                          "compose_version_checked_at", "default_redirect_hash"}
+            destination = [path for path in destination if not (
+                path.startswith("destination.server.") and
+                (path.rsplit(".", 1)[-1] in background or path == "destination.server.proxy.status")
+            )]
         ignored = {key} if edited else set()
         if edited and key == "postgres_db" and before.get(key) != after.get(key):
             ignored.update(("config_hash", "internal_db_url"))
