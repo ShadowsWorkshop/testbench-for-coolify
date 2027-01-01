@@ -31,6 +31,7 @@ for its default MQTT listener on 1883 and publishes only 8883.
 import json
 import os
 from pathlib import PurePosixPath
+import re
 import subprocess
 
 import pytest
@@ -49,6 +50,8 @@ def _template(bench, template):
     check(text, "The service has no generated Compose file")
     variables = {item["key"]: item["value"] for item in bench.api("GET", route + "/envs")
                  if isinstance(item.get("value"), str)}
+    # A service that never started has no .env file, and Compose refuses to read its list entry.
+    text = re.sub(r"(?m)^( +)env_file:.*\n(?:\1 *- .*\n)*", "", text)
     config = compose_config(text, variables)
     check(isinstance(config, dict), f"Docker Compose could not render the generated file: {config}")
     return config["services"]
