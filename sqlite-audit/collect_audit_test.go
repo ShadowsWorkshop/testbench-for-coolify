@@ -115,6 +115,7 @@ func TestSQLiteAudit(t *testing.T) {
 		fmt.Printf("REDIS %s %s\n", name, strings.Join(redis[name], ","))
 	}
 	fmt.Printf("AUDIT migrations=%d files=%d dynamic_sites=%d\n", len(migrations.All), len(files), len(a.Dynamic))
+	routes(&a, c)
 	a.Check(t, db)
 	checkRedis(t)
 }

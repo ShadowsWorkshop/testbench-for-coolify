@@ -14,6 +14,7 @@ import (
 	"app/internal/backupstorage"
 	"app/internal/database"
 	"app/internal/runtimestore"
+	"app/internal/stopping"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -30,6 +31,13 @@ func expand(p *source, e ast.Expr, values map[string]string) (string, bool) {
 		x, a := expand(p, sum.X, values)
 		y, b := expand(p, sum.Y, values)
 		return x + y, a && b
+	}
+	if call, ok := e.(*ast.CallExpr); ok && len(call.Args) == 2 && types.ExprString(call.Fun) == "fmt.Sprintf" {
+		format, a := expand(p, call.Args[0], values)
+		arg, b := expand(p, call.Args[1], values)
+		if a && b {
+			return fmt.Sprintf(format, arg), true
+		}
 	}
 	if call, ok := e.(*ast.CallExpr); ok && len(call.Args) == 1 {
 		if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Replace" {
@@ -55,8 +63,11 @@ func review(a *database.Audit, p *source, call *ast.CallExpr, at string) {
 		a.Variants[q] = append(a.Variants[q], at)
 	}
 	direct := func(values map[string]string) {
-		if q, ok := expand(p, call.Args[1], values); ok {
-			add(q)
+		for _, arg := range call.Args {
+			if q, ok := expand(p, arg, values); ok && startsSQL(q) {
+				add(q)
+				return
+			}
 		}
 	}
 	file, _, _ := strings.Cut(at, ":")
@@ -74,6 +85,63 @@ func review(a *database.Audit, p *source, call *ast.CallExpr, at string) {
 		}
 	case "handlers/web/sbom/download.go":
 		direct(nil)
+	case "handlers/api/variables/list.go":
+		for _, kind := range []string{"team", "server", "project", "environment"} {
+			direct(map[string]string{"kind": kind})
+		}
+	case "handlers/api/servers/settings.go", "internal/export/children.go":
+		// Read the actual alternatives for the server fields or the backup owners.
+		for _, f := range p.files {
+			if !(f.Pos() <= call.Pos() && call.End() <= f.End()) {
+				continue
+			}
+			last := ""
+			ast.Inspect(f, func(n ast.Node) bool {
+				stmt, ok := n.(*ast.AssignStmt)
+				if !ok || len(stmt.Lhs) != 1 || len(stmt.Rhs) != 1 || stmt.Pos() >= call.Pos() {
+					return true
+				}
+				name := types.ExprString(stmt.Lhs[0])
+				if name == "fields" || name == "owners" {
+					if value, ok := expand(p, stmt.Rhs[0], nil); ok {
+						if stmt.Tok == token.ADD_ASSIGN {
+							value = last + value
+						}
+						direct(map[string]string{name: value})
+						last = value
+					}
+				}
+				return true
+			})
+		}
+	case "internal/apiview/database_fields.go":
+		direct(nil)
+	case "internal/jobs/misc/delete_resource.go", "internal/jobs/backups/database_source.go", "internal/stopping/resource.go":
+		for model, table := range stopping.Tables {
+			server, own := "NULL::bigint", "NULL::bigint"
+			if model == "Service" {
+				server, own = "server_id", "r.server_id"
+			}
+			direct(map[string]string{"table": table, "r.Table": table, "server": server, "own": own})
+		}
+	case "internal/jobs/servers/manager.go":
+		direct(map[string]string{"paid": "", "strconv.Itoa(serverBatch)": "500"})
+	case "internal/jobs/misc/delete_backups.go", "internal/jobs/backups/moving.go", "internal/backupschedules/destinations.go",
+		"handlers/web/backups/volume_executions.go", "handlers/web/dashboard/backups.go", "handlers/web/s3storages/backups.go":
+		for _, k := range []backupstorage.Kind{backupstorage.Database, backupstorage.Volume} {
+			table, name := k.Replicas, "''"
+			if file == "handlers/web/dashboard/backups.go" {
+				table = k.Executions
+				if k.ScheduleKey == backupstorage.Database.ScheduleKey {
+					name = "COALESCE(database_name,'')"
+				}
+			}
+			direct(map[string]string{
+				"s.Executions": k.Executions, "s.ScheduleKey": k.ScheduleKey, "s.Replicas": k.Replicas, "s.Schedules": k.Schedules,
+				"table": table, "foreign": k.ScheduleKey, "name": name, "r.executions": k.Executions,
+				"d.Kind": strings.TrimSuffix(k.ScheduleKey, "_id"), "kind.pivot": k.Destinations, "kind.key": k.DestinationID,
+			})
+		}
 	case "handlers/web/backups/volume.go":
 		if strings.HasSuffix(types.ExprString(call.Fun), ".QueryRowContext") {
 			for _, k := range []backupstorage.Kind{backupstorage.Database, backupstorage.Volume} {
@@ -103,6 +171,15 @@ func review(a *database.Audit, p *source, call *ast.CallExpr, at string) {
 	}
 }
 
+func startsSQL(value string) bool {
+	head, _, _ := strings.Cut(strings.TrimSpace(value), " ")
+	switch head {
+	case "WITH", "SELECT", "DELETE", "UPDATE", "INSERT":
+		return true
+	}
+	return false
+}
+
 // Use real go-redis argument encoding and the SQLite hook, with a temporary
 // store. Run pipeline members alone too, since the first error stops a pipeline.
 func checkRedis(t *testing.T) {
@@ -118,11 +195,11 @@ func checkRedis(t *testing.T) {
 	}
 	p := c.Pipeline()
 	p.StrLen(ctx, key)
-	p.GetRange(ctx, key, 0, 64)
+	p.GetRange(ctx, key, 0, 255)
 	_, err = p.Exec(ctx)
 	fmt.Printf("STORE pipeline error=%v\n", err)
 	record(c.StrLen(ctx, key))
-	record(c.GetRange(ctx, key, 0, 64))
+	record(c.GetRange(ctx, key, 0, 255))
 	record(c.HGetAll(ctx, key))
 	record(c.SetNX(ctx, key, 1, 0))
 	record(c.SetNX(ctx, key, 1, time.Hour))
@@ -130,6 +207,7 @@ func checkRedis(t *testing.T) {
 	record(c.SetArgs(ctx, key+"2", 2, redis.SetArgs{Mode: "NX", TTL: time.Millisecond}))
 	record(c.ZRange(ctx, key, 0, -1))
 	record(c.Scan(ctx, 0, key+"*", 1000))
+	record(c.Keys(ctx, key+"?*"))
 	p = c.TxPipeline()
 	p.SetNX(ctx, "timer", 1, time.Hour)
 	p.SetNX(ctx, "bytes", 0, time.Hour)
