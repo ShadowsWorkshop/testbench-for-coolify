@@ -50,7 +50,7 @@ def _template(bench, template):
     variables = {item["key"]: item["value"] for item in bench.api("GET", route + "/envs")
                  if isinstance(item.get("value"), str)}
     config = compose_config(text, variables)
-    check(isinstance(config, dict), "Docker Compose could not render the generated file")
+    check(isinstance(config, dict), f"Docker Compose could not render the generated file: {config}")
     return config["services"]
 
 
