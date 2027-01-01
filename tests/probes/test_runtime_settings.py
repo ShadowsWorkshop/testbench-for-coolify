@@ -1,4 +1,5 @@
 """Compare saved settings with the next deployment on the disposable runner."""
+import json
 import os
 import re
 import subprocess
@@ -9,7 +10,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..bench import CheckFailed, check, docker, name, wait
-from ..deployment import create, encoded, queue, set_marker
+from ..deployment import DOCKERFILE, create, encoded, queue, set_marker
 from ..running import database, host, inspect, proxy, service, skipped_start
 from ..workloads import healthy
 from .test_compose_apps import deploy as _compose_deploy, part as _compose_part, register as _compose_register
@@ -117,7 +118,7 @@ def _save(bench, route, **fields):
     _read(bench, route, fields)
 
 
-def _deploy(bench, route, old=None, expected="finished", health_port=None):
+def _deploy(bench, route, old=None, expected="finished", health_port=None, timeout=45):
     app = route.split("/")[1]
     job = queue(bench, app)
     bench.step = "Wait for the deployment result"
@@ -153,7 +154,7 @@ def _deploy(bench, route, old=None, expected="finished", health_port=None):
         return True
 
     try:
-        wait(finished, "the deployment result", 45)
+        wait(finished, "the deployment result", timeout)
     except CheckFailed as error:
         if health_port and str(error).startswith("Expected the deployment result within"):
             raise CheckFailed(f"Deployment did not finish in time. {diagnostic}") from None
@@ -713,3 +714,68 @@ def test_PRRT_36(bench):
     row, = _restart(bench, route, old)
     check(row["HostConfig"]["RestartPolicy"]["MaximumRetryCount"] == 0,
           "Docker kept the retry limit from the removed restart policy")
+
+
+def _default_health_app(bench, ipv6):
+    host(bench)
+    dockerfile = DOCKERFILE
+    if ipv6:
+        instructions, command = DOCKERFILE.rsplit("CMD ", 1)
+        args = json.loads(command)
+        args[-1] = args[-1].removesuffix("h.HTTPServer(('',8080), h.SimpleHTTPRequestHandler).serve_forever()")
+        args[-1] += """
+import socket
+import threading
+
+class IPv6Server(h.HTTPServer):
+    address_family = socket.AF_INET6
+
+    def server_bind(self):
+        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        super().server_bind()
+
+ipv4 = h.HTTPServer(("0.0.0.0", 8080), h.SimpleHTTPRequestHandler)
+ipv6 = IPv6Server(("::", 8080), h.SimpleHTTPRequestHandler)
+threading.Thread(target=ipv6.serve_forever, daemon=True).start()
+ipv4.serve_forever()
+"""
+        dockerfile = instructions + "CMD " + json.dumps(args) + "\n"
+    _, app, _, _ = create(bench, dockerfile=dockerfile)
+    route = "applications/" + app
+    bench.step = "Read the new application's health check defaults"
+    before = bench.api("GET", route)
+    check(before.get("health_check_host") == "localhost", "The new application's health host is not localhost")
+    check(before.get("health_check_enabled") is False, "The new application did not have its health check disabled")
+    _save(bench, route, health_check_enabled=True)
+    after = bench.api("GET", route)
+    check(all(after.get(key) == value for key, value in before.items()
+              if key.startswith("health_check_") and key != "health_check_enabled"),
+          "Enabling the health check changed another health setting")
+    return _deploy(bench, route, health_port=8080, timeout=90)
+
+
+def test_PRRT_37(bench):
+    """Deploy an IPv4-only application after enabling its default HTTP health check."""
+    _healthy(_default_health_app(bench, ipv6=False))
+
+
+def test_PRRT_38(bench):
+    """Deploy a dual-stack application after enabling its default HTTP health check."""
+    row = _default_health_app(bench, ipv6=True)
+    _healthy(row)
+    bench.step = "Check both fixture listeners from inside the container"
+    code = """
+import http.client
+
+for host in ("127.0.0.1", "::1"):
+    client = http.client.HTTPConnection(host, 8080, timeout=2)
+    client.request("GET", "/")
+    if client.getresponse().status != 200:
+        raise SystemExit(1)
+print("both answered")
+"""
+    try:
+        answered = docker("exec", row["Id"], "python", "-c", code)
+    except subprocess.CalledProcessError:
+        answered = ""
+    check(answered == "both answered", "Both IPv4 and IPv6 fixture listeners did not answer HTTP")
