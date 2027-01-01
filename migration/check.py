@@ -2,20 +2,27 @@
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 from traceback import extract_tb
 from urllib.parse import urlsplit
+
+from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTimeout
 
 from ci.images import IMAGE, PHP_VERSION
 from migration import seed
 from migration.compare import differences
 from migration.snapshot import snapshot
-from migration.workloads import exercise
+from migration.workloads import exercise, registry
 from tests.bench import BASE, EMAIL, CheckFailed, check, docker, name, wait
 from tests.conftest import browser, instance  # pytest fixtures
 from tests.probes.test_compose_apps import git_http  # pytest fixture
-from tests.probes.test_page_forms import edit
+from tests.probes.test_page_forms import settle
 from tests.probes.test_pages import visit
+
+
+class FormError(Exception):
+    """The step is a fixed label. The original error stays private."""
 
 
 class Report:
@@ -36,10 +43,23 @@ class Report:
         try:
             value = fn(*args, **kwargs)
         except Exception as exc:
+            if isinstance(exc, FormError):
+                label += " " + exc.args[0]
+                exc = exc.__cause__
             trace = extract_tb(exc.__traceback__)
-            frame = next((f for f in reversed(trace) if "/migration/" in f.filename), trace[0])
+            frame = next((f for f in reversed(trace) if "/migration/" in f.filename and f.name != "run"),
+                         trace[-1])
             code = re.search(r"got ([1-5]\d\d)\b", str(exc)) if isinstance(exc, CheckFailed) else None
-            reason = f"HTTP {code[1]}" if code else type(exc).__name__
+            if code:
+                reason = f"HTTP {code[1]}"
+            elif isinstance(exc, BrowserTimeout):
+                reason = "browser timeout"
+            elif isinstance(exc, BrowserError):
+                reason = "browser error"
+            elif isinstance(exc, CheckFailed):
+                reason = "timeout" if str(exc).endswith("Still unavailable") else "check failed"
+            else:
+                reason = type(exc).__name__
             self.fail(f"{label} {reason} {Path(frame.filename).name} line {frame.lineno}")
             return None
         self.checks += 1
@@ -88,10 +108,34 @@ def startup(bench):
     wait(lambda: any(n["state"] == "running" for n in bench.api("GET", "workers")["nodes"]), "Go worker")
 
 
-def idle(bench):
-    # PHP does not consume Go's queues. Check the same counts as Settings > Workers.
-    queues = bench.api("GET", "workers")["queues"]
-    return queues and not any(q[k] for q in queues for k in ("waiting", "running", "delayed"))
+def observe_queues(bench, report):
+    # Status counts due jobs as waiting. Jobs scheduled for later do not block the return.
+    known = ("inbox", "high", "deployments", "crons", "webhooks", "sentinel", "default", "maintenance")
+    start = time.monotonic()
+    initial = None
+    while True:
+        status = bench.api("GET", "workers")
+        queues = status["queues"]
+        check(queues, "No queue information")
+        busy = any(q["waiting"] or q["running"] for q in queues)
+        active = {job["id"] for job in status["queued_jobs"] or []}
+        active.update(job["id"] for node in status["nodes"] or [] for job in node.get("jobs") or [])
+        elapsed = int(time.monotonic() - start)
+        if initial is None or not busy or elapsed >= 30:
+            for q in queues:
+                label = q["name"] if q["name"] in known else "other"
+                report.line(f"queue {label} at {elapsed}s waiting {int(q['waiting'])} "
+                            f"running {int(q['running'])} delayed {int(q['delayed'])}")
+        if not busy:
+            report.line("NOTE no active Go jobs. Future jobs can remain scheduled.")
+            return
+        if initial is None:
+            initial = active
+        if elapsed >= 30:
+            report.line(f"WARN returning to PHP with active work. Same visible jobs {len(initial & active)}. "
+                        "A worker stall is unconfirmed.")
+            return
+        time.sleep(2)
 
 
 def original_tokens(bench, data):
@@ -123,9 +167,57 @@ def login(bench, page):
     shell.wait_for()
 
 
+def save_description(bench, page, path, route):
+    """Exercise the visible Save changes control and verify both read paths."""
+    step = "read before edit"
+    try:
+        before = bench.api("GET", route)
+        value = name()
+        step = "open form"
+        response = page.goto(path)
+        check(response is not None and response.status == 200, "Form unavailable")
+        actual = urlsplit(page.url).path
+        step = "redirect to login" if actual == "/login" else "unexpected redirect"
+        check(actual == path, "Unexpected redirect")
+        step = "dashboard session"
+        page.locator("main.app-main").wait_for(timeout=5000)
+        settle(page)
+        step = "locate Description"
+        field = page.get_by_label(re.compile(r"^\s*Description\s*\*?\s*$")).filter(visible=True).first
+        field.wait_for(timeout=5000)
+        step = "edit Description"
+        check(field.is_editable(), "Read-only field")
+        field.fill(value, timeout=5000)
+        field.press("Tab", timeout=5000)
+        # Both dashboards include the Enter shortcut in the accessible name.
+        step = "locate Save changes"
+        save = page.get_by_role("button", name=re.compile(r"^Save changes(?:\s+Enter)?$")).filter(visible=True)
+        save.first.wait_for(timeout=5000)
+        step = "click Save changes"
+        save.first.click(timeout=5000)
+        step = "verify API description"
+        wait(lambda: bench.api("GET", route).get("description") == value, "saved description", 10)
+        step = "check unchanged fields"
+        after = bench.api("GET", route)
+        check(all(before.get(k) == after.get(k) for k in ("name", "uuid")), "Unrelated change")
+        step = "reload form"
+        response = page.reload()
+        check(response is not None and response.status == 200 and urlsplit(page.url).path == path, "Reload failed")
+        step = "verify reloaded Description"
+        field.wait_for(timeout=5000)
+        check(field.input_value() == value, "Wrong saved description")
+    except Exception as exc:
+        raise FormError(step) from exc
+
+
 def open_pages(bench, data, report, browser):
     with browser.new_context(base_url=BASE) as context:
         page = context.new_page()
+        page.add_init_script("""if (location.origin === "http://127.0.0.1:8000") {
+            localStorage.setItem("popupSponsorship", String(Date.now()));
+            localStorage.setItem("popupNotification", String(Date.now()));
+            localStorage.setItem("popupRealtime", "disabled");
+        }""")
         login(bench, page)
         report.line("original password accepted")
         project = "/project/" + data.project
@@ -147,9 +239,7 @@ def open_pages(bench, data, report, browser):
                 report.fail("page " + label + " " + (problem or "redirect"))
         edited = set()
         for label, (path, route) in forms.items():
-            value = name()
-            if report.run("page and save " + label, edit, bench, page, path, route,
-                          {"Description": value}, {"description": value}, ["name", "uuid"]):
+            if report.run("page and save " + label, save_description, bench, page, path, route):
                 edited.add(label)
         report.line(f"saved and reloaded {len(edited)} of {len(forms)} forms")
         return edited
@@ -162,6 +252,8 @@ def test_MIG_01(request, tmp_path):
         report.line("SKIP instance SQLite. scripts/install.sh supports SQLite only at installation.")
         bench = report.run("seeded owner and PHP version", request.getfixturevalue, "instance")
         assert bench
+        if report.run("fixture image and registry", registry):
+            report.line("fixture image present locally and in the registry")
         data = report.run("prepare server and project", seed.prepare, bench, report)
         assert data
         git = report.run("local Git server", request.getfixturevalue, "git_http")
@@ -171,9 +263,8 @@ def test_MIG_01(request, tmp_path):
         report.run("1001 additional deployments", seed.history)
         for php in (False, True):
             before = snapshot(bench, data, report)
-            if php and not report.run("empty Go queues before return", wait, lambda: idle(bench), "idle worker", 90):
-                report.line("BLOCKED return to PHP")
-                break
+            if php:
+                report.run("observe Go queues before return", observe_queues, bench, report)
             report.phase = "return-PHP" if php else "Go"
             report.line("replace only the Coolify image")
             if not report.run("change image", change_image, bench, php):

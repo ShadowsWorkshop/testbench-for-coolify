@@ -5,15 +5,22 @@ import time
 
 import httpx
 
-from migration.seed import DATABASES, FILE, VOLUME
+from migration.seed import DATABASES, VOLUME
 from tests.bench import check, docker, name, wait
 from tests.deployment import queue, response_at
 from tests.probes import test_running_backups as backups
 from tests.probes.test_running_apps import file_bytes
 from tests.probes.test_schedules import _history
 from tests.probes.test_variables_scope import _expect, _terminal
-from tests.running import inspect
+from tests.running import IMAGE, inspect
 from tests.workloads import postgres, service_action
+
+
+def registry():
+    check(docker("image", "inspect", "--format", "{{.Id}}", IMAGE), "Local fixture missing")
+    repository, tag = IMAGE.split("/", 1)[1].rsplit(":", 1)
+    reply = response_at(f"http://127.0.0.1:5000/v2/{repository}/tags/list")
+    check(reply is not None and reply.status_code == 200 and tag in reply.json()["tags"], "Registry tag missing")
 
 
 def containers(data):
@@ -88,15 +95,36 @@ def verify_web(bench, data, label, previous=None):
         if not row or row["State"]["StartedAt"] == previous:
             return
         result = answer(row, label)
-        if result and result[0] == 200 and (label == "template" or result[1] == data.markers[label].encode()):
-            return row
+        if result and result[0] == 200:
+            return row, result[1]
 
-    row = wait(ready, "a fresh process with the expected HTTP response", 35)
+    row, body = wait(ready, "a fresh process with HTTP 200", 35)
+    if label != "template":
+        check(body == data.markers[label].encode(), "HTTP marker changed")
     if label == "image":
         _expect(bench, row, LOCKED=data.secret, FROM_TEAM="shared", FROM_PROJECT="shared",
                 FROM_ENVIRONMENT="shared", FROM_SERVER="shared", PREVIEW_VALUE="live")
-        check(file_bytes(row, "/bench/setting.txt") == FILE.encode(), "File content changed")
+        check(file_bytes(row, "/bench/setting.txt") == data.file, "File content changed")
     return row
+
+
+def deploy(bench, uuid):
+    result, = bench.api("POST", "deploy", 200, {"uuid": uuid, "force": True})["deployments"]
+    check(result["resource_uuid"] == uuid, "Wrong deployment target")
+    return result
+
+
+def deploy_service(bench, uuid):
+    activity = deploy(bench, uuid)["activity_id"]
+
+    def finished():
+        status = bench.api("GET", f"services/{uuid}/activities/{activity}")["status"]
+        if status in ("queued", "in_progress"):
+            return False
+        check(status == "finished", "Service deployment failed")
+        return True
+
+    wait(finished, "service deployment", 120)
 
 
 def web_action(bench, data, label, action):
@@ -112,12 +140,16 @@ def web_action(bench, data, label, action):
         if action == "start":
             deployment = bench.api("POST", route + "/start", 200, {})["deployment_uuid"]
         elif action == "deploy":
-            result = bench.api("POST", "deploy", 200, {"uuid": uuid, "force": True})
-            deployment = result["deployments"][0]["deployment_uuid"]
+            deployment = deploy(bench, uuid)["deployment_uuid"]
         else:
             deployment = queue(bench, uuid, restart=True)
-        data.deployments.setdefault(label, []).append(deployment)
-        _terminal(bench, deployment)
+        history = data.deployments.setdefault(label, [])
+        check(deployment and deployment not in history, "Deployment ID was reused")
+        history.append(deployment)
+        record = _terminal(bench, deployment)
+        check(record["deployment_uuid"] == deployment, "Wrong deployment result")
+    elif action == "deploy":
+        deploy_service(bench, uuid)
     else:
         service_action(bench, uuid, action)
     verify_web(bench, data, label, row["State"]["StartedAt"] if row else None)
@@ -130,10 +162,15 @@ def databases(bench, data, report, action):
         if engine not in data.routes:
             continue
         route = data.routes[engine]
-        if report.run(engine + " request " + action, bench.api, "POST", route + "/" + action, 200, {}):
-            waiting[engine] = {row["State"]["StartedAt"] for row in before.get(engine, [])}
+        if action == "deploy":
+            accepted = report.run(engine + " request deploy", deploy, bench, route.split("/")[1])
+        else:
+            accepted = report.run(engine + " request " + action, bench.api, "POST", route + "/" + action, 200, {})
+        if accepted:
+            waiting[engine] = before.get(engine, [])
 
     # Poll all engines together. One unavailable engine must not take a timeout from every other one.
+    verified = 0
     end = time.monotonic() + 125
     while waiting and time.monotonic() < end:
         current = containers(data)
@@ -142,18 +179,26 @@ def databases(bench, data, report, action):
             if action == "stop":
                 if rows:
                     continue
-            elif (len(rows) != 1 or rows[0]["State"]["StartedAt"] in previous
-                  or rows[0]["State"].get("Health", {}).get("Status", "healthy") != "healthy"):
-                continue
+            else:
+                if len(rows) != 1 or rows[0]["State"].get("Health", {}).get("Status", "healthy") != "healthy":
+                    continue
+                if any(old["State"]["StartedAt"] == rows[0]["State"]["StartedAt"] for old in previous):
+                    continue
+                if action == "deploy" and any(old["Id"] == rows[0]["Id"] for old in previous):
+                    continue
             status = report.run(engine + " status", bench.api, "GET", data.routes[engine])
             wanted = ("exited", "stopped") if action == "stop" else ("running",)
-            if not status or (status.get("status") or "").startswith(wanted):
+            if not status:
+                del waiting[engine]
+            elif (status.get("status") or "").startswith(wanted):
+                verified += 1
                 del waiting[engine]
         if waiting:
             time.sleep(2)
     for engine in waiting:
         report.fail(engine + " " + action + " did not settle")
-    report.line("database " + action + " complete, unsettled " + str(len(waiting)))
+    report.line(f"database {action} verified {verified} of {len(DATABASES)}")
+    return verified
 
 
 def edit(bench, route):
@@ -200,19 +245,27 @@ def exercise(bench, data, report, seed=False, edited=()):
                 report.run("API edit " + label, edit, bench, route)
     if seed:
         databases(bench, data, report, "start")
+    else:
+        # Coolify replaces each running database container on deployment. Check its ID and start time.
+        deployed = databases(bench, data, report, "deploy")
     for label, route in data.routes.items():
         if label in DATABASES:
             continue
-        app = route.startswith("applications/")
-        actions = ["deploy"] if app else ["start"]
-        if not seed:
-            actions = (["deploy"] if app else []) + ["restart", "stop", "start"]
+        if seed:
+            actions = ["deploy"] if route.startswith("applications/") else ["start"]
+        else:
+            actions = ["deploy", "restart", "stop", "start"]
         for action in actions:
-            if not report.run(label + " " + action, web_action, bench, data, label, action) and action == "stop":
+            ok = report.run(label + " " + action, web_action, bench, data, label, action)
+            if not seed and action == "deploy" and ok:
+                deployed += 1
+                report.line(label + " fresh deployment verified")
+            if not ok and action == "stop":
                 report.fail(label + " start blocked by stop")
                 break
         report.line(label + " actions checked")
     if not seed:
+        report.line(f"fresh deployments verified {deployed} of {len(data.routes)} PHP resources")
         for action in ("restart", "stop", "start"):
             databases(bench, data, report, action)
     if data.task:

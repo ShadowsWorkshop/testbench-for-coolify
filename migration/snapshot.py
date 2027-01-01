@@ -36,7 +36,8 @@ def routes(data):
         yield "server/" + item, server + "/" + item
     for label, route in data.routes.items():
         yield label, route
-        yield label + "/logs", route + "/logs?lines=5"
+        if not route.startswith("services/"):
+            yield label + "/logs", route + "/logs?lines=5"
         children = {
             "applications": "envs storages tags scheduled-tasks destinations previews rollback-images config/export",
             "databases": "envs storages tags backups",

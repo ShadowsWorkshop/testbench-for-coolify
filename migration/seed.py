@@ -1,5 +1,6 @@
 """Create the PHP fixtures on the disposable runner before either image change."""
 from secrets import token_hex
+from urllib.parse import urlencode
 
 from tests.bench import check, docker, name, token
 from tests.deployment import DOCKERFILE, encoded
@@ -89,6 +90,17 @@ def prepare(bench, report):
     return data
 
 
+def mounted_file(bench, route, report):
+    uuid = file_storage(bench, route, FILE)
+    rows = bench.api("GET", route + "/storages")["file_storages"]
+    saved = next(row["content"] for row in rows if row["uuid"] == uuid)
+    # PHP TrimStrings exempts variable values but trims the content of a file.
+    check(saved in (FILE, FILE.strip()), "Unexpected PHP file content")
+    if saved != FILE:
+        report.line("NOTE PHP trimmed the file on creation")
+    return saved.encode()
+
+
 def variables(bench, data, route, report):
     for scope, key in data.shared.items():
         report.run("shared " + scope, _save, bench, route, "FROM_" + scope.upper(), _ref(scope, key))
@@ -106,7 +118,7 @@ def variables(bench, data, route, report):
     report.run("tag", bench.api, "POST", route + "/tags", 201, {"tag_name": name()})
     report.run("persistent volume", bench.api, "POST", route + "/storages", 201,
                dict(type="persistent", name="data", mount_path=VOLUME))
-    report.run("file mount", file_storage, bench, route, FILE)
+    data.file = report.run("create and read file mount", mounted_file, bench, route, report)
     data.task = report.run("scheduled task", _task, bench, route, COMMAND, "0 0 * * *",
                            enabled=False, use_shell=True)
 
@@ -145,8 +157,11 @@ volumes:
     published = repo and report.run("publish Git fixture", repo.publish, {COMPOSE: compose, "Dockerfile": DOCKERFILE})
     apps = {
         "image": ("dockerimage", dict(docker_registry_image_name=IMAGE.rsplit(":", 1)[0],
-                                     docker_registry_image_tag="1", ports_exposes="8080")),
-        "dockerfile": ("dockerfile", dict(dockerfile=encoded(DOCKERFILE))),
+                                     docker_registry_image_tag="1", ports_exposes="8080",
+                                     health_check_host="127.0.0.1")),
+        # FIXTURE_PREFIX is a public Dockerfile ARG, not a BuildKit secret.
+        "dockerfile": ("dockerfile", dict(dockerfile=encoded(DOCKERFILE), use_build_secrets=False,
+                                          health_check_host="127.0.0.1")),
     }
     if published:
         git = dict(git_repository=repo.url, git_branch="main", is_git_shallow_clone_enabled=False,
@@ -181,7 +196,10 @@ volumes:
             for group in ("applications", "databases"):
                 rows = report.run(label + " parts", bench.api, "GET", route + "/" + group)
                 for index, part in enumerate(reads._rows(rows, group), 1):
-                    data.details[f"{label}/{group}[{index}]"] = route + "/" + group + "/" + part["uuid"]
+                    key = f"{label}/{group}[{index}]"
+                    data.details[key] = route + "/" + group + "/" + part["uuid"]
+                    query = urlencode({"lines": 5, "sub_service_name": part["name"]})
+                    data.details[key + "/logs"] = route + "/logs?" + query
     for group, failures in data.failed.items():
         for failure in failures:
             report.fail(group + " " + failure)
