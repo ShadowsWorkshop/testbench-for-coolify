@@ -111,7 +111,8 @@ def test_PRDB_05(bench):
     """Back up a PostgreSQL database that has a custom port in its configuration."""
     route, uuid = _started(bench, "postgresql", POSTGRES, postgres_conf=_encoded("port = 5433\n"))
     bench.step = "Query PostgreSQL on the custom port"
-    script = 'psql -p 5433 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -XAtqc "SHOW port"'
+    # The temporary server of the first start does not listen on TCP.
+    script = 'psql -h 127.0.0.1 -p 5433 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -XAtqc "SHOW port"'
     wait(lambda: _query(uuid, script) == "5433", "PostgreSQL on the custom port", 30)
     schedule = _backup_now(bench, route)
     rows = wait(lambda: _backup_runs(bench, route, schedule), "a completed backup", 90)
