@@ -1,0 +1,94 @@
+name: Coolify migration with open work
+
+on:
+  workflow_dispatch:
+    inputs:
+      case:
+        description: Migration case
+        type: choice
+        required: true
+        default: all
+        options: [all, MW-01, MW-02, MW-03, MW-04, MW-05, MW-06, MW-07, MW-08, MW-09]
+  push:
+    branches: [migration-work]
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      cases: ${{ steps.pin.outputs.cases }}
+      php: ${{ steps.pin.outputs.php }}
+      go: ${{ steps.pin.outputs.go }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - id: pin
+        env:
+          SELECTED: ${{ inputs.case || 'all' }}
+        run: |
+          PYTHONPATH=ci python3 - <<'PY' >> "$GITHUB_OUTPUT" 2>/dev/null
+          import json, os
+          from plan import PHP_VERSION, resolve
+          cases = [f"MW-{n:02d}" for n in range(1, 10)]
+          choice = os.environ["SELECTED"]
+          if choice != "all":
+              if choice not in cases:
+                  raise ValueError()
+              cases = [choice]
+          print("cases=" + json.dumps(cases))
+          print("php=" + resolve(PHP_VERSION, php=True))
+          print("go=" + resolve("go"))
+          PY
+
+  migration:
+    needs: plan
+    name: ${{ matrix.case }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        case: ${{ fromJSON(needs.plan.outputs.cases) }}
+    env:
+      DATABASE: postgres
+      CLUSTER: php
+      CASES: DEP-01
+      BROWSER: 'false'
+      DIGEST: ${{ needs.plan.outputs.php }}
+      GO_DIGEST: ${{ needs.plan.outputs.go }}
+      WORK_CASE: ${{ matrix.case }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare a new PHP instance and the Go image
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          docker pull "ghcr.io/coollabsio/coolify@$GO_DIGEST" >/dev/null 2>&1 &
+          pull=$!
+          bash ci/prepare.sh 2>&1 | awk '/^::add-mask::Aa1-[a-f0-9]+!$/ {print; fflush()}'
+          wait "$pull"
+      - name: Switch to Go and back on the same PostgreSQL and Redis
+        timeout-minutes: 6
+        run: python -m migration_work.run "$WORK_CASE" >/dev/null 2>&1
+      - name: Report each phase even if setup or a switch failed
+        if: always()
+        shell: bash
+        run: |
+          result=0
+          for phase in PHP Go return-PHP; do
+            file="$RUNNER_TEMP/migration-$phase"
+            if [[ -s "$file" ]]; then
+              printf 'SUMMARY: %s %s %s\n' "$WORK_CASE" "$phase" "$(<"$file")"
+            else
+              printf 'SUMMARY: %s %s BLOCKED setup or time limit\n' "$WORK_CASE" "$phase"
+              result=1
+            fi
+          done
+          exit "$result"
