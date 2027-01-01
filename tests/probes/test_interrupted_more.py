@@ -11,8 +11,11 @@ from ..deployment import create, encoded, queue, set_marker
 from ..running import host, inspect, proxy
 from .test_copies import _mv_clone, _mv_running_status
 from .test_interrupted_work import _api_ready, _container_state, _php_observation, _runner, _say
+from .test_queue import _held, _one_build
+from .test_running_releases import (DATA, PR, completed, deploy_release, live_release, mounts, prepare,
+                                    preview, release_ids, request_release, serves_in_container, storage)
 from .test_running_parts import _web
-from .test_runtime_settings import _app, _deploy, _http
+from .test_runtime_settings import HTTP_HEALTH, _app, _deploy, _http, _save
 from .test_volume_restore import _history, _schedule, _start
 
 ACTIVE = {"queued", "pending", "in_progress", "running"}
@@ -167,13 +170,12 @@ def _running_app_rows(app):
     return [row for cid in ids if (row := inspect(cid)) and row["State"]["Running"]]
 
 
-def test_PRRT_70(bench, capsys):
-    """Converge on one live release after Coolify stops during the rolling drain."""
+def _armed_rollout(bench, drain=90):
     _runner()
     proxy(bench)
     hostname = name() + ".127.0.0.1.sslip.io"
     route, original, old = _app(bench, domains="http://" + hostname, health_check_enabled=True,
-                                rolling_update_drain_seconds=90)
+                                rolling_update_drain_seconds=drain)
     _http(bench, hostname, original)
     app = route.split("/")[1]
     updated = name()
@@ -191,6 +193,13 @@ def test_PRRT_70(bench, capsys):
         return None
 
     replacement = wait(draining, "old and healthy replacement containers during the drain", 45)
+    return route, hostname, original, updated, old, replacement, job
+
+
+def test_PRRT_70(bench, capsys):
+    """Converge on one live release after Coolify stops during the rolling drain."""
+    route, hostname, original, updated, old, replacement, job = _armed_rollout(bench)
+    app = route.split("/")[1]
     _restart(bench, seconds=0)
     bench.step = "Check runtime reconciliation after the interrupted rolling update"
     started = time.monotonic()
@@ -234,7 +243,7 @@ def _pause_clone(volume):
 
 def _cloned_source(bench, capsys, kind):
     _runner()
-    if bench.php:
+    if bench.php and kind == "application":
         pytest.skip("This checks Go's recovery work queued by the outgoing worker")
     if kind == "service":
         route, row = _volume_service(bench)
@@ -277,5 +286,193 @@ def test_PRRT_71(bench, capsys):
 
 
 def test_PRRT_72(bench, capsys):
-    """Restore a Go service when Coolify restarts during its volume clone."""
+    """Restore a service when Coolify restarts during its volume clone."""
     _cloned_source(bench, capsys, kind="service")
+
+
+def _domain_answer(hostname, markers):
+    try:
+        reply = httpx.get("http://127.0.0.1/", headers={"Host": hostname}, timeout=2, trust_env=False)
+        return reply.status_code, markers.get(reply.text, "other")
+    except httpx.TransportError:
+        return "unavailable", "none"
+
+
+def _container_names(app):
+    return docker("ps", "-a", "--filter", f"label=coolify.applicationUuid={app}",
+                  "--format", "{{.Names}}").splitlines()
+
+
+def test_PRRT_73(bench, capsys):
+    """Remove both previous containers when deploying after an interrupted rolling update."""
+    route, hostname, original, updated, old, replacement, interrupted = _armed_rollout(bench)
+    app = route.split("/")[1]
+    _restart(bench, seconds=0)
+    bench.step = "Read both previous container names and the domain before deploying again"
+    wait(lambda: bench.api("GET", "deployments/" + interrupted)["status"] not in ACTIVE,
+         "the interrupted deployment to settle", 45)
+    previous = {row["Name"].lstrip("/") for row in (old, replacement)}
+    markers = {original: "original", updated: "interrupted replacement"}
+    _say(capsys, f"Before retry: containers={_container_names(app)}, domain={_domain_answer(hostname, markers)}")
+    final = name()
+    markers[final] = "retry release"
+    _save(bench, route, rolling_update_drain_seconds=0)
+    set_marker(bench, app, final)
+    retry = queue(bench, app)
+    bench.step = "Check the next deployment, old container names and actual HTTP replies"
+    latest = ""
+
+    def converged():
+        nonlocal latest
+        status = bench.api("GET", "deployments/" + retry)["status"]
+        names = _container_names(app)
+        answers = [_domain_answer(hostname, markers) for _ in range(3)]
+        latest = f"retry={status}, containers={names}, domain replies={answers}"
+        _say(capsys, latest)
+        check(status in ACTIVE | {"finished"}, "The retry ended without success. " + latest)
+        return status == "finished" and len(names) == 1 and not previous.intersection(names) and all(
+            answer == (200, "retry release") for answer in answers)
+
+    try:
+        wait(converged, "only the new release to remain after deploying again", 70)
+    except CheckFailed as error:
+        if str(error).startswith("Expected only the new release"):
+            raise CheckFailed("The retry did not remove both previous releases. " + latest) from None
+        raise
+
+
+def _cancel(bench, job):
+    bench.step = "Cancel the active deployment through the API"
+    bench.api("POST", f"deployments/{job}/cancel", 200, {})
+    check(bench.api("GET", "deployments/" + job)["status"] == "cancelled-by-user",
+          "The API did not record the accepted cancellation")
+
+
+def test_PRRT_74(bench, capsys):
+    """Keep the original release after cancelling a healthy rolling replacement during its drain."""
+    route, hostname, original, updated, old, replacement, job = _armed_rollout(bench, drain=35)
+    app = route.split("/")[1]
+    _cancel(bench, job)
+    bench.step = "Check the live release after the original drain would have ended"
+    time.sleep(40)
+    running = _running_app_rows(app)
+    answers = [_domain_answer(hostname, {original: "original", updated: "cancelled replacement"}) for _ in range(4)]
+    detail = f"containers={_container_names(app)}, domain replies={answers}"
+    _say(capsys, detail)
+    check([row["Id"] for row in running] == [old["Id"]] and inspect(replacement["Id"]) is None
+          and all(reply == (200, "original") for reply in answers),
+          "Cancelling the rolling update did not restore the original release. " + detail)
+
+
+def test_PRRT_75(bench, capsys):
+    """Remove a cancelled first release even if its waiting health check can then pass."""
+    _runner()
+    proxy(bench)
+    hostname = name() + ".127.0.0.1.sslip.io"
+    host(bench)
+    _, app, _, marker = create(bench)
+    route = "applications/" + app
+    _save(bench, route, **(HTTP_HEALTH | {"health_check_path": "/prrt-ready",
+                                        "health_check_start_period": 30,
+                                        "domains": "http://" + hostname}))
+    job = queue(bench, app)
+    bench.step = "Find the first release while its health check is waiting"
+
+    def candidate():
+        if bench.api("GET", "deployments/" + job)["status"] not in ACTIVE:
+            return None
+        return next((row for row in _running_app_rows(app)
+                     if row["State"].get("Health", {}).get("Status") == "starting"), None)
+
+    row = wait(candidate, "the active first deployment's waiting container", 45)
+    _cancel(bench, job)
+    # The app can become ready independently of Coolify. A cancelled release must still not be promoted.
+    if inspect(row["Id"]):
+        try:
+            docker("exec", row["Id"], "touch", "/tmp/prrt-ready")
+        except subprocess.CalledProcessError:
+            pass
+    bench.step = "Check that the cancelled first release stays absent"
+    time.sleep(40)
+    reply = _domain_answer(hostname, {marker: "cancelled release"})
+    detail = f"containers={_container_names(app)}, domain reply={reply}"
+    _say(capsys, detail)
+    check(not _running_app_rows(app) and reply[1] != "cancelled release",
+          "The cancelled first release stayed live after its health check could pass. " + detail)
+
+
+def test_PRRT_76(bench, capsys):
+    """Stop a running pre-deployment hook when the user cancels the deployment."""
+    _runner()
+    route, _, old = _app(bench, health_check_enabled=True)
+    app = route.split("/")[1]
+    command = ("touch /tmp/prrt-hook-started; for i in $(seq 1 40); do "
+               "if test -f /tmp/prrt-hook-go; then printf 'ran' > /tmp/prrt-hook-effect; exit 0; fi; "
+               "sleep 0.5; done")
+    _save(bench, route, pre_deployment_command=command)
+    job = queue(bench, app)
+    bench.step = "Observe the pre-deployment hook waiting in the running application"
+
+    def exists(path):
+        try:
+            docker("exec", old["Id"], "test", "-f", path)
+            return True
+        except subprocess.CalledProcessError:
+            return False
+
+    wait(lambda: exists("/tmp/prrt-hook-started"), "the pre-deployment hook checkpoint", 35)
+    _cancel(bench, job)
+    docker("exec", old["Id"], "touch", "/tmp/prrt-hook-go")
+    bench.step = "Check that the old container remains and the cancelled hook cannot write its file"
+    time.sleep(8)
+    wrote = exists("/tmp/prrt-hook-effect")
+    _say(capsys, f"Hook wrote after cancel={wrote}, containers={_container_names(app)}")
+    check(not wrote and [row["Id"] for row in _running_app_rows(app)] == [old["Id"]],
+          "The pre-deployment hook still wrote to the running application after cancellation")
+
+
+def test_PRRT_77(bench, capsys):
+    """Delete a preview with a queued redeploy without leaving its container or volume behind."""
+    _runner()
+    app, production_marker = prepare(bench)
+    storage(bench, app)
+    _save(bench, "applications/" + app, is_preview_deployments_enabled=True)
+    production = deploy_release(bench, app)
+    bench.api("PATCH", f"applications/{app}/envs", 201,
+              {"key": "TEST_MARKER", "value": name(), "is_preview": True,
+               "is_runtime": True, "is_buildtime": False})
+    opened = preview(bench, app, "1")
+    completed(bench, opened["deployment_uuid"])
+    old_preview = live_release(bench, app, PR)
+    volume = mounts(old_preview).get(DATA, {}).get("Name")
+    prod_volume = mounts(production).get(DATA, {}).get("Name")
+    check(volume and prod_volume and volume != prod_volume, "The preview does not use a separate fixture volume")
+    with _one_build(bench) as started:
+        _, blocker = _held(bench, started, seconds=35)
+        queued = request_release(bench, app, pull_request_id=PR)
+        started.append(queued)
+        check(bench.api("GET", "deployments/" + queued)["status"] == "queued",
+              "The preview redeploy did not wait behind the other build")
+        bench.step = "Delete the preview before its queued deployment can start"
+        endpoint = f"applications/{app}/previews/{PR}"
+        bench.api("DELETE", endpoint, 200, {})
+        completed(bench, blocker)
+        bench.step = "Verify the removed preview stays gone after the server queue advances"
+        last = ""
+
+        def removed():
+            nonlocal last
+            status = bench.api("GET", "deployments/" + queued)["status"]
+            listed = bench.http.get(endpoint).status_code
+            containers = release_ids(app, PR, all_states=True)
+            volumes = set(docker("volume", "ls", "-q").splitlines())
+            last = (f"preview API={listed}, queued deployment={status}, preview containers={len(containers)}, "
+                    f"preview volume present={volume in volumes}, production volume present={prod_volume in volumes}")
+            return listed == 404 and status == "cancelled-by-user" and not containers and volume not in volumes and prod_volume in volumes
+
+        try:
+            wait(removed, "the deleted preview to stay absent after the queue advances", 45)
+        except CheckFailed:
+            raise CheckFailed("Preview deletion did not settle. " + last) from None
+    _say(capsys, last)
+    serves_in_container(bench, production, production_marker)
