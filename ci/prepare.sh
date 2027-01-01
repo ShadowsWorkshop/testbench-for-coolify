@@ -14,7 +14,7 @@ install_tools() {
   python -m pip install --only-binary=:all: --no-deps -r requirements.txt
   python -m pip check
   # The second-server module also has dashboard cases.
-  if [[ $BROWSER != true && ! " $CASES " =~ " PRSS-"(39|40|62|64|65|80|82|84|85|88)" " ]]; then return; fi
+  if [[ $BROWSER != true && ! " $CASES " =~ " PRSS-"(39|40|62|64|65|80|82|84|85|88|93)" " ]]; then return; fi
   # Hosted runners usually have the libraries needed by the headless shell.
   check_browser() {
     python -c 'from playwright.sync_api import sync_playwright
