@@ -11,6 +11,11 @@ from ..running import host, inspect, proxy
 from .test_compose_apps import (
     COMPOSE, IMAGE, Repository, docker_checked, git, git_http, part, read_env, register, run_in, web,
 )
+from .test_copies import _mv_create_app, _mv_get_file, _mv_put_file, _storage
+from .test_import_restore import POSTGRES, _db, _file, _query
+from .test_mounts import _matches, _mount, _update
+from .test_previews import _history
+from .test_services import service
 
 
 def _publish(bench, git_http, tmp_path, files):
@@ -739,3 +744,369 @@ def test_PRCQ_32(bench, git_http, tmp_path):
     bench.step = "Check that deploying the second application left the first container intact"
     check(current["Id"] == before["Id"] and read_env(current, "PRCQ_REVISION") == "one",
           "The second application replaced the first application container")
+
+
+
+def _import_result(bench, route, activity):
+    def ended():
+        state = bench.api("GET", f"{route}/imports/{activity}")["status"]
+        return state if state not in ("queued", "pending", "running", "in_progress") else None
+
+    return wait(ended, "the terminal import result", 32)
+
+
+def test_PRCQ_33(bench):
+    """Serialize two imports into the same PostgreSQL database or refuse the overlap."""
+    route, container = _db(bench, "postgresql", POSTGRES)
+    _query(container, "postgresql", "CREATE TABLE race_probe (marker text); INSERT INTO race_probe VALUES ('initial');")
+    first = _file("SELECT pg_sleep(7); UPDATE race_probe SET marker = 'first';\n")
+    second = _file("UPDATE race_probe SET marker = 'second';\n")
+    bench.step = "Queue the delayed import and immediately request the later import"
+    earlier = bench.api("POST", route + "/imports", 202, {"source": "server", "path": first})["id"]
+    later = bench.http.post(route + "/imports", json={"source": "server", "path": second})
+    if later.status_code != 202:
+        message = later.text.lower()
+        check(later.status_code in (400, 409, 422, 429) and
+              any(word in message for word in ("already", "in progress", "another", "busy", "running")),
+              f"The overlapping import returned unexpected HTTP {later.status_code}")
+        check(_import_result(bench, route, earlier) == "finished", "The first import did not finish")
+        later_id = bench.api("POST", route + "/imports", 202, {"source": "server", "path": second})["id"]
+    else:
+        later_id = later.json()["id"]
+        check(_import_result(bench, route, earlier) == "finished", "The first accepted import did not finish")
+    check(_import_result(bench, route, later_id) == "finished", "The later import did not finish")
+    bench.step = "Read the database after both imports finish"
+    check(_query(container, "postgresql", "SELECT marker FROM race_probe") == "second",
+          "The older import overwrote the result of the later import")
+
+
+def _live_application(bench, app):
+    bench.step = "Find the running application container"
+
+    def running():
+        active = containers(app)
+        return inspect(active[0]) if len(active) == 1 else None
+
+    return wait(running, "one running application container", 14)
+
+
+def test_PRCQ_34(bench):
+    """Mount the copied data when deploying a clone immediately after the create response."""
+    route, _ = _mv_create_app(bench)
+    app = route.split("/")[1]
+    _storage(bench, route, "/probe")
+    _deploy(bench, app, timeout=32)
+    source = _live_application(bench, app)
+    _mv_put_file(source, "source-data")
+    destination = bench.api("GET", f"servers/{bench.server}/destinations")[0]["uuid"]
+    title = name()
+    bench.step = "Clone the application with its volume and deploy the clone immediately"
+    clone = bench.api("POST", route + "/clone", 201, {
+        "destination_uuid": destination, "clone_volumes": True, "name": title})["uuid"]
+    _deploy(bench, clone, timeout=38)
+    target = _live_application(bench, clone)
+    bench.step = "Read the copied volume in the first running clone"
+    check(_mv_get_file(target) == "source-data", "The clone started without the copied volume data")
+    check(bench.api("GET", f"applications/{clone}")["name"] == title, "The volume copy changed the clone name")
+
+
+def test_PRCQ_35(bench):
+    """Keep the last of two file storage edits in the record and the first running container."""
+    route, _ = _mv_create_app(bench)
+    app = route.split("/")[1]
+    target = "/bench/race.txt"
+    storage = _mount(bench, app, target, content="created")
+    _update(bench, app, storage, content="older")
+    _update(bench, app, storage, content="newest")
+    _deploy(bench, app)
+    container = _live_application(bench, app)
+    bench.step = "Read the saved file content and compare it with its mount"
+
+    def matches():
+        row = next((entry for entry in bench.api("GET", route + "/storages")["file_storages"]
+                    if entry["uuid"] == storage), {})
+        return row.get("content") == "newest" and _matches(container, target, "newest")
+
+    wait(matches, "the latest saved content to reach the running container", 12)
+
+
+_GATED_GIT = """
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import time
+
+gate = Path("/gate")
+class Handler(SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.split("?", 1)[0].endswith("/info/refs"):
+            try:
+                (gate / "entered").touch(exist_ok=False)
+            except FileExistsError:
+                pass
+            else:
+                end = time.monotonic() + 28
+                while time.monotonic() < end and not (gate / "release").exists():
+                    time.sleep(0.05)
+        return super().do_GET()
+
+ThreadingHTTPServer(("", 8080), lambda *args: Handler(*args, directory="/repos")).serve_forever()
+"""
+
+
+@contextmanager
+def _hold_first_git_request(bench, repo, git_http, tmp_path):
+    directory, origin = git_http
+    gate = tmp_path / "git-gate"
+    gate.mkdir()
+    server = name()
+    gateway = origin.split("://", 1)[1].rsplit(":", 1)[0]
+    bench.step = "Start the fixture that can pause the first Git read"
+    docker_checked("Could not start the controlled Git server", "run", "-d", "--rm", "--name", server,
+                   "-p", f"{gateway}::8080", "-v", f"{directory}:/repos:ro", "-v", f"{gate}:/gate",
+                   IMAGE, "python", "-c", _GATED_GIT)
+    original = repo.url
+    try:
+        port = docker_checked("Could not read the controlled Git port", "port", server, "8080/tcp")
+        port = port.partition("\n")[0].rpartition(":")[2]
+        check(port.isdecimal(), "The controlled Git server has no port")
+        address = f"http://{gateway}:{port}"
+
+        def ready():
+            try:
+                return httpx.get(address + "/", timeout=2, trust_env=False).status_code == 200
+            except httpx.TransportError:
+                return False
+
+        wait(ready, "the controlled Git server to answer", 10)
+        repo.url = address + "/" + original.rsplit("/", 1)[1]
+        yield gate
+    finally:
+        (gate / "release").touch()
+        repo.url = original
+        with suppress(CheckFailed):
+            docker_checked("Could not remove the controlled Git fixture", "rm", "-f", server)
+
+
+def _loader_wait(bench, gate):
+    bench.step = "Observe the queued Compose loader before it reads the old branch"
+    try:
+        wait(lambda: (gate / "entered").exists(), "the background Git read", 13)
+    except CheckFailed:
+        # Some profiles finish setup without an asynchronous load on this create path.
+        if not bench.php:
+            raise
+
+
+def _old_compose_returned(bench, app, marker):
+    bench.step = "Check whether the completed loader saved the obsolete Compose content"
+    def loaded():
+        raw = bench.api("GET", f"applications/{app}").get("docker_compose_raw")
+        return raw if isinstance(raw, str) and raw else None
+
+    try:
+        raw = wait(loaded, "a saved Compose file after releasing the loader", 10)
+    except CheckFailed:
+        return False
+    return marker in raw
+
+
+def test_PRCQ_36(bench, git_http, tmp_path):
+    """Keep the new Git branch when an earlier Compose loader finishes."""
+    repo = _publish(bench, git_http, tmp_path, {COMPOSE: _stack_marker("old-branch")})
+    git("-C", repo.checkout, "checkout", "-b", "replacement")
+    (repo.checkout / COMPOSE).write_text(_stack_marker("new-branch"), encoding="utf-8")
+    git("-C", repo.checkout, "commit", "-am", "Change replacement branch")
+    git("-C", repo.checkout, "update-server-info")
+    with _hold_first_git_request(bench, repo, git_http, tmp_path) as gate:
+        app = register(bench, repo)
+        _loader_wait(bench, gate)
+        bench.step = "Save a different branch while the loader still has the old branch"
+        bench.api("PATCH", f"applications/{app}", 200, {"git_branch": "replacement"})
+        (gate / "release").touch()
+        stale = _old_compose_returned(bench, app, "old-branch")
+        row = bench.api("GET", f"applications/{app}")
+        check(row["git_branch"] == "replacement", "The loader restored the earlier Git branch")
+        _deploy(bench, app, timeout=42)
+        _live_marker(bench, app, "new-branch")
+        check(not stale, "The saved Compose content came from the previous branch after the update")
+
+
+def test_PRCQ_37(bench, git_http, tmp_path):
+    """Keep Compose content cleared after switching build pack while the old loader runs."""
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: _stack_marker("retired-compose"),
+        "Dockerfile": f"FROM {IMAGE}\nRUN echo dockerfile >/marker\nCMD [\"sleep\", \"3600\"]\n",
+    })
+    with _hold_first_git_request(bench, repo, git_http, tmp_path) as gate:
+        app = register(bench, repo)
+        _loader_wait(bench, gate)
+        bench.step = "Switch to Dockerfile while the old Compose loader is paused"
+        bench.api("PATCH", f"applications/{app}", 200, {
+            "build_pack": "dockerfile", "ports_exposes": "8080", "health_check_enabled": False})
+        (gate / "release").touch()
+        stale = _old_compose_returned(bench, app, "retired-compose")
+        row = bench.api("GET", f"applications/{app}")
+        check(row["build_pack"] == "dockerfile", "The loader restored the earlier build pack")
+        _deploy(bench, app, timeout=42)
+        container = _live_application(bench, app)
+        check(run_in(container, "cat", "/marker") == "dockerfile", "The new build pack did not supply the container")
+        check(not stale, "The background loader restored Compose content after the build pack changed")
+
+
+def _delayed_stack(marker, extra=""):
+    return "services:\n" + web(f"""    build: .
+    environment:
+      PRCQ_REVISION: {marker}
+{extra}""", image=False)
+
+
+def _delay_dockerfile():
+    return (f'FROM {IMAGE}\nRUN echo PRCQ_BUILD_GATE {name()} && sleep 12\n'
+            'CMD ["sleep", "3600"]\n')
+
+
+def _wait_for_build(bench, deployment):
+    bench.step = "Observe the delayed build before sending the competing request"
+
+    def reached():
+        row = bench.api("GET", f"deployments/{deployment}")
+        check(row["status"] in ("queued", "pending", "in_progress"),
+              "The deployment ended before the build gate was observed")
+        logs = json.dumps(row.get("logs") or "")
+        return "Pulling & building required images." in logs or "PRCQ_BUILD_GATE" in logs
+
+    wait(reached, "the running fixture build", 35)
+
+
+def _check_finished(bench, deployment):
+    row = _terminal(bench, deployment, 30)
+    check(row["status"] == "finished", f"The deployment did not finish{_failure_hint(row)}")
+
+
+def test_PRCQ_38(bench, git_http, tmp_path):
+    """Keep retired raw Compose content cleared after an older deployment finishes."""
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: _delayed_stack("retired-raw"),
+        "Dockerfile": _delay_dockerfile(),
+    })
+    app = register(bench, repo, is_raw_compose_deployment_enabled=True, instant_deploy=True)
+    route = f"applications/{app}"
+
+    def first():
+        return next((row["deployment_uuid"] for row in _history(bench, route)), None)
+
+    deployment = wait(first, "the first raw deployment", 10)
+    _wait_for_build(bench, deployment)
+    bench.step = "Switch to Dockerfile while the old raw Compose build runs"
+    bench.api("PATCH", route, 200, {
+        "build_pack": "dockerfile", "ports_exposes": "8080", "health_check_enabled": False})
+    check(not bench.api("GET", route).get("docker_compose_raw"),
+          "The build-pack update did not clear the old raw Compose file")
+    _check_finished(bench, deployment)
+    saved = bench.api("GET", route)
+    check(saved["build_pack"] == "dockerfile", "The old deployment restored the previous build pack")
+    restored = "retired-raw" in (saved.get("docker_compose_raw") or "")
+    _deploy(bench, app, timeout=40)
+    check(not _parts(app, "web"), "The next deployment still ran the old Compose web service")
+    _live_application(bench, app)
+    check(not restored, "The old deployment restored the retired raw Compose file")
+
+
+def test_PRCQ_39(bench, git_http, tmp_path):
+    """Keep an application move made during a build and deploy it in the new project."""
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: _delayed_stack("moved-app", "      PRCQ_PROJECT: '${COOLIFY_PROJECT_NAME}'\n"),
+        "Dockerfile": _delay_dockerfile(),
+    })
+    app = register(bench, repo)
+    route = f"applications/{app}"
+    project = bench.project()
+    project_name = bench.api("GET", f"projects/{project}")["name"]
+    environment = bench.api("GET", f"projects/{project}/environments")[0]["uuid"]
+    deployment = queue(bench, app)
+    _wait_for_build(bench, deployment)
+    bench.step = "Move the application while the earlier deployment builds"
+    moved = bench.api("POST", route + "/move", 200, {"environment_uuid": environment})
+    check(moved.get("environment_uuid") == environment, "The move did not return the destination environment")
+    _check_finished(bench, deployment)
+    target = bench.api("GET", f"projects/{project}/{environment}")
+    check(any(row["uuid"] == app for row in target.get("applications", [])),
+          "The application was absent from the destination after the earlier deployment finished")
+    _deploy(bench, app, timeout=40)
+    check(read_env(part(bench, app), "PRCQ_PROJECT") == project_name,
+          "The next deployment did not use the destination project")
+
+
+def test_PRCQ_40(bench, git_http, tmp_path):
+    """Keep a repository change made while a build from the old repository runs."""
+    original = _publish(bench, git_http, tmp_path, {
+        COMPOSE: _delayed_stack("old-source"),
+        "Dockerfile": _delay_dockerfile(),
+    })
+    updated = Repository(git_http, tmp_path / "replacement")
+    updated.publish({COMPOSE: _stack_marker("new-source")})
+    app = register(bench, original)
+    route = f"applications/{app}"
+    deployment = queue(bench, app)
+    _wait_for_build(bench, deployment)
+    bench.step = "Select the new repository while the old repository build runs"
+    bench.api("PATCH", route, 200, {"git_repository": updated.url})
+    _check_finished(bench, deployment)
+    check(bench.api("GET", route)["git_repository"] == updated.url,
+          "The old deployment overwrote the newly selected repository")
+    _deploy(bench, app, timeout=40)
+    _live_marker(bench, app, "new-source")
+
+
+def test_PRCQ_41(bench):
+    """Apply a service edit and deploy request sent immediately after its first start."""
+    initial = _stack_marker("earlier").replace("    environment:", """    depends_on:
+      init-job:
+        condition: service_completed_successfully
+    environment:""", 1) + f"""  init-job:
+    image: {IMAGE}
+    command: ["sleep", "8"]
+    restart: "no"
+"""
+    route, _ = service(bench, initial)
+    app = route.split("/")[1]
+    bench.step = "Start a service and immediately save and deploy the updated Compose file"
+    bench.api("POST", route + "/start", 200, {})
+    bench.api("PATCH", route, 200, {
+        "docker_compose_raw": encoded(_stack_marker("newest") + web(service="addition")),
+        "instant_deploy": True,
+    })
+    saved = bench.api("GET", route)
+    check(any(row["name"] == "addition" for row in saved["applications"]),
+          "The accepted service edit did not save its additional part")
+    bench.step = "Compare the running service with the saved Compose file"
+
+    def updated():
+        return (any(read_env(row, "PRCQ_REVISION") == "newest" for row in _parts(app, "web"))
+                and bool(_parts(app, "addition")))
+
+    wait(updated, "the updated service and the added part to run", 38)
+
+
+def test_PRCQ_42(bench, git_http, tmp_path):
+    """Keep the first application stopped when the API accepts a stop during its build."""
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: _delayed_stack("first-build"),
+        "Dockerfile": _delay_dockerfile(),
+    })
+    app = register(bench, repo)
+    deployment = queue(bench, app)
+    _wait_for_build(bench, deployment)
+    route = f"applications/{app}"
+    bench.step = "Stop the application during its first build"
+    bench.api("POST", route + "/stop", 200, {})
+    row = _terminal(bench, deployment, 35)
+    check(row["status"] in ("finished", "cancelled", "canceled"),
+          f"The stopped deployment ended unexpectedly{_failure_hint(row)}")
+    bench.step = "Check that the accepted stop leaves no running application"
+
+    def stopped():
+        status = bench.api("GET", route)["status"]
+        return not status.startswith("running") and not _parts(app, "web")
+
+    wait(stopped, "the application to remain stopped after the deployment ends", 12)
