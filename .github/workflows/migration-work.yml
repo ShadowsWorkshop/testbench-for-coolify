@@ -8,7 +8,7 @@ on:
         type: choice
         required: true
         default: all
-        options: [all, MW-01, MW-02, MW-03, MW-04, MW-05, MW-06, MW-07, MW-08, MW-09]
+        options: [all, MW-01, MW-02, MW-03, MW-04, MW-05, MW-06, MW-07, MW-08, MW-09, MW-10]
   push:
     branches: [migration-work]
 
@@ -34,7 +34,7 @@ jobs:
           PYTHONPATH=ci python3 - <<'PY' >> "$GITHUB_OUTPUT" 2>/dev/null
           import json, os
           from plan import PHP_VERSION, resolve
-          cases = [f"MW-{n:02d}" for n in range(1, 10)]
+          cases = [f"MW-{n:02d}" for n in range(1, 11)]
           choice = os.environ["SELECTED"]
           if choice != "all":
               if choice not in cases:

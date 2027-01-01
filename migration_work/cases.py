@@ -12,6 +12,7 @@ from tests.bench import check, docker, name, wait
 from tests.probes import test_copies as copies, test_import_restore as restores
 from tests.probes import test_queue as builds, test_running_backups as backups
 from tests.probes import test_running_parts as parts, test_storage_backups as storage
+from tests.probes import test_volume_restore as volumes
 from tests.workloads import postgres
 
 
@@ -283,6 +284,29 @@ def start_import(bench, s, number):
     return restores._start(bench, s.route, str(path))
 
 
+def import_status(bench, endpoint, r, *, settling):
+    # Both import APIs derive finished_at from updated_at for these five process states.
+    terminal = {"finished", "error", "killed", "cancelled", "closed"}
+    end = time.monotonic() + 20
+    row = bench.api("GET", endpoint)
+    while settling and row["status"] in ACTIVE and time.monotonic() < end:
+        time.sleep(1)
+        row = bench.api("GET", endpoint)
+    status = row["status"]
+    r.state("import-api", status)
+    r.count("terminal", status in terminal)
+    r.finished_at(row.get("finished_at"))
+    code = row.get("exit_code")
+    if type(code) is int and 0 <= code <= 255:
+        r.count("exit_code", code)
+    else:
+        r.notes.append("exit_code=null" if code is None else "exit_code=other")
+    r.expect("finished_at" in row and bool(row["finished_at"]) == (status in terminal), "end-time-mismatch")
+    if settling:
+        r.expect(status in terminal, "unsettled" if status in ACTIVE else "unknown-import-state")
+    return status
+
+
 def interrupted_import(bench, s, phase, r):
     """MW-05. Correlate a blocked import with the actual committed rows after replacement."""
     if phase == "PHP":
@@ -292,17 +316,14 @@ def interrupted_import(bench, s, phase, r):
         activity = start_import(bench, s, 1)
         s.endpoint = f"{s.route}/imports/{activity}"
         wait(lambda: _blocked_query(s.db), "blocked import", 25)
-        status = bench.api("GET", s.endpoint)["status"]
+        status = import_status(bench, s.endpoint, r, settling=False)
         check(status in ACTIVE, "Import ended before switch")
-        r.state("import", status)
         r.notes.append("blocked=1")
         return
     r.step = "release SQL import"
     _release_pg(s.db)
     time.sleep(3)
-    status = bench.api("GET", s.endpoint)["status"]
-    r.state("interrupted", status)
-    r.expect(status in ("finished", "failed"), "unsettled")
+    status = import_status(bench, s.endpoint, r, settling=True)
     r.step = "retry SQL import"
     number = 2 if phase == "Go" else 3
     new = start_import(bench, s, number)
@@ -446,47 +467,147 @@ def encrypted_storage(bench, s, phase, r):
 
 
 def legacy_names(bench, s, phase, r):
-    """MW-09. Migrate old slash names, including a collision, without mixing applications."""
+    """MW-09. Resolve PHP-normalized names by UUID and by name in the correct project."""
     if phase == "PHP":
-        r.step = "seed legacy environments"
-        project = bench.project()
-        s.route = "projects/" + project
-        s.apps = {}
-        for old in ("legacy-blue", "legacy/red", "legacy/blue"):
-            env = bench.api("POST", s.route + "/environments", 201, {"name": old})["uuid"]
+        r.step = "create projects"
+        first, second = bench.project(), bench.project()
+        s.apps = []
+        # PHP converts slashes to hyphens before inserting. Names must be unique within a project.
+        for project, old in ((first, "legacy-blue"), (first, "legacy/red"), (second, "legacy/blue")):
+            route = "projects/" + project
+            r.step = "create environment"
+            env = bench.api("POST", route + "/environments", 201, {"name": old})["uuid"]
+            r.step = "attach application"
             data = dict(project_uuid=project, environment_uuid=env, server_uuid=bench.server,
                         name=name(), autogenerate_domain=False, docker_registry_image_name="localhost:5000/testbench",
                         docker_registry_image_tag="1", ports_exposes="8080")
             app = bench.api("POST", "applications/dockerimage", 201, data)["uuid"]
-            s.apps[env] = (old, app)
-    r.step = "resolve environment by UUID"
-    names = {}
-    for env, (old, app) in s.apps.items():
-        row = bench.api("GET", s.route + "/" + env)
-        names[env] = row["name"]
-        r.expect(row["uuid"] == env and [a["uuid"] for a in row["applications"]] == [app], "wrong-app")
-        if phase == "PHP":
-            check(row["name"] == old, "Legacy state not reproduced")
-        elif old != "legacy/blue":
-            r.expect(row["name"] == old.replace("/", "-"), "changed-control")
-    duplicates = len(names) - len(set(names.values()))
-    slashes = sum("/" in value for value in names.values())
-    r.count("by-uuid", len(names))
-    r.count("collisions", duplicates)
-    r.count("slashes", slashes)
-    r.expect(not duplicates and (phase == "PHP" or not slashes), "ambiguous-or-unusable-name")
-    r.step = "resolve environment by name"
-    resolved = 0
-    for env, value in names.items():
-        if "/" not in value:
-            check(re.fullmatch("[a-zA-Z0-9_-]+", value), "Unexpected environment name")
-            resolved += bench.api("GET", s.route + "/" + value)["uuid"] == env
-    r.count("by-name", resolved)
-    r.expect(resolved == len(names) - slashes, "wrong-name-lookup")
+            s.apps.append((route, env, old.replace("/", "-"), app))
+    for lookup in ("by-uuid", "by-name"):
+        r.step = "resolve environment " + lookup
+        matched = 0
+        for route, env, saved, app in s.apps:
+            key = env if lookup == "by-uuid" else saved
+            row = bench.api("GET", route + "/" + key)
+            matched += (row["uuid"] == env and row["name"] == saved
+                        and [a["uuid"] for a in row["applications"]] == [app])
+        r.count(lookup, matched)
+        r.expect(matched == len(s.apps), lookup + "-mismatch")
+
+
+def release_archive(helper):
+    row = running.inspect(helper)
+    if row and row["State"]["Paused"]:
+        docker("unpause", helper)
+
+
+def hold_archive(s):
+    # Pause only this job's own short-lived archive helper, as in PRRT-68.
+    end = time.monotonic() + 32
+    while time.monotonic() < end:
+        row = running.inspect("volume-backup-" + s.old)
+        if row and row["State"]["Running"]:
+            s.helper = row["Id"]
+            s.after_switch.callback(release_archive, s.helper)
+            docker("pause", s.helper)
+            return
+        time.sleep(0.1)
+    check(False, "Missed archive helper")
+
+
+def volume_ttl():
+    # Exactly one volume schedule on this runner. Read the lock lifetime only.
+    keys = redis("--scan", "--pattern", "*laravel-queue-overlap:volume-backup-*").splitlines()
+    check(len(keys) <= 1, "Unexpected volume locks")
+    return int(redis("TTL", keys[0])) if keys else -2
+
+
+def volume_row(bench, s, uuid):
+    rows = volumes._history(bench, s.schedule)
+    return next((row for row in rows if row["uuid"] == uuid), {})
+
+
+def verify_archive(row, marker):
+    with volumes._archive(row) as archive:
+        entry = volumes._members(archive).get("marker")
+        check(entry and volumes._data(archive, entry) == marker.encode(), "Missing archived marker")
+
+
+def interrupted_volume(bench, s, phase, r):
+    """MW-10. Interrupt a live local volume backup, then check its execution, lock and retries."""
+    if phase == "PHP":
+        r.step = "create live volume"
+        route, s.app = volumes._app(bench)
+        s.marker = name()
+        copies._mv_put_file(s.app, s.marker)
+        # Keep compression busy long enough to catch the real archive container.
+        docker("exec", s.app["Id"], "dd", "if=/dev/urandom", "of=/probe/fixture", "bs=1M", "count=32")
+        s.schedule = volumes._schedule(bench, route, "/probe", stop=False)
+        r.step = "pause active archive"
+        s.old = volumes._start(bench, s.schedule)
+        hold_archive(s)
+        s.ids = capture("VolumeBackupJob", "reserved")
+        row = volume_row(bench, s, s.old)
+        ttl = volume_ttl()
+        r.state("original", row.get("status", "missing"))
+        r.count("reserved", len(s.ids))
+        r.count("lock-ttl-s", ttl)
+        check(row.get("status") == "running" and ttl > 0, "Expected a running and locked backup")
+        check(copies._mv_get_file(s.app) == s.marker, "Volume user unavailable")
+        return
+
+    r.step = "observe archive recovery"
+    if phase == "Go":
+        drained(r, "VolumeBackupJob", s.ids)
+    else:
+        reserved = s.ids & jobs("VolumeBackupJob", "reserved")
+        r.count("php-reserved", len(reserved))
+        r.expect(not reserved, "still-reserved")
+    end = time.monotonic() + 20
+    while True:
+        original = volume_row(bench, s, s.old)
+        ttl = volume_ttl()
+        settled = original.get("status") in ("success", "failed") and bool(original.get("finished_at"))
+        if (settled and ttl == -2) or time.monotonic() >= end:
+            break
+        time.sleep(1)
+    r.state("original", original.get("status", "missing"))
+    r.count("ended", bool(original.get("finished_at")))
+    r.count("lock-ttl-s", ttl)
+    r.expect(settled, "unsettled")
+    r.expect(ttl == -2, "lock-remains")
+    r.expect(copies._mv_get_file(s.app) == s.marker, "volume-changed")
+
+    # A retry can be accepted but never create a record while the old lock survives.
+    r.step = "retry volume backup"
+    reply = bench.http.post(s.schedule + "/run", json={})
+    r.count("retry-http", reply.status_code)
+    retry = reply.json().get("execution_uuid") if reply.status_code == 200 else None
+    r.expect(retry and retry != s.old, "retry-not-created")
+    new = {}
+    if retry and retry != s.old:
+        end = time.monotonic() + 32
+        while True:
+            new = volume_row(bench, s, retry)
+            if new.get("finished_at") or time.monotonic() >= end:
+                break
+            time.sleep(1)
+    r.state("retry", new.get("status", "missing"))
+    r.expect(new.get("status") == "success" and new.get("finished_at"), "retry-incomplete")
+    after = volume_row(bench, s, s.old)
+    r.state("original-after-retry", after.get("status", "missing"))
+    r.expect(after.get("status") in ("success", "failed") and after.get("finished_at"), "original-not-ended")
+    r.step = "verify local volume archive"
+    if original.get("status") == "success":
+        verify_archive(original, s.marker)
+    if new.get("status") == "success":
+        verify_archive(new, s.marker)
+        r.notes.append("retry-marker=1")
 
 
 CASES = {
     "MW-01": deployments, "MW-02": pending_tasks, "MW-03": interrupted_task,
     "MW-04": interrupted_backup, "MW-05": interrupted_import, "MW-06": clone,
     "MW-07": deletion, "MW-08": encrypted_storage, "MW-09": legacy_names,
+    "MW-10": interrupted_volume,
 }

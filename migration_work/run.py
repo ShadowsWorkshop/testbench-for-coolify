@@ -4,6 +4,7 @@ import re
 import signal
 import subprocess
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 from traceback import extract_tb
 from types import SimpleNamespace
@@ -32,8 +33,18 @@ class Report:
 
     def state(self, key, value):
         known = {"queued", "pending", "running", "in_progress", "in progress", "success",
-                 "finished", "failed", "skipped", "cancelled", "canceled", "missing"}
+                 "finished", "failed", "skipped", "cancelled", "canceled", "missing",
+                 "error", "killed", "closed", "waiting_for_approval"}
         self.notes.append(key + "=" + (value if value in known else "other"))
+
+    def finished_at(self, value):
+        if value is None:
+            self.notes.append("finished_at=null")
+        elif isinstance(value, str) and re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z", value):
+            self.notes.append("finished_at=" + value)
+        else:
+            self.expect(False, "finished_at=invalid")
 
     def expect(self, condition, label):
         if not condition:
@@ -96,7 +107,7 @@ def main(case_id):
     check(endpoint == "unix:///var/run/docker.sock", "Local Docker required")
     case = CASES[case_id]
     signal.signal(signal.SIGALRM, expired)
-    bench, data = Bench(), SimpleNamespace()
+    bench, data = Bench(), SimpleNamespace(after_switch=ExitStack())
     failed = False
     prepared = False
     try:
@@ -113,7 +124,8 @@ def main(case_id):
                     original = stores()
                 else:
                     report.step = "replace Coolify"
-                    change_image(bench, php=phase == "return-PHP")
+                    with data.after_switch:
+                        change_image(bench, php=phase == "return-PHP")
                     report.expect(stores() == original, "postgres-or-redis-restarted")
                     report.step = "initialize image"
                     startup(bench)
@@ -128,6 +140,7 @@ def main(case_id):
             report.write(phase, "FAIL" if report.failed else "PASS")
             failed |= report.failed
     finally:
+        data.after_switch.close()
         bench.http.close()
     return int(failed)
 
