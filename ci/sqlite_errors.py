@@ -1,7 +1,8 @@
 """Find statements and Redis commands that the SQLite version refuses, in the log of the Coolify container."""
 import re
 
-LINE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d  \S+\s{2}(.*)$")
+# The name of the service fills at least eight characters.
+LINE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d  (?:\S{8,}|.{8})  (.*)$")
 ERROR = re.compile(r"SQLite cannot run|SQL logic error|no such (?:column|table|function)|runtimestore: |"
                    r"sql: |database is locked|constraint failed", re.IGNORECASE)
 # The report is public, so values of the run are removed.
