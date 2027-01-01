@@ -1,6 +1,7 @@
 """Check the result of changes, scheduler cleanup and time-based service filters."""
 
 import json
+import os
 from datetime import datetime, timedelta, timezone
 
 from ..bench import check
@@ -70,6 +71,26 @@ def _check_service(bench, project, uuid, status, label):
           "Wrong starting filter for " + label)
 
 
+def _activity_write(statement):
+    if os.environ["DATABASE"] != "sqlite":
+        return sql(statement)
+    # Both activity_log expression indexes call this Go function. The fixture
+    # only writes text values for the two indexed keys, type_uuid and status.
+    script = """
+import json, sqlite3, sys
+
+def get_text(raw, key):
+    return json.loads(raw).get(key) if raw is not None else None
+
+with sqlite3.connect("/data/coolify/sqlite/coolify.sqlite", timeout=10) as db:
+    db.create_function("pg_json_get_text", 2, get_text, deterministic=True)
+    for row in db.execute(sys.stdin.read()):
+        print(row[0])
+"""
+    return run("sudo", "/usr/bin/python3", "-c", script, data=statement,
+               failure="Could not write the indexed SQLite activity fixture")
+
+
 def test_PRSX_65(bench):
     """Apply the ten and fifteen minute service timeouts to the same activity age and fall back to creation time."""
     project, uuid = _service(bench)
@@ -82,15 +103,16 @@ def test_PRSX_65(bench):
     def properties(status):
         return quoted(json.dumps(dict(type_uuid=uuid, status=status)))
 
-    sql(f"""INSERT INTO activity_log (description,properties,created_at,updated_at)
-        VALUES ({quoted(uuid)},{properties("queued")},{ago(20)},{ago(12)})""")
+    activity = _activity_write(f"""INSERT INTO activity_log (log_name,description,properties,created_at,updated_at)
+        VALUES ('default','[]',{properties("queued")},{ago(20)},{ago(12)}) RETURNING id""")
+    check(activity.isdecimal(), "Missing fixture activity ID")
     _check_service(bench, project, uuid, "exited", "expired queued operation")
-    where = f"WHERE description={quoted(uuid)}"
-    sql(f"UPDATE activity_log SET properties={properties('in_progress')} {where}")
+    where = f"WHERE id={activity}"
+    _activity_write(f"UPDATE activity_log SET properties={properties('in_progress')} {where}")
     _check_service(bench, project, uuid, "starting:unhealthy", "active operation")
-    sql(f"UPDATE activity_log SET updated_at=NULL {where}")
+    _activity_write(f"UPDATE activity_log SET updated_at=NULL {where}")
     _check_service(bench, project, uuid, "exited", "expired creation time")
-    sql(f"UPDATE activity_log SET properties={properties('queued')},created_at={ago(3)} {where}")
+    _activity_write(f"UPDATE activity_log SET properties={properties('queued')},created_at={ago(3)} {where}")
     _check_service(bench, project, uuid, "starting:unhealthy", "recent creation time")
 
 

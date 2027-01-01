@@ -5,11 +5,34 @@ import json
 from ..bench import check, name
 from .test_image_reports import quoted, row_id, sql
 from .test_mcp import _start, _tool
+from .test_mounts import _mount
 from .test_project_config import _application
 from .test_query_results import _executions, _tasks
 from .test_schedules import _backup
 from .test_status import _app, _location
 from .test_variables_scope import _shared
+
+
+def _typed(value):
+    kind = {bool: "boolean", int: "number", float: "number", str: "string", type(None): "null",
+            list: "array", dict: "object"}[type(value)]
+    return f"{json.dumps(value)} ({kind})"
+
+
+def _expect_field(row, path, field, expected, source="expected"):
+    check(field in row, f"{path}.{field} missing")
+    actual = row[field]
+    check(type(actual) is type(expected) and actual == expected,
+          f"{path}.{field}={_typed(actual)}, {source}={_typed(expected)}")
+
+
+def _included(data, collection, field):
+    check(field in data, f"data.{field} missing")
+    flag = data[field]
+    check(type(flag) is bool, f"data.{field}={_typed(flag)}, expected boolean")
+    check(data[collection], f"No data.{collection} rows")
+    for i, row in enumerate(data[collection]):
+        _expect_field(row, f"data.{collection}[{i}]", field, flag, "data." + field)
 
 
 def _page(bench, tool, args, number, size, total):
@@ -79,12 +102,15 @@ def test_PRSX_48(bench):
     _shared(bench, path, "SX_ZED", "z", is_literal=True)
     _shared(bench, path, "SX_SHARED", "a", is_multiline=True)
     for selector in (env, "production"):
-        data = _tool(bench, "list_shared_env_keys", dict(scope="environment", uuid=selector, project_uuid=project))
+        args = dict(scope="environment", uuid=selector, project_uuid=project)
+        data = _tool(bench, "list_shared_env_keys", args)["data"]
         check(data["uuid"] == env, "The environment name selected another environment")
         keys = data["keys"]
         check([r["key"] for r in keys] == ["SX_SHARED", "SX_ZED"], "Wrong shared variable scope or key order")
-        check(all(r["is_literal"] is (i == 1) and r["is_multiline"] is (i == 0) for i, r in enumerate(keys)),
-              "Wrong shared variable boolean type or value")
+        for i, row in enumerate(keys):
+            _expect_field(row, f"data.keys[{i}]", "is_literal", i == 1)
+            _expect_field(row, f"data.keys[{i}]", "is_multiline", i == 0)
+            _expect_field(row, f"data.keys[{i}]", "is_shown_once", False)
 
 
 def test_PRSX_49(bench):
@@ -94,12 +120,14 @@ def test_PRSX_49(bench):
     bench.step = "Put two tasks one second apart at midnight"
     for key, stamp, shell in (("alpha", "2026-12-31 23:59:59", "TRUE"), ("zulu", "2027-01-01 00:00:00", "FALSE")):
         sql(f"UPDATE scheduled_tasks SET created_at={quoted(stamp)}, use_shell={shell} WHERE uuid={quoted(ids[key])}")
-    data = _tool(bench, "list_scheduled_tasks", dict(resource="application", uuid=path.split("/")[1]))
+    args = dict(resource="application", uuid=path.split("/")[1])
+    data = _tool(bench, "list_scheduled_tasks", args)["data"]
     rows = data["tasks"]
     check([r["uuid"] for r in rows] == [ids["zulu"], ids["alpha"]], "Tasks are not in creation order")
-    check(all(r["enabled"] is False and r["use_shell"] is (i == 1) and r["timeout"] == 111
-              and r["command_included"] is data["command_included"] for i, r in enumerate(rows)),
-          "Wrong task flags or timeout")
+    for i, row in enumerate(rows):
+        _expect_field(row, f"data.tasks[{i}]", "enabled", False)
+        _expect_field(row, f"data.tasks[{i}]", "use_shell", i == 1)
+        _expect_field(row, f"data.tasks[{i}]", "timeout", 111)
 
 
 def test_PRSX_50(bench):
@@ -112,8 +140,9 @@ def test_PRSX_50(bench):
         data = _page(bench, "list_scheduled_task_executions", args, page, 2, 5)
         rows = data["executions"]
         check([r["uuid"] for r in rows] == [uuids[i] for i in indices], f"Wrong task page {page}")
-        check(all(r["message_included"] is data["message_included"] and r["status"] == "success" for r in rows),
-              "Wrong task execution status or boolean type")
+        _included(data, "executions", "message_included")
+        for i, row in enumerate(rows):
+            _expect_field(row, f"data.executions[{i}]", "status", "success")
 
 
 def test_PRSX_51(bench):
@@ -179,3 +208,44 @@ def test_PRSX_54(bench):
     _postgres(bench, where | {"name": "other"})
     redis = bench.api("POST", "databases/redis", 201, where | dict(name="a-mix", image="redis:7.4.7-alpine"))["uuid"]
     _compare_lists(bench, "databases", where, [redis, pg])
+
+
+def test_PRSX_67(bench):
+    """Distinguish null on a persistent volume from the true and false directory flags on file mounts."""
+    _start(bench)
+    _, route, _ = _application(bench)
+    app = route.split("/")[-1]
+    bench.step = "Save a volume, a directory and an ordinary file"
+    volume = bench.api("POST", route + "/storages", 201,
+                       dict(type="persistent", name=name(), mount_path="/sx-data"))["uuid"]
+    directory = _mount(bench, app, "/sx-dir", fs_path="./sx-dir", is_directory=True)
+    file = _mount(bench, app, "/sx.txt", content="sample")
+    data = _tool(bench, "list_storages", dict(resource="application", uuid=app))["data"]
+    volumes, files = data["persistent_storages"], data["file_storages"]
+    check([r["uuid"] for r in volumes] == [volume], "Wrong persistent volume")
+    check([r["uuid"] for r in files] == [directory, file], "Wrong file mounts or order")
+    _expect_field(volumes[0], "data.persistent_storages[0]", "is_directory", None)
+    for i, row in enumerate(files):
+        _expect_field(row, f"data.file_storages[{i}]", "is_directory", i == 0)
+
+
+def test_PRSX_68(bench):
+    """Return each task command flag as the same JSON boolean as the list flag."""
+    _start(bench)
+    path, _, ids = _tasks(bench)
+    args = dict(resource="application", uuid=path.split("/")[1])
+    data = _tool(bench, "list_scheduled_tasks", args)["data"]
+    check(sorted(r["uuid"] for r in data["tasks"]) == sorted(ids.values()), "Wrong task selection")
+    _included(data, "tasks", "command_included")
+
+
+def test_PRSX_69(bench):
+    """Return each database backup message flag as the same JSON boolean as the list flag."""
+    _start(bench)
+    db = _postgres(bench, _location(bench))
+    schedule = _backup(bench, "databases/" + db, enabled=False)
+    ids = _runs(bench, schedule, ["17", "23"])
+    args = dict(database_uuid=db, scheduled_backup_uuid=schedule.split("/")[-1])
+    data = _page(bench, "list_backup_executions", args, 1, 2, 2)
+    check([r["uuid"] for r in data["executions"]] == ids[::-1], "Wrong backup execution selection")
+    _included(data, "executions", "message_included")
