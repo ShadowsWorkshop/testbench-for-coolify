@@ -1,0 +1,49 @@
+name: Coolify migration
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [migration-check]
+
+permissions:
+  contents: read
+
+jobs:
+  migration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      DATABASE: postgres
+      CLUSTER: php
+      # This case selects the local registry fixture and a PHP token with deploy rights.
+      CASES: DEP-01
+      BROWSER: 'true'
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve the published PHP and Go images
+        run: |
+          PYTHONPATH=ci python3 - <<'PY'
+          import os
+          from plan import PHP_VERSION, resolve
+          with open(os.environ["GITHUB_ENV"], "a") as out:
+              print("DIGEST=" + resolve(PHP_VERSION, php=True), file=out)
+              print("GO_DIGEST=" + resolve("go"), file=out)
+          PY
+      - name: Prepare PHP, PostgreSQL, Redis, Chromium and local fixtures
+        shell: bash
+        run: |
+          if ! bash ci/prepare.sh 2>&1 | awk '/^::add-mask::Aa1-[a-f0-9]+!$/ {print; fflush()}'; then
+            echo 'SUMMARY: MIG-01 BLOCKED PHP setup'
+            exit 1
+          fi
+          docker pull "ghcr.io/coollabsio/coolify@$GO_DIGEST" >/dev/null
+      - name: Test PHP to Go and the return to PHP on the same database
+        shell: bash
+        run: |
+          # Only the migration reporter can write to descriptor 3. No test output or artifacts.
+          if ! python -m pytest -q -s --tb=no migration/check.py 3>&1 >/dev/null 2>&1; then
+            echo 'SUMMARY: MIG-01 Run failed. Check the last completed phase.'
+            exit 1
+          fi
