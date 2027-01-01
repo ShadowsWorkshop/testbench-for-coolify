@@ -1,6 +1,9 @@
 """Compare dashboard actions with the API and the runner's Docker host."""
 import subprocess
 from contextlib import contextmanager
+from urllib.parse import urlsplit
+
+from playwright.sync_api import TimeoutError as BrowserTimeout
 
 from ..bench import check, docker, name, open_screen, wait
 from ..deployment import containers, encoded, queue
@@ -59,7 +62,7 @@ def new_file(page, filename):
     action = page.locator("button.listbox-option").filter(has_text="New file").filter(visible=True)
     shown(action, "the New file menu item").click()
     dialog = page.get_by_role("dialog", name="New file", exact=True)
-    shown(dialog.locator("#newFileName"), "the new file name field").fill(filename)
+    field(page, "File name", dialog).fill(filename)
     button(dialog, "Create file").click()
 
 
@@ -154,18 +157,27 @@ def test_PRFP_04(bench, page):
         row = bench.api("GET", f"deployments/{deployment}")
         check(row["deployment_uuid"] == deployment, "The API returned a different deployment")
         application = bench.api("GET", route)["name"]
-        bench.step = "Search team deployments for the application"
+        bench.step = "Find the deployment in the unfiltered team list"
         opened(page, "/deployments")
         search = shown(page.get_by_role("searchbox", name="Search deployments"), "the team deployments search")
-        search.fill(application)
-        link = page.locator(f'a[href$="/deployment/{deployment}"]')
-        shown(link, "the deployment listed by the API")
-        bench.step = "Search for a name with no deployment and clear the filter"
+        link = page.locator("a.dashboard-deployment-table-grid").filter(
+            has=page.get_by_text(application, exact=True))
+        shown(link, "the application deployment before applying a search")
+        expected = path + "/deployment/" + deployment
+        check(urlsplit(link.first.get_attribute("href") or "").path == expected,
+              "The unfiltered deployment row links to a different detail path")
+        bench.step = "Search the team list for a name with no deployment"
         search.fill(name())
         shown(page.get_by_text("No deployments found", exact=True), "the empty search result")
+        bench.step = "Search the team list for the known application"
+        search.fill(application)
+        shown(link, "the application deployment after searching for its exact name")
+        check(urlsplit(link.first.get_attribute("href") or "").path == expected,
+              "The filtered deployment row links to a different detail path")
+        bench.step = "Clear the team deployment search and open the detail page"
         search.fill("")
         shown(link, "the deployment after clearing the filter").click()
-        page.wait_for_url("**" + path + "/deployment/" + deployment, timeout=12000)
+        page.wait_for_url("**" + expected, timeout=12000)
         wait(lambda: bench.api("GET", f"deployments/{deployment}")["status"] not in
              ("queued", "pending", "in_progress"), "the fixture deployment to finish before cleanup", 30)
 
@@ -222,12 +234,23 @@ def test_PRFP_06(bench, page):
             dialog = page.get_by_role("dialog", name="Add volume mount")
             field(page, "Destination Path", dialog).fill("/fixture")
             button(dialog, "Add volume").click()
-            wait(lambda: not dialog.is_visible(), "the volume form to save", 12)
-            bench.step = "Find the saved mount and change the destination"
-            storage = next((row for row in bench.api("GET", route + "/storages")["persistent_storages"]
-                            if row.get("name") == volume and row.get("mount_path") == "/fixture"), None)
-            check(storage and storage.get("is_external"), "The existing mount is missing from the API")
-            destination = page.locator(f'input[id="forms.{storage["id"]}.mountPath"]')
+            bench.step = "Check that the application API lists the added external mount"
+            def saved_mount():
+                rows = bench.api("GET", route + "/storages")["persistent_storages"]
+                return next((row for row in rows if row.get("name") == volume
+                             and row.get("mount_path") == "/fixture" and row.get("is_external")), None)
+
+            storage = wait(saved_mount, "the saved external mount in the API", 12)
+            bench.step = "Check that the Add volume mount dialog closed after saving"
+            try:
+                dialog.wait_for(state="hidden", timeout=3500)
+                stuck_dialog = False
+            except BrowserTimeout:
+                stuck_dialog = True
+                page.keyboard.press("Escape")
+                dialog.wait_for(state="hidden", timeout=3500)
+            bench.step = "Change the destination of the saved mount"
+            destination = page.locator(f'input[name="forms.{storage["id"]}.mountPath"]').filter(visible=True)
             shown(destination, "the volume destination").fill("/moved")
             button(page, "Save changes").click()
 
@@ -257,6 +280,8 @@ def test_PRFP_06(bench, page):
         docker("volume", "inspect", volume)
         check(docker("run", "--rm", "-v", f"{volume}:/fixture:ro", IMAGE, "cat", "/fixture/marker") == marker,
               "Deleting the application changed the existing Docker volume")
+        bench.step = "Compare the saved mount with the Add volume mount dialog state"
+        check(not stuck_dialog, "The mount saved in the API, but the Add volume mount dialog stayed open")
     finally:
         docker("volume", "rm", volume)
 

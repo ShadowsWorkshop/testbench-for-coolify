@@ -86,8 +86,9 @@ def test_PRFT_01(bench):
                "CREATE TABLE fixture (marker TEXT); INSERT INTO fixture VALUES ('saved');")
         bench.step = "Stop SQLite before changing the database files"
         wait(lambda: bench.api("GET", route)["status"].startswith("running"), "a running database in the API", 12)
-        bench.api("POST", route + "/stop", 200, {})
-        wait(lambda: not ready(), "the stopped SQLite container", 15)
+        bench.api("POST", route + "/stop", 200, {"docker_cleanup": False})
+        wait(lambda: not inspect(uuid) and bench.api("GET", route)["status"].startswith(("exited", "stopped")),
+             "Docker removal and the stopped status in the API", 20)
         bench.step = "Add a third database file and reject a name with spaces"
         bench.api("PATCH", route, 200, {"sqlite_databases": "one.db,two.db,three.db"})
         bench.api("PATCH", route, 422, {"sqlite_databases": "bad file.db"})
@@ -95,7 +96,8 @@ def test_PRFT_01(bench):
               "The saved list differs after the invalid edit")
         bench.step = "Start SQLite and check the new file and existing row"
         bench.api("POST", route + "/start", 200, {})
-        restarted = wait(ready, "the running SQLite container after the edit", 25)
+        restarted = wait(ready, "the replacement SQLite container after the stop and edit", 25)
+        check(restarted["Id"] != row["Id"], "The second start did not replace the first SQLite container")
         check("SQLITE_DATABASES=one.db,two.db,three.db" in restarted["Config"]["Env"],
               "The SQLite container received the old file list after the API saved the new one")
         def added():
