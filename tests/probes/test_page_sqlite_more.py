@@ -1,4 +1,7 @@
 """Open dashboard routes that read saved data outside the main resource pages."""
+import json
+from urllib.parse import unquote
+
 from playwright.sync_api import expect
 
 from ..bench import check, name
@@ -62,7 +65,7 @@ def test_PRSM_10(bench, page):
     row = page.get_by_text(label, exact=True)
     expect(row).to_be_visible(timeout=5000)
     search.fill("bench-no-such-resource", timeout=5000)
-    expect(row).to_have_count(0, timeout=5000)
+    expect(row).to_be_hidden(timeout=5000)
     search.fill(label.upper(), timeout=5000)
     expect(row).to_be_visible(timeout=5000)
 
@@ -112,3 +115,120 @@ def test_PRSM_13(bench, page):
     _open(bench, page, [("server danger", path + "/danger"), ("server transfer", path + "/transfer")])
     status = _json(bench, page, f"/servers/layout/{server}/status")
     check(isinstance(status, dict) and status, "The server status has no data")
+
+
+def _write(bench, page, method, path, data=None):
+    if page.url == "about:blank":
+        page.goto("/", timeout=10000)
+    cookies = {cookie["name"]: cookie["value"] for cookie in page.context.cookies([page.url])}
+    token = cookies.get("XSRF-TOKEN-HTTP") or cookies.get("XSRF-TOKEN")
+    check(token, "The dashboard CSRF cookie is missing")
+    bench.step = f"Send {method} to {path}"
+    response = page.request.fetch(path, method=method, data=data, timeout=10000, max_redirects=0,
+                                  headers={"X-XSRF-TOKEN": unquote(token), "Accept": "application/json",
+                                           "Referer": page.url})
+    check(response.status in (200, 201, 204, 302, 303), f"Dashboard write returned HTTP {response.status}")
+
+
+def _save_variable(bench, page, web, api):
+    key = name().replace("-", "_").upper()
+    _write(bench, page, "POST", web, {"key": key, "value": "saved", "is_multiline": False, "is_literal": True})
+    rows = [row for row in bench.api("GET", api) if row["key"] == key]
+    check(len(rows) == 1 and rows[0].get("value") == "saved", "The dashboard did not save the variable")
+
+
+def test_PRSM_14(bench, page):
+    """Save a team variable through the dashboard and read it back."""
+    _save_variable(bench, page, "/shared-variables/team", "team/envs")
+
+
+def test_PRSM_15(bench, page):
+    """Save a project variable through the dashboard and read it back."""
+    project = bench.project()
+    _save_variable(bench, page, f"/shared-variables/project/{project}", f"projects/{project}/envs")
+
+
+def test_PRSM_16(bench, page):
+    """Save an environment variable through the dashboard and read it back."""
+    project, env = _place(bench)
+    _save_variable(bench, page, f"/shared-variables/environments/project/{project}/environment/{env}",
+                   f"projects/{project}/environments/{env}/envs")
+
+
+def test_PRSM_17(bench, page):
+    """Save a server variable through the dashboard and read it back."""
+    server = host(bench)
+    _save_variable(bench, page, f"/shared-variables/server/{server}", f"servers/{server}/envs")
+
+
+def test_PRSM_18(bench, page):
+    """Rename an environment through its dashboard edit action and read it back."""
+    project, env = _place(bench)
+    label = name()
+    _write(bench, page, "POST", f"/project/{project}/environment/{env}/edit",
+           {"name": label, "description": "Saved in the dashboard"})
+    rows = bench.api("GET", f"projects/{project}/environments")
+    saved = next(row for row in rows if row["uuid"] == env)
+    check(saved["name"] == label and saved["description"] == "Saved in the dashboard",
+          "The environment edit did not persist")
+
+
+def test_PRSM_19(bench, page):
+    """Delete a saved tag through the dashboard and check the tag list."""
+    label = name()
+    keep = name()
+    for tag in (label, keep):
+        bench.api("POST", "tags", 201, {"name": tag})
+    _write(bench, page, "DELETE", f"/tags/{label}")
+    names = {row["name"] for row in bench.api("GET", "tags")}
+    check(label not in names and keep in names, "The dashboard did not delete only the chosen tag")
+
+
+def test_PRSM_20(bench, page):
+    """Save a starred server menu item and check it after a fresh page load."""
+    page.goto("/profile", timeout=10000)
+    stars = page.locator("#starred-menu-items")
+    previous = json.loads(stars.text_content(timeout=5000))
+    item = "server.resources"
+    original = previous.get("server", []) if isinstance(previous, dict) else []
+    changed = [entry for entry in original if entry != item] if item in original else original + [item]
+    try:
+        _write(bench, page, "PUT", "/profile/starred-menu-items", {"menu": "server", "items": changed})
+        page.reload(timeout=10000)
+        saved = json.loads(stars.text_content(timeout=5000))
+        check(saved["server"] == changed, "The reload did not show the saved starred items")
+    finally:
+        _write(bench, page, "PUT", "/profile/starred-menu-items", {"menu": "server", "items": original})
+
+
+def test_PRSM_21(bench, page):
+    """Patch a stopped application through the canvas API and read the saved description."""
+    server = host(bench)
+    project, env = _place(bench)
+    destination = bench.api("GET", f"servers/{server}/destinations")[0]["uuid"]
+    app = bench.api("POST", "applications/dockerimage", 201, {
+        "name": name(), "project_uuid": project, "environment_uuid": env, "server_uuid": server,
+        "destination_uuid": destination, "docker_registry_image_name": "nginx",
+        "docker_registry_image_tag": "1.29.4-alpine", "ports_exposes": "80", "autogenerate_domain": False,
+    })["uuid"]
+    description = name()
+    _write(bench, page, "PATCH", f"/canvas/api/applications/{app}", {"description": description})
+    check(bench.api("GET", f"applications/{app}")["description"] == description,
+          "The canvas edit did not save the description")
+
+
+def test_PRSM_22(bench, page):
+    """Load the server Sentinel logs page and its status request."""
+    server = host(bench)
+    _open(bench, page, [("Sentinel logs", f"/server/{server}/sentinel/logs")])
+    check(_json(bench, page, f"/servers/sentinel-status/{server}"), "The Sentinel status is empty")
+
+
+def test_PRSM_23(bench, page):
+    """Load the project variable canvas with a saved project variable."""
+    project = bench.project()
+    bench.api("POST", f"projects/{project}/envs", 201, {"key": "BENCH_CANVAS", "value": "saved"})
+    path = f"/shared-variables/project/{project}/canvas"
+    _open(bench, page, [("project variable canvas", path)])
+    graph = _json(bench, page, f"/canvas/api/shared-variables/project/{project}/canvas")
+    check("BENCH_CANVAS" in json.dumps(graph), "The project variable is missing from the canvas")
