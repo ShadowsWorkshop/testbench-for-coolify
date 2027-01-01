@@ -57,10 +57,14 @@ def file_browser(bench, page):
         yield container
 
 
-def new_file(page, filename):
-    shown(page.locator('button[x-ref="newTrigger"]'), "the file creation menu trigger").click()
-    action = page.locator("button.listbox-option").filter(has_text="New file").filter(visible=True)
-    shown(action, "the New file menu item").click()
+def new_file(bench, page, filename):
+    if bench.php:
+        shown(page.locator('button[x-ref="newTrigger"]'), "the PHP file creation menu trigger").click()
+        action = page.locator("button.listbox-option").filter(has_text="New file").filter(visible=True)
+        shown(action, "the New file menu item").click()
+    else:
+        button(page, "New").click()
+        menu(page, "New file").click()
     dialog = page.get_by_role("dialog", name="New file", exact=True)
     field(page, "File name", dialog).fill(filename)
     button(dialog, "Create file").click()
@@ -71,7 +75,7 @@ def test_PRFP_01(bench, page):
     with file_browser(bench, page) as container:
         first, second = name() + ".txt", name() + " report.txt"
         bench.step = "Create a file through the dashboard"
-        new_file(page, first)
+        new_file(bench, page, first)
         shown(file_row(page, first), "the new file row")
         check(in_container(container, "test", "-f", "/tmp/" + first), "Docker did not show the new file")
         bench.step = "Rename the file to a name containing a space"
@@ -83,7 +87,7 @@ def test_PRFP_01(bench, page):
               and in_container(container, "test", "!", "-e", "/tmp/" + first),
               "Docker did not show the renamed file")
         bench.step = "Reject a file name containing a slash"
-        new_file(page, "missing-folder/invalid.txt")
+        new_file(bench, page, "missing-folder/invalid.txt")
         shown(page.get_by_text("Invalid file name.").filter(visible=True), "the invalid name message")
         check(in_container(container, "test", "!", "-e", "/tmp/missing-folder"),
               "The invalid name created a directory")
@@ -252,7 +256,8 @@ def test_PRFP_06(bench, page):
             bench.step = "Change the destination of the saved mount"
             destination = page.locator(f'input[name="forms.{storage["id"]}.mountPath"]').filter(visible=True)
             shown(destination, "the volume destination").fill("/moved")
-            button(page, "Save changes").click()
+            save = page.locator(".is-dirty button").filter(has_text="Save changes").filter(visible=True)
+            shown(save, "the save button for the edited mount").click()
 
             def mount_path():
                 rows = bench.api("GET", route + "/storages")["persistent_storages"]

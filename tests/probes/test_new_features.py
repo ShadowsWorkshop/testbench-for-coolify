@@ -1,8 +1,14 @@
 """Exercise recently added API behavior on disposable resources."""
+import os
+import re
+import sqlite3
 import subprocess
+import time
 from contextlib import contextmanager
 
-from ..bench import check, docker, name, wait
+from ci.security import postgres_query, sqlite_query
+
+from ..bench import CheckFailed, check, docker, name, wait
 from ..deployment import encoded, queue
 from ..running import host, inspect
 from .test_compose_apps import COMPOSE, Repository, git_http, part
@@ -366,3 +372,129 @@ volumes:
                   "Docker did not mount the volume at the resolved destination")
             check(not any(item.startswith("HOST=") for item in helper["Config"]["Env"]),
                   "Coolify injected HOST into a Compose service without that variable")
+
+def start_activity(bench, uuid):
+    """Read only the ID and fixed start-state labels from the disposable instance."""
+    check(re.fullmatch(r"[a-zA-Z0-9_-]+", uuid), "Unexpected fixture database ID")
+    sql = f"""
+        SELECT id,
+            CASE
+                WHEN description LIKE '%another start of this database is still running%' THEN 'start-lock-held'
+                WHEN description LIKE '%a newer start of this database was requested%' THEN 'superseded'
+                WHEN description LIKE '%queued start or restart waited too long%' THEN 'reservation-expired'
+                WHEN description LIKE '%Database start could not be queued%' THEN 'enqueue-failed'
+                WHEN properties->>'status' IN ('queued', 'in_progress', 'finished', 'failed')
+                    THEN properties->>'status'
+                ELSE 'unknown'
+            END
+        FROM activity_log
+        WHERE properties->>'type_uuid' = '{uuid}'
+            AND properties->>'operation' = 'database-start'
+        ORDER BY id DESC LIMIT 1
+    """
+    try:
+        use_sqlite = not bench.php and os.environ.get("DATABASE") == "sqlite"
+        rows = sqlite_query(sql) if use_sqlite else postgres_query(sql, "coolify")
+    except (subprocess.SubprocessError, sqlite3.Error):
+        return None, "unavailable"
+    if not rows:
+        return 0, "no-activity"
+    return int(rows[0][0]), rows[0][1]
+
+
+def start_again(bench, engine, *, edit=False, delay=0):
+    fields = ({"sqlite_databases": "one.db"} if engine == "sqlite"
+              else {"image": "redis:7.4.7-alpine"})
+    with resource(bench, f"databases/{engine}", **fields) as (route, _):
+        uuid = route.split("/")[-1]
+
+        def running():
+            row = inspect(uuid)
+            return row if row and row["State"]["Running"] else None
+
+        def saved_status():
+            response = bench.http.get(route)
+            if response.status_code != 200:
+                return "unavailable"
+            status = str(response.json().get("status", "")).split(":")[0]
+            if status in ("running", "stopped", "exited", "starting", "stopping", "restarting"):
+                return status
+            return "other"
+
+        def report(response, before):
+            after, state = start_activity(bench, uuid)
+            if before is None or after is None:
+                state = "unavailable"
+            elif after <= before:
+                state = "no-new-activity"
+            return f"Start HTTP {response.status_code}, database state {saved_status()}, start activity {state}"
+
+        bench.step = "Start the fixture database for the first time"
+        first_response = bench.http.post(route + "/start", json={})
+        if first_response.status_code != 200:
+            raise CheckFailed(report(first_response, 0))
+        try:
+            old = wait(running, "the initial database container", 25)
+            wait(lambda: saved_status() == "running", "the initial running state in the API", 15)
+        except CheckFailed:
+            raise CheckFailed(report(first_response, 0)) from None
+        bench.step = "Stop the database and wait for Docker removal and the stopped API state"
+        bench.api("POST", route + "/stop", 200, {"docker_cleanup": False})
+        wait(lambda: not inspect(uuid) and saved_status() in ("exited", "stopped"),
+             "Docker removal and the stopped database state", 20)
+        if edit:
+            bench.step = "Edit the SQLite file list while the database is stopped"
+            bench.api("PATCH", route, 200, {"sqlite_databases": "one.db,two.db"})
+            check(bench.api("GET", route)["sqlite_databases"] == "one.db,two.db",
+                  "The API did not save the second SQLite file")
+        before, _ = start_activity(bench, uuid)
+        if delay:
+            bench.step = "Wait 70 seconds after the SQLite file list edit"
+            time.sleep(delay)
+        bench.step = "Start the stopped database a second time"
+        response = bench.http.post(route + "/start", json={})
+        if response.status_code != 200:
+            raise CheckFailed(report(response, before))
+        try:
+            replacement = wait(running, "the replacement database container", 25)
+        except CheckFailed:
+            raise CheckFailed(report(response, before)) from None
+        check(replacement["Id"] != old["Id"], "The second start did not replace the first container")
+        if edit:
+            bench.step = "Check that the replacement SQLite container uses both files"
+            if "SQLITE_DATABASES=one.db,two.db" not in replacement["Config"]["Env"]:
+                raise CheckFailed("The replacement started with a different SQLite file list. "
+                                  + report(response, before))
+
+            def added():
+                try:
+                    docker("exec", uuid, "test", "-f", "/var/lib/sqlite/two.db")
+                    return True
+                except subprocess.CalledProcessError:
+                    return False
+
+            try:
+                wait(added, "the second SQLite file", 8)
+            except CheckFailed:
+                raise CheckFailed("The replacement did not create the second SQLite file. "
+                                  + report(response, before)) from None
+
+
+def test_PRFT_11(bench):
+    """Start SQLite again after a complete stop with no configuration edit."""
+    start_again(bench, "sqlite")
+
+
+def test_PRFT_12(bench):
+    """Start SQLite again after editing the file list while the database is stopped."""
+    start_again(bench, "sqlite", edit=True)
+
+
+def test_PRFT_13(bench):
+    """Start SQLite 70 seconds after editing the file list while the database is stopped."""
+    start_again(bench, "sqlite", edit=True, delay=70)
+
+
+def test_PRFT_14(bench):
+    """Start Redis again after a complete stop with no configuration edit."""
+    start_again(bench, "redis")
