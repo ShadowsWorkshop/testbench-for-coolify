@@ -248,3 +248,95 @@ def test_PRCQ_10(bench, git_http, tmp_path):
         return [(row.status_code, row.text) for row in results] == [(200, "web-body"), (200, "worker-body")]
 
     wait(routes_match, "both paths to reach their own service and port", 15)
+
+
+
+def test_PRCQ_11(bench, git_http, tmp_path):
+    """Load a Compose include relative to the configured base directory."""
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: "services:\n" + web("    environment: {PRCQ_INCLUDE: root}\n"),
+        f"stack/{COMPOSE}": "include: [./parts/worker.yaml]\nservices:\n" + web(),
+        "stack/parts/worker.yaml": "services:\n" + web("    environment: {PRCQ_INCLUDE: nested}\n", service="worker"),
+    })
+    app = register(bench, repo, base_directory="/stack")
+    _deploy(bench, app)
+    worker = part(bench, app, "worker")
+    bench.step = "Read the environment from the included Compose file"
+    check(read_env(worker, "PRCQ_INCLUDE") == "nested", "The include did not load from the configured base directory")
+
+
+def test_PRCQ_12(bench, git_http, tmp_path):
+    """Apply the argument supplied by the custom Compose build command."""
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: "services:\n" + web("    build: .\n", image=False),
+        "Dockerfile": f"""FROM {IMAGE}
+ARG PRCQ_CUSTOM=default
+RUN printf '%s' "$PRCQ_CUSTOM" >/custom
+""",
+    })
+    app = register(bench, repo, docker_compose_custom_build_command="docker compose build --build-arg PRCQ_CUSTOM=custom")
+    _deploy(bench, app)
+    container = part(bench, app)
+    bench.step = "Read the image marker set by the custom build command"
+    check(run_in(container, "cat", "/custom") == "custom", "The custom build argument did not reach the image")
+
+
+def test_PRCQ_13(bench, git_http, tmp_path):
+    """Start the profile selected by the custom Compose start command."""
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: "services:\n" + web() + web("    profiles: [extra-work]\n", service="extra"),
+    })
+    app = register(bench, repo, docker_compose_custom_start_command="docker compose --profile extra-work up -d")
+    _deploy(bench, app)
+    part(bench, app)
+    part(bench, app, "extra")
+
+
+def test_PRCQ_14(bench, git_http, tmp_path):
+    """Keep a generated password when a new service replaces a renamed service."""
+    config = "    environment:\n      PRCQ_PASSWORD: ${SERVICE_PASSWORD_PRCQ_SHARED}\n"
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: "services:\n" + web(config) + web(config, service="worker"),
+    })
+    app = register(bench, repo)
+    _deploy(bench, app, timeout=38)
+    previous = part(bench, app, "worker")
+    password = read_env(previous, "PRCQ_PASSWORD")
+    bench.step = "Check that the first two services have the same generated value"
+    check(bool(password) and password == read_env(part(bench, app), "PRCQ_PASSWORD"),
+          "The first deployment did not share one generated password")
+    bench.step = "Rename the worker service in Git"
+    repo.publish({COMPOSE: "services:\n" + web(config) + web(config, service="replacement")})
+    _deploy(bench, app, timeout=38)
+    replacement = part(bench, app, "replacement")
+    bench.step = "Check the new service, its generated password and old container removal"
+    check(read_env(replacement, "PRCQ_PASSWORD") == password, "The rename changed the shared generated password")
+    check(read_env(part(bench, app), "PRCQ_PASSWORD") == password, "The rename changed the surviving service password")
+    wait(lambda: inspect(previous["Id"]) is None, "removal of the old worker container", 10)
+
+
+def test_PRCQ_15(bench, git_http, tmp_path):
+    """Resolve a network alias declared in a raw Git Compose file."""
+    repo = _publish(bench, git_http, tmp_path, {
+        COMPOSE: f"""services:
+  web:
+    image: {IMAGE}
+    command: [sleep, '3600']
+    networks: [inside]
+  worker:
+    image: {IMAGE}
+    command: [sleep, '3600']
+    networks:
+      inside:
+        aliases: [worker-alias]
+networks:
+  inside: {{}}
+""",
+    })
+    app = register(bench, repo, is_raw_compose_deployment_enabled=True)
+    _deploy(bench, app)
+    web_part, worker = part(bench, app), part(bench, app, "worker")
+    bench.step = "Resolve the worker alias from the other service on the declared network"
+    target = run_in(web_part, "python", "-c", "import socket; print(socket.gethostbyname('worker-alias'))")
+    addresses = {network["IPAddress"] for network in worker["NetworkSettings"]["Networks"].values()}
+    check(target in addresses, "The raw Compose network alias did not resolve to the worker")
