@@ -1,11 +1,17 @@
 """Compare saved settings with the next deployment on the disposable runner."""
 import os
+import time
 
 import httpx
 
-from ..bench import check, docker, name, wait
-from ..deployment import create, queue, set_marker
-from ..running import database, host, inspect, proxy
+from ..bench import CheckFailed, check, docker, name, wait
+from ..deployment import create, encoded, queue, set_marker
+from ..running import database, host, inspect, proxy, service, skipped_start
+from ..workloads import healthy
+from .test_maintenance import _http as _proxy_http
+from .test_mounts import _matches, _mount
+from .test_running_parts import _part, _restart, _web
+from .test_static_sites import _git_site, repository
 
 SECOND = 10 ** 9
 MIB = 1024 ** 2
@@ -17,7 +23,7 @@ def _read(bench, route, fields):
     row = bench.api("GET", route)
     settings = row.get("settings") or {}
     for key, expected in fields.items():
-        actual = row.get("fqdn", row.get(key)) if key == "domains" else row.get(key, settings.get(key))
+        actual = row.get("fqdn", row.get(key)) if key in ("domains", "url") else row.get(key, settings.get(key))
         check(str(actual) == str(expected), f"API readback differs for {key}")
 
 
@@ -34,7 +40,7 @@ def _deploy(bench, route, old=None, expected="finished"):
 
     def finished():
         status = bench.api("GET", "deployments/" + job)["status"]
-        if status in ("queued", "in_progress"):
+        if status in ("queued", "pending", "in_progress"):
             return False
         check(status == expected, f"Expected deployment state {expected}, got {status}")
         return True
@@ -90,16 +96,36 @@ def _healthy(row):
           "Docker did not mark the new container healthy")
 
 
+def _redis_ready(bench, **fields):
+    route, _ = database(bench, "redis", REDIS, **fields)
+    container = route.split("/")[1]
+    bench.step = "Wait for the initial Redis start to finish"
+    healthy(container)
+    wait(lambda: bench.api("GET", route)["status"].startswith("running"), "running Redis status", 20)
+    # Match PRDB-09. A restart during the startup window can be dropped (#13176).
+    time.sleep(10)
+    return route, inspect(container)
+
+
 def _redis_restart(bench, route, previous):
     bench.step = "Restart Redis after the API update"
     bench.api("POST", route + "/restart", 200, {})
     bench.step = "Inspect the restarted Redis container"
 
-    def replacement():
-        row = inspect(route.split("/")[1])
-        return row if row and row["State"]["Running"] and row["Id"] != previous["Id"] else None
+    container = route.split("/")[1]
 
-    return wait(replacement, "a replacement Redis container", 35)
+    def restarted():
+        row = inspect(container)
+        if row and row["State"]["Running"] and row["State"]["StartedAt"] != previous["State"]["StartedAt"]:
+            return row
+        return None
+
+    try:
+        return wait(restarted, "Redis to start again", 35)
+    except CheckFailed:
+        if skipped_start(container):
+            raise CheckFailed("The restart was skipped. The Docker settings could not be checked.") from None
+        raise
 
 
 def test_PRRT_01(bench):
@@ -205,7 +231,7 @@ def test_PRRT_09(bench):
 
 def test_PRRT_10(bench):
     """Apply changed Redis health check interval and timeout on restart."""
-    route, old = database(bench, "redis", REDIS)
+    route, old = _redis_ready(bench)
     _save(bench, route, health_check_interval=4, health_check_timeout=3)
     health = _health(_redis_restart(bench, route, old))
     check(health.get("Interval") == 4 * SECOND and health.get("Timeout") == 3 * SECOND,
@@ -214,7 +240,7 @@ def test_PRRT_10(bench):
 
 def test_PRRT_11(bench):
     """Apply changed Redis memory reservation on restart."""
-    route, old = database(bench, "redis", REDIS, limits_memory="128m", limits_memory_reservation="32m")
+    route, old = _redis_ready(bench, limits_memory="128m", limits_memory_reservation="32m")
     _read(bench, route, dict(limits_memory="128m", limits_memory_reservation="32m"))
     check(old["HostConfig"]["MemoryReservation"] == 32 * MIB, "The initial reservation is missing")
     _save(bench, route, limits_memory_reservation="64m")
@@ -224,8 +250,224 @@ def test_PRRT_11(bench):
 
 def test_PRRT_12(bench):
     """Pin an existing Redis database to the saved available CPU after restart."""
-    route, old = database(bench, "redis", REDIS)
+    route, old = _redis_ready(bench)
     cpu = str(min(os.sched_getaffinity(0)))
     _save(bench, route, limits_cpuset=cpu)
     config = _redis_restart(bench, route, old)["HostConfig"]
     check(config["CpusetCpus"] == cpu, "Docker did not apply the saved Redis CPU set")
+
+
+def _file(bench, route, path, text):
+    uuid = _mount(bench, route.split("/")[1], path, content=text)
+    bench.step = "Read the saved file storage through the API"
+    rows = bench.api("GET", route + "/storages")
+    if isinstance(rows, dict):
+        rows = rows.get("file_storages") or rows.get("data") or []
+    check(any(row.get("uuid") == uuid and row.get("mount_path") == path
+              and row.get("content") == text for row in rows), "The saved file storage differs")
+
+
+def test_PRRT_13(bench):
+    """Match literal quotes and a dollar sign in an HTTP health check response."""
+    route, _, old = _app(bench)
+    path = "/prrt-literal.txt"
+    body = """ready "$PRRT_LITERAL" 'quoted'"""
+    _file(bench, route, "/tmp" + path, body)
+    _save(bench, route, health_check_enabled=True, health_check_path=path,
+          health_check_response_text=body, health_check_interval=1, health_check_retries=5,
+          health_check_start_period=0)
+    row = _deploy(bench, route, old["Id"])
+    bench.step = "Read the literal body bytes and Docker health status"
+    check(_matches(row, "/tmp" + path, body), "The mounted response body changed")
+    _healthy(row)
+
+
+def test_PRRT_14(bench):
+    """Replace an existing application network alias on redeploy."""
+    first, second = name(), name()
+    route, _, old = _app(bench, custom_network_aliases=first)
+    _save(bench, route, custom_network_aliases=second)
+    row = _deploy(bench, route, old["Id"])
+    aliases = {alias for network in row["NetworkSettings"]["Networks"].values()
+               for alias in network["Aliases"] or []}
+    check(second in aliases and first not in aliases, "Docker still has the wrong network aliases")
+
+
+def test_PRRT_15(bench):
+    """Apply a changed custom DNS server on application redeploy."""
+    route, _, old = _app(bench, custom_docker_run_options="--dns 192.0.2.53")
+    _save(bench, route, custom_docker_run_options="--dns 192.0.2.54")
+    row = _deploy(bench, route, old["Id"])
+    check(row["HostConfig"]["Dns"] == ["192.0.2.54"], "Docker did not apply the changed DNS server")
+
+
+def test_PRRT_16(bench):
+    """Apply a changed custom PID limit on application redeploy."""
+    route, _, old = _app(bench, custom_docker_run_options="--pids-limit 128")
+    _save(bench, route, custom_docker_run_options="--pids-limit 256")
+    row = _deploy(bench, route, old["Id"])
+    check(row["HostConfig"]["PidsLimit"] == 256, "Docker did not apply the changed PID limit")
+
+
+def test_PRRT_17(bench):
+    """Keep the live container when a saved pre-deployment command exits with an error."""
+    route, _, old = _app(bench)
+    command = """printf '%s' 'pre ran' > /tmp/prrt-pre.txt; exit 7"""
+    _save(bench, route, pre_deployment_command=command)
+    _deploy(bench, route, expected="failed")
+    bench.step = "Check that the old container ran the command and remains live"
+    row = inspect(old["Id"])
+    check(row and row["State"]["Running"], "The old container stopped after the pre-deployment error")
+    check(_matches(row, "/tmp/prrt-pre.txt", "pre ran"), "The old container did not run the saved command")
+
+
+def test_PRRT_18(bench):
+    """Keep the new release after a saved post-deployment command runs and exits with an error."""
+    route, _, old = _app(bench)
+    command = """printf '%s' 'post ran' > /tmp/prrt-post.txt; exit 7"""
+    _save(bench, route, post_deployment_command=command)
+    row = _deploy(bench, route, old["Id"])
+    bench.step = "Check the post-deployment marker on the live release"
+    wait(lambda: _matches(row, "/tmp/prrt-post.txt", "post ran"), "the post-deployment marker", 10)
+
+
+def test_PRRT_19(bench):
+    """Apply the new shared memory size to an existing application on redeploy."""
+    route, _, old = _app(bench, custom_docker_run_options="--shm-size 32m")
+    _save(bench, route, custom_docker_run_options="--shm-size 64m")
+    row = _deploy(bench, route, old["Id"])
+    check(row["HostConfig"]["ShmSize"] == 64 * MIB, "Docker did not apply the changed shared memory size")
+
+
+def test_PRRT_20(bench):
+    """Apply a changed Redis CPU limit on restart."""
+    route, old = _redis_ready(bench, limits_cpus="0.5")
+    _save(bench, route, limits_cpus="0.75")
+    row = _redis_restart(bench, route, old)
+    check(row["HostConfig"]["NanoCpus"] == 750_000_000, "Docker did not apply the changed Redis CPU limit")
+
+
+def test_PRRT_21(bench):
+    """Remove a Redis CPU pin after clearing the saved CPU set."""
+    cpu = str(min(os.sched_getaffinity(0)))
+    route, old = _redis_ready(bench, limits_cpuset=cpu)
+    check(old["HostConfig"]["CpusetCpus"] == cpu, "Docker did not apply the initial Redis CPU set")
+    bench.step = "Clear the saved Redis CPU set"
+    bench.api("PATCH", route, 200, {"limits_cpuset": None})
+    row = bench.api("GET", route)
+    check("limits_cpuset" in row and row["limits_cpuset"] in (None, ""), "API readback still has the CPU set")
+    row = _redis_restart(bench, route, old)
+    check(not row["HostConfig"]["CpusetCpus"], "Docker did not remove the Redis CPU pin")
+
+
+def test_PRRT_22(bench):
+    """Apply a changed restart policy to an existing service container."""
+    first = "services:\n" + _web("web", name(), "    restart: unless-stopped\n")
+    route, (old,) = service(bench, first, "web")
+    next_compose = first.replace("unless-stopped", "on-failure:3")
+    bench.step = "Save the changed service restart policy"
+    bench.api("PATCH", route, 200, {"docker_compose_raw": encoded(next_compose)})
+    bench.step = "Read the saved service Compose file through the API"
+    saved = bench.api("GET", route).get("docker_compose_raw")
+    check(isinstance(saved, str) and ("on-failure:3" in saved or saved == encoded(next_compose)),
+          "The saved Compose file does not show the new restart policy")
+    row, = _restart(bench, route, old)
+    check(row["HostConfig"]["RestartPolicy"] == {"Name": "on-failure", "MaximumRetryCount": 3},
+          "Docker did not apply the changed restart policy")
+
+
+def test_PRRT_23(bench):
+    """Send noindex through the proxy after changing a running service domain."""
+    proxy(bench)
+    hostname = name() + ".127.0.0.1.sslip.io"
+    url = "http://" + hostname
+    marker = name()
+    route, (web,) = service(bench, "services:\n" + _web("web", marker), "web")
+    part = _part(bench, route, "web")
+    _save(bench, part, url=url)
+    web, = _restart(bench, route, web)
+
+    def page():
+        reply = _proxy_http(hostname)
+        return reply if reply and reply.status_code == 200 and reply.text == marker else None
+
+    bench.step = "Read the original service response through the proxy"
+    reply = wait(page, "the service marker through the proxy", 15)
+    check("x-robots-tag" not in reply.headers, "The original service URL already sends a robots header")
+    _save(bench, part, noindex_domains=[url])
+    _restart(bench, route, web)
+    bench.step = "Read the updated robots header through the proxy"
+    wait(lambda: (reply := page()) is not None and reply.headers.get("x-robots-tag") == "noindex, nofollow",
+         "the noindex header on the service response", 15)
+
+
+def test_PRRT_24(bench):
+    """Apply the new application memory reservation on redeploy."""
+    route, _, old = _app(bench, limits_memory="128m", limits_memory_reservation="32m")
+    _save(bench, route, limits_memory_reservation="64m")
+    row = _deploy(bench, route, old["Id"])
+    check(row["HostConfig"]["MemoryReservation"] == 64 * MIB,
+          "Docker did not apply the changed application memory reservation")
+
+
+def _two_ports(bench):
+    host(bench)
+    dockerfile = """FROM python:3.12.11-alpine3.22
+RUN mkdir -p /srv/main /srv/ready && printf '%s' main > /srv/main/index.html && printf '%s' ready > /srv/ready/index.html
+EXPOSE 8080 8081
+CMD ["sh", "-c", "python -m http.server 8081 --directory /srv/ready & exec python -m http.server 8080 --directory /srv/main"]
+"""
+    _, app, _, _ = create(bench, dockerfile=dockerfile)
+    return "applications/" + app
+
+
+def test_PRRT_25(bench):
+    """Use a changed HTTP health check port that serves a different body."""
+    route = _two_ports(bench)
+    _save(bench, route, ports_exposes="8080,8081", health_check_enabled=True, health_check_port="8080",
+          health_check_path="/", health_check_response_text="main", health_check_interval=1,
+          health_check_start_period=0, health_check_retries=5)
+    old = _deploy(bench, route)
+    _save(bench, route, health_check_port="8081", health_check_response_text="ready")
+    row = _deploy(bench, route, old["Id"])
+    bench.step = "Read the changed health port from Docker inspect"
+    check(":8081/" in " ".join(_health(row).get("Test") or []), "The Docker health command did not change ports")
+    _healthy(row)
+
+
+def test_PRRT_26(bench):
+    """Send each application domain to its own port after adding a second domain."""
+    proxy(bench)
+    route = _two_ports(bench)
+    left, right = (name() + ".127.0.0.1.sslip.io" for _ in range(2))
+    _save(bench, route, ports_exposes="8080,8081", health_check_enabled=False, domains=f"http://{left}:8080")
+    old = _deploy(bench, route)
+    _http(bench, left, "main")
+    _save(bench, route, domains=f"http://{left}:8080,http://{right}:8081")
+    _deploy(bench, route, old["Id"])
+    _http(bench, left, "main")
+    _http(bench, right, "ready")
+
+
+def test_PRRT_27(bench):
+    """Serve the index for a deep link after enabling SPA mode on a static site."""
+    proxy(bench)
+    hostname = name() + ".127.0.0.1.sslip.io"
+    marker = name()
+    def page(status):
+        reply = _proxy_http(hostname, "/example/deep-link")
+        return reply if reply is not None and reply.status_code == status else None
+
+    with repository(bench, {"index.html": marker}) as url:
+        app = _git_site(bench, url, domains="http://" + hostname)
+        route = "applications/" + app
+        _save(bench, route, is_static=True, is_spa=False)
+        old = _deploy(bench, route)
+        _http(bench, hostname, marker)
+        bench.step = "Read the deep link with SPA mode disabled"
+        wait(lambda: page(404), "HTTP 404 for the deep link", 12)
+        _save(bench, route, is_spa=True)
+        _deploy(bench, route, old["Id"])
+        bench.step = "Read the deep link with SPA mode enabled"
+        wait(lambda: (reply := page(200)) is not None and reply.text == marker,
+             "the index page at the deep link", 12)
