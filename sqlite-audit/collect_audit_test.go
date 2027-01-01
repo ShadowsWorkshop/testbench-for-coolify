@@ -47,6 +47,7 @@ func TestSQLiteAudit(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := database.Audit{Root: root, Files: c.files, Queries: map[string][]string{}, Literal: map[string][]string{}, Dynamic: map[string]string{}}
+	a.History, a.Variants = map[string][]string{}, map[string][]string{}
 	for _, s := range c.found {
 		a.Add(a.Site(s.at), s.text, false)
 	}
@@ -61,7 +62,14 @@ func TestSQLiteAudit(t *testing.T) {
 			at := a.Site(c.files.Position(call.Pos()))
 			for _, s := range c.sinksOf(p, call) {
 				if _, ok := p.resolve(call, s); !ok {
-					a.Dynamic[at] = types.ExprString(call.Fun)
+					var args []string
+					for _, arg := range call.Args {
+						if tp := p.TypeOf(arg); tp != nil && types.Identical(tp, types.Typ[types.String]) {
+							args = append(args, types.ExprString(arg))
+						}
+					}
+					a.Dynamic[at] = fmt.Sprintf("%s %q", types.ExprString(call.Fun), args)
+					review(&a, p, call, at)
 				}
 			}
 			_, id := p.callee(call)
@@ -79,7 +87,7 @@ func TestSQLiteAudit(t *testing.T) {
 			}
 			redis[name] = append(redis[name], at)
 			switch name {
-			case "Do", "Scan", "Keys", "SetArgs", "ZRange", "ZRangeWithScores", "Eval", "EvalSha", "Run", "SetNX", "SetXX":
+			case "Do", "Scan", "Keys", "SetArgs", "ZRange", "ZRangeWithScores", "Eval", "EvalSha", "Run", "SetNX", "SetXX", "GetRange", "StrLen", "HGetAll", "Expire", "Set":
 				var b strings.Builder
 				if err := format.Node(&b, c.files, call); err != nil {
 					t.Fatal(err)
@@ -108,4 +116,5 @@ func TestSQLiteAudit(t *testing.T) {
 	}
 	fmt.Printf("AUDIT migrations=%d files=%d dynamic_sites=%d\n", len(migrations.All), len(files), len(a.Dynamic))
 	a.Check(t, db)
+	checkRedis(t)
 }

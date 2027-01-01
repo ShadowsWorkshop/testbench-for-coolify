@@ -22,11 +22,13 @@ import (
 
 // Only code in this package can reach translate and the underlying driver.
 type Audit struct {
-	Root    string
-	Files   *gotoken.FileSet
-	Queries map[string][]string
-	Literal map[string][]string
-	Dynamic map[string]string
+	Root     string
+	Files    *gotoken.FileSet
+	Queries  map[string][]string
+	History  map[string][]string
+	Variants map[string][]string
+	Literal  map[string][]string
+	Dynamic  map[string]string
 }
 
 func (a *Audit) Site(pos gotoken.Position) string {
@@ -47,7 +49,14 @@ func (a *Audit) Add(at, query string, literal bool) {
 		return
 	}
 	group := a.Queries
-	if literal {
+	if strings.HasPrefix(at, "database/migrations/") {
+		// The schema builder also has variadic methods that take a table
+		// or column name rather than a SQL string.
+		if !auditStart.MatchString(query) {
+			return
+		}
+		group = a.History
+	} else if literal {
 		group = a.Literal
 	}
 	group[query] = append(group[query], at)
@@ -154,7 +163,7 @@ func (a *Audit) Check(t *testing.T, pool *sql.DB) {
 		for _, group := range []struct {
 			name string
 			sql  map[string][]string
-		}{{"fixed", a.Queries}, {"literal", a.Literal}} {
+		}{{"fixed", a.Queries}, {"variant", a.Variants}, {"literal", a.Literal}, {"migration", a.History}} {
 			refused, untested := 0, 0
 			for _, q := range slices.Sorted(maps.Keys(group.sql)) {
 				sites := group.sql[q]
@@ -175,6 +184,8 @@ func (a *Audit) Check(t *testing.T, pool *sql.DB) {
 				if err != nil {
 					refused++
 					fmt.Printf("REFUSED %s %s %s %q %q\n", group.name, at, stage, err.Error(), q)
+				} else if group.name == "variant" {
+					fmt.Printf("ACCEPTED variant %s %q\n", at, q)
 				}
 			}
 			fmt.Printf("AUDIT %s checked=%d refused=%d multiple=%d\n", group.name, len(group.sql)-untested, refused, untested)

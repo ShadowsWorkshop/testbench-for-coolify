@@ -36,3 +36,12 @@ jobs:
               internal/sqlcheck/collect_test.go > internal/database/collector_test.go
           go test -mod=readonly -v -count=1 -run '^TestSQLiteAudit$' ./internal/database | tee "$RUNNER_TEMP/audit.log"
           grep '^AUDIT ' "$RUNNER_TEMP/audit.log" >> "$GITHUB_STEP_SUMMARY"
+      - name: Show command handlers, guards and template callers
+        working-directory: coolify/backend
+        run: |
+          git grep -nE '^\s*"[a-z]+":|func .*keys\(|func .*parse\(|func .*runScript\(' -- internal/runtimestore/{commands,store,tx}.go
+          git grep -nE 'composestore\.(Templates|Catalog|FindTemplate|LastUpdated)\(|cleanup\.Redis|\.HGetAll\(|\.StrLen\(|\.GetRange\(|\.Unique\{|\.Overlap\{' -- '*.go' ':!*_test.go'
+          nl -ba internal/composestore/templates.go | sed -n '89,158p'
+          nl -ba internal/cleanup/redis.go | sed -n '36,65p;182,244p'
+          nl -ba internal/jobs/backups/manager_schedules.go | sed -n '18,65p;114,175p'
+          nl -ba internal/live/worker.go | sed -n '607,629p'
