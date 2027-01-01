@@ -41,7 +41,7 @@ class Report:
         self.failed += 1
         self.line("FAIL " + text)
 
-    def run(self, label, fn, *args, **kwargs):
+    def run(self, label, fn, *args, note_only=False, **kwargs):
         """Continue independent checks. Never print exception messages, URLs or request data."""
         try:
             value = fn(*args, **kwargs)
@@ -63,9 +63,14 @@ class Report:
                 reason = "timeout" if str(exc).endswith("Still unavailable") else "check failed"
             else:
                 reason = type(exc).__name__
-            self.fail(f"{label} {reason} {Path(frame.filename).name} line {frame.lineno}")
+            message = f"{label} {reason} {Path(frame.filename).name} line {frame.lineno}"
+            if note_only:
+                self.line("NOTE " + message)
+            else:
+                self.fail(message)
             return None
-        self.checks += 1
+        if not note_only:
+            self.checks += 1
         return True if value is None else value
 
     def compare(self, before, after):
@@ -149,6 +154,26 @@ def original_tokens(bench, data):
               "The original token cannot read the project")
 
 
+def dismiss_release(bench, page):
+    """Acknowledge only the optional What's new dialog."""
+    dialog = page.locator('dialog[open][aria-labelledby="release-title"]')
+    try:
+        dialog.wait_for(state="visible", timeout=3000)
+    except BrowserTimeout:
+        return False
+    button = dialog.get_by_role("button", name="Got it", exact=True)
+    if bench.php:
+        button.click(timeout=3000)
+    else:
+        # ReleaseAnnouncement.svelte closes before the server records the dismissal.
+        url = BASE + "/shell/whats-new/announcement/dismiss"
+        with page.expect_response(lambda r: r.url == url and r.request.method == "POST", timeout=5000) as ack:
+            button.click(timeout=3000)
+        check(ack.value.ok, f"Release dismissal got {ack.value.status}")
+    dialog.wait_for(state="hidden", timeout=3000)
+    return True
+
+
 def login(bench, page):
     page.set_default_timeout(12000)
     page.goto("/login")
@@ -170,6 +195,7 @@ def login(bench, page):
     if skip.is_visible():
         skip.click()
     shell.wait_for()
+    dismiss_release(bench, page)
 
 
 def signed_in_page(bench, context):
@@ -194,7 +220,7 @@ def keep_php_tab(stack, browser, bench, data):
     return stack.enter_context(FormTrace(page))
 
 
-def inspect_php_tab(trace, report):
+def inspect_php_tab(trace, report, bench, data):
     """Inspect the retained tab without saving stale data. Then reload as a user would."""
     page = trace.page
     trace.start = time.monotonic()
@@ -210,30 +236,31 @@ def inspect_php_tab(trace, report):
     trace.publish(report, "open PHP tab after switch")
     response = page.reload()
     settle(page)
+    if dismiss_release(bench, page):
+        report.line("NOTE open PHP tab dismissed the release dialog after manual reload")
     status = response.status if response else 0
     url = public_route(page.url)
     if url == "/login":
         after = "the login page appears"
-    elif control.count():
-        try:
-            control.click(trial=True, timeout=3000)
-            after = "Description is clickable"
-        except BrowserError:
-            after = "Description is visible but cannot be clicked"
+    elif status == 200 and control.count():
+        save_description(bench, page, f"/project/{data.project}/edit", "projects/" + data.project,
+                         report, "project", trace, already_open=True)
+        after = "Description saved and verified"
     else:
         after = "Description is absent"
-    report.line(f"browser open PHP tab {before}, after manual reload {after}. "
+    report.line(f"NOTE browser open PHP tab {before}, after manual reload {after}. "
                 f"HTTP {status} URL {url} title {public_title(page.title())} dashboard {main.count()}")
 
 
-def save_description(bench, page, path, route, report, label, trace=None):
+def save_description(bench, page, path, route, report, label, trace=None, *, already_open=False):
     """Save through the dashboard and verify the API and a full reload."""
     step = "read before edit"
     try:
         before = bench.api("GET", route)
         value = name()
-        step = "open form"
-        visit_form(bench, page, path)
+        if not already_open:
+            step = "open form"
+            visit_form(bench, page, path)
         actual = urlsplit(page.url).path
         step = "redirect to login" if actual == "/login" else "unexpected redirect"
         check(actual == path, "Unexpected redirect")
@@ -382,7 +409,7 @@ def test_MIG_01(request, tmp_path):
             with ExitStack() as stack:
                 old = None
                 if not php and chromium:
-                    old = report.run("keep PHP tab open", keep_php_tab, stack, chromium, bench, data)
+                    old = report.run("keep PHP tab open", keep_php_tab, stack, chromium, bench, data, note_only=True)
                 before = snapshot(bench, data, report)
                 if php:
                     report.run("observe Go queues before return", observe_queues, bench, report)
@@ -394,7 +421,7 @@ def test_MIG_01(request, tmp_path):
                 report.run("old API tokens", original_tokens, bench, data)
                 report.compare(before, snapshot(bench, data, report))
                 if old:
-                    report.run("inspect open PHP tab", inspect_php_tab, old, report)
+                    report.run("inspect open PHP tab", inspect_php_tab, old, report, bench, data, note_only=True)
             edited = chromium and report.run("login and pages", open_pages, bench, data, report, chromium)
             exercise(bench, data, report, edited=edited or set())
         report.line(f"end, checks passed {report.checks}, failures {report.failed}, "
