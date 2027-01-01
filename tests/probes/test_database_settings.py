@@ -84,7 +84,16 @@ def _start_again(bench, route, container, deadline):
     bench.api("POST", route + "/stop?docker_cleanup=false", 200, {})
     _until(monotonic() + 45, lambda: inspect(container) is None and bench.api("GET", route)["status"].startswith("exited"),
            "the database to stop", container)
-    return _start(bench, route, 150)
+    # Coolify can accept a start soon after another one and then drop it (#13176). Ask again.
+    bench.step = "Start the database until its new container exists"
+    for _ in range(6):
+        check(bench.http.post(route + "/start").status_code in (200, 409), "The start of the stopped database was refused")
+        try:
+            wait(lambda: inspect(container) is not None, "the new database container", 25)
+            break
+        except CheckFailed:
+            pass
+    return monotonic() + 90
 
 
 def _sql(container, engine, database, port=3306):
