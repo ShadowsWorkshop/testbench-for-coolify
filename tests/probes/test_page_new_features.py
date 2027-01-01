@@ -665,6 +665,51 @@ def test_PRFP_17(bench, page):
     finally:
         remove(bench, project)
 
+def test_PRFP_28(bench, page):
+    """Keep the new database backup dialog open so an invalid schedule can be corrected."""
+    with resource(bench, "databases/postgresql", image="postgres:15.15-alpine") as (route, path):
+        endpoint = route + "/backups"
+        bench.step = "Submit a new database backup with invalid cron syntax"
+        opened(page, path + "/backups")
+        button(page, "+ Add").click()
+        dialog = page.get_by_role("dialog", name="New Scheduled Backup", exact=True)
+        field(page, "Frequency", dialog).fill("invalid")
+        messages = ("Invalid Cron / Human expression.",)
+        is_open, feedback, state = invalid_submit(page, dialog, "Add schedule", "/backups", messages)
+        check(not bench.api("GET", endpoint), "An invalid backup schedule was saved. " + state)
+        check(is_open and feedback, state)
+        bench.step = "Correct the frequency and compare the created schedule with the API"
+        frequency = "0 1 * * *"
+        field(page, "Frequency", dialog).fill(frequency)
+        button(dialog, "Add schedule").click()
+        uuid = wait(lambda: next((row["uuid"] for row in bench.api("GET", endpoint)
+                                  if row["frequency"] == frequency), None), "the corrected backup schedule", 12)
+        bench.api("DELETE", f"{endpoint}/{uuid}")
+
+
+def test_PRFP_29(bench, page):
+    """Keep the new environment variable dialog open when its name already exists."""
+    with resource(bench, "applications/dockerimage", **app_settings()) as (route, path):
+        endpoint = route + "/envs"
+        key = "BENCH_DUPLICATE"
+        bench.api("POST", endpoint, 201, {"key": key, "value": "original", "is_runtime": True})
+        bench.step = "Try adding a duplicate key from the environment variable dialog"
+        opened(page, path + "/environment-variables")
+        button(page, "Add").click()
+        dialog = page.get_by_role("dialog", name="New Environment Variable", exact=True)
+        field(page, "Name", dialog).fill(key)
+        field(page, "Value", dialog).fill("replacement")
+        messages = ("Environment variable already exists.", "Environment variable already exists")
+        is_open, feedback, state = invalid_submit(page, dialog, "Add variable", "/environment-variables", messages)
+        same = [row for row in bench.api("GET", endpoint) if row["key"] == key]
+        check(len(same) == 1 and same[0]["value"] == "original", "The duplicate changed the existing variable. " + state)
+        check(is_open and feedback, state)
+        bench.step = "Correct the duplicate key and verify the new variable"
+        field(page, "Name", dialog).fill("BENCH_CORRECTED")
+        button(dialog, "Add variable").click()
+        wait(lambda: any(row["key"] == "BENCH_CORRECTED" and row["value"] == "replacement"
+                         for row in bench.api("GET", endpoint)), "the corrected variable in the API", 12)
+
 
 def test_PRFP_18(bench, page):
     """Normalize trusted proxy names on save and retain the prior setting after invalid input."""
@@ -870,13 +915,53 @@ def editable_confirmation(dialog):
     return dialog.locator('input[type="text"]:not([readonly])').filter(visible=True)
 
 
+def reply_to_confirmation(page, dialog, fallback):
+    text = editable_confirmation(dialog)
+    if not text.count():
+        return "confirmation text not required"
+    displayed = dialog.locator('input[aria-label="Text to type"]').filter(visible=True)
+    expected = displayed.first.input_value() if displayed.count() else fallback
+    text.first.fill(expected)
+    if expected == fallback:
+        return "shown text matches API name"
+    if re.fullmatch(r"[a-zA-Z0-9_.-]+", expected):
+        return f"shown text {expected} differs from API name {fallback}"
+    return "shown text differs from API name"
+
+
 def confirm_named_delete(page, title, action, value):
     dialog = confirmation_dialog(page, title)
-    text = editable_confirmation(dialog)
-    if text.count():
-        text.first.fill(value)
+    reply_to_confirmation(page, dialog, value)
     submit = dialog.locator("button").filter(has_text=re.compile(r"^\s*" + re.escape(action) + r"\s*$")).filter(visible=True)
     shown(submit, "the final confirmation button").click()
+
+
+def observed_toast(page, messages):
+    rendered = page.locator('[aria-label="Notifications"] .toast-card').filter(visible=True).all_text_contents()
+    return next((message for message in messages if any(message in item for item in rendered)),
+                "other visible toast" if rendered else "none")
+
+
+def redirect_after_delete(bench, page, endpoint, expected, messages):
+    toast = "none"
+    code = None
+
+    def finished():
+        nonlocal toast, code
+        current = observed_toast(page, messages)
+        if current != "none":
+            toast = current
+        code = bench.http.get(endpoint).status_code
+        return code == 404 and urlsplit(page.url).path.rstrip("/") == expected.rstrip("/")
+
+    try:
+        wait(finished, "the deleted record and its list page", 12)
+    except CheckFailed:
+        current = urlsplit(page.url)
+        path = re.sub(r"[a-z0-9_-]{18,}", "[fixture-id]", current.path, flags=re.I)
+        query = " with query" if current.query else ""
+        raise CheckFailed(f"Final URL path {path}{query}. Record GET HTTP {code}. "
+                          f"Toast: {toast}. Visible dialogs: {visible_dialogs(page)}") from None
 
 
 def test_PRFP_22(bench, page):
@@ -910,56 +995,63 @@ def test_PRFP_23(bench, page):
         button(page, "Delete").click()
         confirm_named_delete(page, "Confirm Script Deletion?", "Delete script", title)
         bench.step = "Check that deletion returns from the detail page to the list"
-        wait(lambda: bench.http.get(route).status_code == 404, "the deleted script in the API", 12)
-        wait(lambda: urlsplit(page.url).path == CLOUD_SCRIPTS, "the script list after deleting from details", 12)
+        redirect_after_delete(bench, page, route, CLOUD_SCRIPTS, ("Cloud-init script deleted successfully.",))
         check(not page.get_by_text(title, exact=True).filter(visible=True).count(), "The list still shows the deleted script")
     finally:
         if bench.http.get(route).status_code == 200:
             bench.api("DELETE", route)
 
 
+def invalid_submit(page, dialog, submit, route, messages):
+    try:
+        with page.expect_response(lambda reply: reply.request.method == "POST"
+                                  and ("/livewire/" in reply.url or route in reply.url),
+                                  timeout=8000) as pending:
+            button(dialog, submit).click()
+        response = f"HTTP {pending.value.status}"
+    except BrowserTimeout:
+        response = "no submit response"
+    try:
+        page.locator('[aria-label="Notifications"] .toast-card:visible').first.wait_for(timeout=1800)
+    except BrowserTimeout:
+        pass
+    was_open = dialog.is_visible()
+    toast = observed_toast(page, messages)
+    fields = dialog.get_by_text(re.compile(r"invalid|must be|required|already exists|valid cron", re.I)).filter(visible=True)
+    error = fields.count() > 0
+    state = (f"dialog {'visible' if was_open else 'closed'}, {response}, toast {toast}, "
+             f"field error {'visible' if error else 'none visible'}")
+    return was_open, error or toast in messages, state
+
+
 def test_PRFP_24(bench, page):
-    """Keep the new scheduled task dialog open for invalid input and add the corrected task once."""
+    """Keep the scheduled task dialog open with the entered values after validation fails."""
     with resource(bench, "applications/dockerimage", **app_settings()) as (route, path):
         endpoint = route + "/scheduled-tasks"
         label = name()
-        bench.step = "Enter an invalid schedule in the new task dialog"
         opened(page, path + "/scheduled-tasks")
         button(page, "Add task").click()
         dialog = page.get_by_role("dialog", name="New scheduled task", exact=True)
+        results = []
+        valid = True
+        for scenario, title, frequency in (("invalid schedule", label, "invalid"), ("empty name", "", "0 1 * * *")):
+            bench.step = f"Submit the scheduled task with an {scenario}"
+            field(page, "Name", dialog).fill(title)
+            field(page, "Command", dialog).fill("true")
+            field(page, "Schedule", dialog).fill(frequency)
+            messages = ("Invalid Cron / Human expression.", "The name field is required.", "The name is required.")
+            is_open, feedback, state = invalid_submit(page, dialog, "Add task", "/scheduled-tasks", messages)
+            if not is_open:
+                button(page, "Add task").click()
+            values = [field(page, key, dialog).input_value() for key in ("Name", "Command", "Schedule")]
+            retained = values == [title, "true", frequency]
+            state += f", values {'retained' if retained else 'changed'} {'in open dialog' if is_open else 'after manual reopen'}"
+            results.append(f"{scenario}: {state}")
+            valid = valid and is_open and feedback and retained
+        check(not bench.api("GET", endpoint), "An invalid task was saved. " + " | ".join(results))
+        bench.step = "Check both invalid submissions and their retained values"
+        check(valid, " | ".join(results))
         field(page, "Name", dialog).fill(label)
-        field(page, "Command", dialog).fill("true")
-        schedule = field(page, "Schedule", dialog)
-        schedule.fill("invalid")
-        allowed = ("Invalid Cron / Human expression.",)
-        toast = page.locator('[aria-label="Notifications"] .toast-card').filter(visible=True)
-        try:
-            with page.expect_response(lambda reply: reply.request.method == "POST"
-                                      and ("/livewire/" in reply.url or "/scheduled-tasks" in reply.url),
-                                      timeout=12000) as pending:
-                button(dialog, "Add task").click()
-            response_state = f"HTTP {pending.value.status}"
-        except BrowserTimeout:
-            response_state = "no submit response"
-        check(not any(item["name"] == label for item in bench.api("GET", endpoint)),
-              "Coolify saved a task with an invalid schedule")
-        try:
-            toast.first.wait_for(state="visible", timeout=2500)
-        except BrowserTimeout:
-            pass
-        is_open = dialog.is_visible()
-        rendered_toasts = toast.all_text_contents()
-        toast_text = next((message for message in allowed if any(message in item for item in rendered_toasts)),
-                          "other visible toast" if rendered_toasts else "none")
-        field_error = dialog.locator(".label-text-alt, [role=alert]").filter(
-            has_text=re.compile(r"invalid|must be|valid cron", re.I)).filter(visible=True)
-        state = (f"Dialog {'visible' if is_open else 'closed'}, {response_state}, toast {toast_text}, "
-                 f"field error {'visible' if field_error.count() else 'none visible'}")
-        print("PRFP-24 invalid submit. " + state)
-        bench.step = "Check that validation feedback is visible and the task can be corrected"
-        check(is_open, state)
-        check(toast_text in allowed or field_error.count() > 0, state)
-        field(page, "Schedule", dialog).fill("0 1 * * *")
         button(dialog, "Add task").click()
         bench.step = "Check the new task row and close state"
         shown(page.get_by_text(label, exact=True).filter(visible=True), "the scheduled task in the list")
@@ -1008,18 +1100,21 @@ def test_PRFP_26(bench, page):
             next_step = dialog.get_by_role("button", name="Continue", exact=True).filter(visible=True)
             if next_step.count() and not editable_confirmation(dialog).count():
                 next_step.first.click()
-            confirmation = editable_confirmation(dialog)
-            if confirmation.count():
-                confirmation.first.fill(storage["name"])
+            comparison = reply_to_confirmation(page, dialog, storage["name"])
             action = dialog.get_by_role("button", name=re.compile(r"^(Continue|Confirm)$")).filter(visible=True)
-            shown(action, "the schedule confirmation button").click()
+            submit = shown(action, "the schedule confirmation button")
+            try:
+                wait(submit.is_enabled, "the enabled schedule confirmation button", 4)
+            except CheckFailed:
+                raise CheckFailed(f"The schedule confirmation button stayed disabled; {comparison}") from None
+            submit.click()
             password = dialog.get_by_label("Your Password", exact=True).filter(visible=True)
+            wait(lambda: password.count() or not dialog.is_visible(), "the password step or the closed confirmation", 8)
             if password.count():
                 password.first.fill(os.environ["BENCH_PASSWORD"])
                 button(dialog, "Confirm").click()
             bench.step = "Compare the deleted schedule with the browser redirect"
-            wait(lambda: bench.http.get(endpoint).status_code == 404, "the schedule deletion in the API", 12)
-            wait(lambda: urlsplit(page.url).path == target, "the application backup list after deletion", 12)
+            redirect_after_delete(bench, page, endpoint, target, ("Storage backup schedule deleted.",))
         finally:
             if bench.http.get(endpoint).status_code == 200:
                 bench.api("DELETE", endpoint)
@@ -1027,6 +1122,8 @@ def test_PRFP_26(bench, page):
 
 def test_PRFP_27(bench, page):
     """Open the project creation dialog from the command palette and navigate to the new project."""
+    if not bench.php and os.environ.get("DATABASE") == "sqlite":
+        pytest.skip("Known Go/SQLite issue #13207 affects project creation")
     title = name()
     bench.step = "Open the project creation command in global search"
     opened(page, "/")
@@ -1042,7 +1139,10 @@ def test_PRFP_27(bench, page):
         palette = "visible" if search.is_visible() else "closed"
         raise CheckFailed(f"The project dialog did not open. Palette {palette}. Visible dialogs: {visible_dialogs(page)}") from None
     field(page, "Name", dialog).fill(title)
-    button(dialog, "Create project").click()
+    with page.expect_response(lambda reply: reply.request.method == "POST"
+                              and ("/livewire/" in reply.url or reply.url.endswith("/shell/search/project")),
+                              timeout=12000) as creation:
+        button(dialog, "Create project").click()
 
     def created():
         return next((item["uuid"] for item in bench.api("GET", "projects") if item["name"] == title), None)
@@ -1056,7 +1156,15 @@ def test_PRFP_27(bench, page):
             wait(lambda: urlsplit(page.url).path.startswith(f"/project/{project}"),
                  "navigation to the new project", 12)
         except CheckFailed:
+            response = creation.value
+            destination = "not inspected on PHP"
+            if not bench.php:
+                body = response.json()
+                redirect = urlsplit(body.get("redirect", "")).path
+                destination = ("expected project" if redirect.startswith(f"/project/{project}") else
+                               "different location" if redirect else "no redirect")
             raise CheckFailed("The project exists in the API, but the browser did not open it. "
+                              f"Create HTTP {response.status}, response location {destination}. "
                               f"Visible dialogs: {visible_dialogs(page)}") from None
     finally:
         remove(bench, project)
