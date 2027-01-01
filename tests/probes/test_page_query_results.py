@@ -12,8 +12,8 @@ from ..running import host
 from .test_image_reports import quoted, row_id, sql, timestamp
 
 
-def _props(bench, page, path, **filters):
-    reply = page.request.get(path + "?" + urlencode(filters), max_redirects=0)
+def _props(bench, browser_page, path, **filters):
+    reply = browser_page.request.get(path + "?" + urlencode(filters), max_redirects=0)
     check(reply.status == 200, f"Dashboard HTTP {reply.status}")
     # Read the initial page payload. Do not depend on browser rendering time.
     match = re.search(r'<script[^>]*data-page="app"[^>]*>(.*?)</script>', reply.text(), re.S)
