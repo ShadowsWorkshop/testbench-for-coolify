@@ -5,6 +5,7 @@ import json
 import os
 import re
 import secrets
+import subprocess
 import time
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -12,11 +13,11 @@ from uuid import uuid4
 import httpx
 import pytest
 
-from ..bench import BASE, EMAIL, CheckFailed, check, name
+from ..bench import BASE, EMAIL, CheckFailed, check, name, wait
 from ..running import host
-from .test_git_sources import _fake, _source
+from .test_git_sources import PORT as GIT_API_PORT, SCRIPT as GIT_API_SCRIPT
 from .test_git_webhooks import CASE_BUDGET, _queued
-from .test_previews import _application, _closed, _commit, _history, _repository, _rows, _wait
+from .test_previews import IMAGE, _application, _closed, _commit, _docker, _history, _repository, _rows, _wait
 
 NEUTRAL = [{"status": "failed", "message": "No matching application or invalid signature."}]
 WEBHOOKS = "/webhooks/source"
@@ -217,11 +218,51 @@ def _filtered_push(bench, scenario):
 
 
 @contextmanager
-def _github_app(bench):
-    secret = secrets.token_hex(24)
-    app_id = secrets.randbelow(10**8) + 1
-    source = _source(bench, app_id=app_id, webhook_secret=secret)
-    yield source, app_id, secret
+def _git_api(bench):
+    host(bench)
+    network = name()
+    bench.step = "Start the fake Git API on an internal network"
+    _docker("network", "create", "--internal", network)
+    try:
+        _docker("run", "-d", "--name", network, "--network", network, IMAGE, "python", "-c", GIT_API_SCRIPT)
+        _docker("network", "connect", network, "coolify")
+        try:
+            address = _docker("container", "inspect", "-f",
+                              '{{(index .NetworkSettings.Networks "' + network + '").IPAddress}}', network)
+            url = f"http://{address}:{GIT_API_PORT}"
+
+            def ready():
+                probe = f"import urllib.request; urllib.request.urlopen('http://127.0.0.1:{GIT_API_PORT}/installation/repositories')"
+                try:
+                    _docker("exec", network, "python", "-c", probe)
+                except CheckFailed:
+                    return False
+                return True
+
+            wait(ready, "the fake Git API", 10)
+            yield url
+        finally:
+            _docker("network", "disconnect", network, "coolify")
+    finally:
+        if _docker("ps", "-aq", "--filter", "name=^/" + network + "$"):
+            _docker("rm", "-f", network)
+        _docker("network", "rm", network)
+
+
+@contextmanager
+def _github_app(bench, installation=1):
+    with _git_api(bench) as url:
+        secret = secrets.token_hex(24)
+        app_id = secrets.randbelow(10**8) + 1
+        bench.step = "Create the fixture GitHub App"
+        pem = subprocess.check_output(["openssl", "genrsa", "2048"], text=True,
+                                      timeout=10, stderr=subprocess.DEVNULL)
+        key = bench.api("POST", "security/keys", 201, {"name": name(), "private_key": pem})["uuid"]
+        source = bench.api("POST", "github-apps", 201, dict(
+            name=name(), html_url=url, api_url=url, app_id=app_id, installation_id=installation,
+            client_id="fixture-client", client_secret=secrets.token_hex(16), webhook_secret=secret,
+            private_key_uuid=key))
+        yield source, app_id, secret
 
 
 def _github_target(bench, source):
@@ -761,9 +802,11 @@ def _web_session(bench):
         check(login.status_code == 200, f"The login page returned HTTP {login.status_code}")
         csrf = re.search(r'<meta name="csrf-token" content="([^"]+)"', login.text)
         check(csrf is not None, "The login page did not provide a CSRF token")
-        response = client.post("/login", headers={"Accept": "application/json", "X-CSRF-TOKEN": csrf[1]},
-                               json={"email": EMAIL, "password": os.environ["BENCH_PASSWORD"]})
-        check(response.status_code == 200, f"The fixture login returned HTTP {response.status_code}")
+        response = client.post("/login", data={
+            "email": EMAIL, "password": os.environ["BENCH_PASSWORD"], "_token": csrf[1]})
+        check(response.status_code in (302, 303), f"The fixture login returned HTTP {response.status_code}")
+        destination = urlsplit(response.headers.get("location", "")).path
+        check(destination == "/", "The fixture login did not redirect to the dashboard")
         yield client
 
 
@@ -772,8 +815,9 @@ def _callback(bench, provider, operation, target, **params):
         bench.step = f"Handle the {provider} {operation} callback"
         response = client.get(f"{WEBHOOKS}/{provider}/{operation}", params=params)
         check(response.status_code == 302, f"The callback returned HTTP {response.status_code}")
-        check(urlsplit(response.headers.get("location", "")).path == target,
-              "The callback redirected to an unexpected page")
+        destination = urlsplit(response.headers.get("location", "")).path
+        label = {"/": "dashboard", "/login": "login", "/sources": "sources", "/onboarding": "onboarding"}
+        check(destination == target, f"The callback redirected to {label.get(destination, 'another page')}")
 
 
 def test_PRWS_81(bench):
@@ -784,9 +828,9 @@ def test_PRWS_81(bench):
 def test_PRWS_82(bench):
     """Open the existing source from a GitHub installation update callback."""
     installation = secrets.randbelow(10**8) + 2
-    source = _source(bench, installation=installation)
-    _callback(bench, "github", "install", f"/source/github/{source['uuid']}",
-              setup_action="update", installation_id=installation)
+    with _github_app(bench, installation) as (source, _, _):
+        _callback(bench, "github", "install", f"/source/github/{source['uuid']}",
+                  setup_action="update", installation_id=installation)
 
 
 def test_PRWS_83(bench):
@@ -820,11 +864,11 @@ def test_PRWS_85(bench):
 def test_PRWS_86(bench):
     """Accept a GitLab App push for a repository with no application."""
     secret = secrets.token_hex(24)
-    url = _fake(bench)
-    bench.api("POST", "gitlab-apps", 201, dict(name=name(), html_url=url, api_url=url, webhook_token=secret))
-    bench.step = "Deliver an authenticated GitLab App push"
-    response = _request("POST", f"{WEBHOOKS}/gitlab/events",
-                        headers={"X-Gitlab-Event": "Push Hook", "X-Gitlab-Token": secret},
-                        json={"object_kind": "push", "ref": "refs/heads/main", "after": "1" * 40,
-                              "project": {"id": 517, "path_with_namespace": "bench/webhook"}})
-    check(response.json() == [], "The GitLab App push returned a deployment without a matching application")
+    with _git_api(bench) as url:
+        bench.api("POST", "gitlab-apps", 201, dict(name=name(), html_url=url, api_url=url, webhook_token=secret))
+        bench.step = "Deliver an authenticated GitLab App push"
+        response = _request("POST", f"{WEBHOOKS}/gitlab/events",
+                            headers={"X-Gitlab-Event": "Push Hook", "X-Gitlab-Token": secret},
+                            json={"object_kind": "push", "ref": "refs/heads/main", "after": "1" * 40,
+                                  "project": {"id": 517, "path_with_namespace": "bench/webhook"}})
+        check(response.json() == [], "The GitLab App push returned a deployment without a matching application")
