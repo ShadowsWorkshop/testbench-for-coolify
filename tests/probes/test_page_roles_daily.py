@@ -120,12 +120,21 @@ def signed_in(bench, browser, email):
         yield page
 
 
-def choose_team(page, label):
+def choose_team(bench, page, label):
     shown(page.get_by_title("Switch team", exact=True).filter(visible=True), "the team picker").click()
     team_name = page.get_by_text(label, exact=True)
     option = page.locator("button.listbox-option").filter(has=team_name, visible=True)
-    shown(option, "the team option with the visible team label").click()
-    page.wait_for_url(lambda url: urlsplit(url).path in ("/", "/projects"), timeout=15000)
+    button = shown(option, "the team option with the visible team label")
+    def destination(url):
+        return urlsplit(url).path in ("/", "/projects")
+
+    if bench.php:
+        # Livewire can redirect back to the same URL. Wait for the new document.
+        with page.expect_navigation(url=destination, wait_until="load"):
+            button.click()
+    else:
+        button.click()
+        page.wait_for_url(destination, wait_until="load", timeout=15000)
     settle(page)
 
 
@@ -215,7 +224,7 @@ def test_PRSX_98(bench, browser):
             attach(user, target, "member")
             with signed_in(bench, browser, email) as page:
                 bench.step = "Select the other team"
-                choose_team(page, label)
+                choose_team(bench, page, label)
                 open_screen(page, "/team")
                 current = field(page, "Name").input_value()
                 check(current == label, f"Expected the team {label!r} after switching, got {current!r}")
