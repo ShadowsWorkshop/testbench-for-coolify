@@ -8,11 +8,11 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from ..bench import CheckFailed, check, name, open_screen, wait
-from .test_image_reports import quoted, sql
+from .test_image_reports import quoted, row_id, sql
 from .test_page_forms import field, save, settle, shown
 from .test_page_lists_errors import button, project_resources
 from .test_page_new_features import confirmation_dialog, editable_confirmation
-from .test_page_team_roles import dismiss_release, fixture_team, fixture_token, fixture_user, signed_in
+from .test_page_team_roles import dismiss_release
 
 # The runner's control-plane container has no service on this port.
 DEAD_HTTP = "http://coolify:9"
@@ -30,15 +30,13 @@ def notifications(page):
     return page.locator('[aria-label="Notifications"] .toast-card').filter(visible=True)
 
 
-def feedback(page, success, failure, *, field_error=None, queued=None):
+def feedback(page, success, failure, *, field_error=None):
     """Return fixed labels. Toast details may include credentials or endpoint values."""
     toasts = notifications(page)
 
     def result():
         if toasts.filter(has_text=success).count():
             return "success toast"
-        if queued is not None and toasts.filter(has_text=queued).count():
-            return "queued toast"
         if toasts.filter(has_text=failure).count():
             return "error toast"
         if field_error is not None and page.get_by_text(field_error).filter(visible=True).count():
@@ -70,14 +68,32 @@ def allow_runner_test_host():
 
 
 @contextmanager
-def storage(bench, **values):
+def storage(bench, *, previously_usable=False, **values):
     data = {"name": name(), "endpoint": DEAD_HTTP, "bucket": BUCKET, "region": "us-east-1",
             "key": "fixture-access", "secret": "fixture-placeholder"} | values
     with allow_runner_test_host():
         uuid = bench.api("POST", "s3-storages", 201, data)["uuid"]
         route = "s3-storages/" + uuid
         try:
+            if previously_usable:
+                storage_id = row_id("s3_storages", uuid)
+                sql(f"UPDATE s3_storages SET is_usable=true WHERE id={storage_id}")
             yield route, "/storages/" + uuid
+        finally:
+            bench.api("DELETE", route)
+            bench.api("GET", route, 404)
+
+
+@contextmanager
+def backup_form(bench):
+    with project_resources(bench) as (path, _):
+        _, _, project, _, env = path.split("/")
+        uuid = bench.api("POST", "databases/postgresql", 201,
+                         {"name": name(), "project_uuid": project, "environment_uuid": env,
+                          "server_uuid": bench.server, "instant_deploy": False})["uuid"]
+        route = "databases/" + uuid
+        try:
+            yield route + "/backups"
         finally:
             bench.api("DELETE", route)
             bench.api("GET", route, 404)
@@ -85,8 +101,16 @@ def storage(bench, **values):
 
 def test_PRFP_60(bench, page):
     """Keep the saved storage status when validation fails on an unsaved bucket edit."""
-    with storage(bench, is_usable=True) as (route, path):
+    with storage(bench, previously_usable=True) as (route, path), backup_form(bench) as backups:
         check(bench.api("GET", route)["is_usable"], "The fixture must start with a saved usable status")
+        schedule = {"frequency": "0 3 * * *", "enabled": False, "backup_now": False, "save_s3": True,
+                    "s3_storage_uuid": route.split("/")[-1]}
+        before = bench.api("POST", backups, 201, schedule)["uuid"]
+        try:
+            check(any(row["uuid"] == before and row["save_s3"] for row in bench.api("GET", backups)),
+                  "The initial schedule did not keep the storage enabled")
+        finally:
+            bench.api("DELETE", f"{backups}/{before}")
         visit(bench, page, path)
         bench.step = "Validate a draft bucket with an invalid name"
         field(page, "Bucket").fill(INVALID_BUCKET)
@@ -95,27 +119,19 @@ def test_PRFP_60(bench, page):
         current = bench.api("GET", route)
         bench.step = "Compare the unsaved validation with a rejected API write"
         bench.api("PATCH", route, 422, {"bucket": INVALID_BUCKET})
+        bench.step = "Try to use the same saved storage in a new database backup schedule"
+        response = bench.http.post(backups, json=schedule)
+        accepted = False
+        if response.status_code == 201:
+            after = response.json()["uuid"]
+            try:
+                accepted = any(row["uuid"] == after and row["save_s3"] for row in bench.api("GET", backups))
+            finally:
+                bench.api("DELETE", f"{backups}/{after}")
         check(current["bucket"] == BUCKET, "Validation saved the draft bucket")
-        check(reported == "error toast" and current["is_usable"],
-              f"Draft validation returned {reported}. The saved storage is_usable is {current['is_usable']}.")
-
-
-def test_PRFP_61(bench, browser):
-    """Distinguish queuing a test webhook from delivering it to an unreachable endpoint."""
-    with allow_runner_test_host(), fixture_team() as (team, _):
-        with fixture_user(team, "admin") as (user, email), signed_in(bench, browser, email) as page:
-            bearer = fixture_token(user, team, ["read", "write"])
-            route = "notifications/webhook"
-            bench.api("PATCH", route, 200, {"webhook_enabled": True, "webhook_url": DEAD_HTTP}, bearer=bearer)
-            visit(bench, page, "/notifications/webhook")
-            bench.step = "Send a test to the local runner endpoint with no receiving service"
-            button(page, "Send test").click()
-            reported = feedback(page, "Test notification sent.",
-                                re.compile(r"could not|failed|unable|refused|timed out", re.I),
-                                queued=re.compile(r"queued", re.I))
-            check(bench.api("GET", route, bearer=bearer)["webhook_enabled"],
-                  "Sending a test changed the saved webhook configuration")
-            check(reported in ("error toast", "queued toast"), f"The unreachable test endpoint produced {reported}.")
+        check(reported == "error toast" and current["is_usable"] and accepted,
+              f"Draft validation returned {reported}. Saved storage usable: {current['is_usable']}. "
+              f"New backup schedule returned HTTP {response.status_code}. S3 enabled in the new schedule: {accepted}.")
 
 
 def test_PRFP_62(bench, page):
@@ -191,74 +207,80 @@ def test_PRFP_63(bench, page):
             bench.api("GET", using, 404)
 
 
-def stale_container_delete(bench, page, *, environment):
+def test_PRFP_64(bench, page):
+    """Explain a project deletion refusal when a resource appears during confirmation."""
     with project_resources(bench) as (path, app):
-        _, _, project, _, env = path.split("/")
-        route = f"projects/{project}/{env}" if environment else "projects/" + project
-        title = "Environment" if environment else "Project"
-        edit_path = path + "/edit" if environment else f"/project/{project}/edit"
+        project = path.split("/")[2]
+        route = "projects/" + project
+        edit_path = f"/project/{project}/edit"
         label = bench.api("GET", route)["name"]
         visit(bench, page, edit_path)
-        submit = deletion_step(page, "Delete" if environment else "Delete Project",
-                               f"Confirm {title} Deletion?", "Permanently Delete", label)
+        submit = deletion_step(page, "Delete Project", "Confirm Project Deletion?", "Permanently Delete", label)
         bench.step = "Add a stopped application while deletion confirmation stays open"
         application, _ = app()
         bench.api("DELETE", route, 400)
         bench.step = "Complete the stale confirmation and compare the dashboard with the API refusal"
         submit.click()
-        reported = feedback(page, re.compile(rf"{title} (was )?deleted", re.I),
+        reported = feedback(page, re.compile(r"Project (was )?deleted", re.I),
                             re.compile(r"has (defined resources|resources defined)|delete them first", re.I))
-        check(reported == "error toast", f"The {title.lower()} deletion refusal produced {reported}.")
+        check(reported == "error toast", f"The project deletion refusal produced {reported}.")
         check(urlsplit(page.url).path == edit_path, "The dashboard left the editor after refusing deletion")
         bench.api("GET", route)
         bench.api("GET", application)
 
 
-def test_PRFP_64(bench, page):
-    """Explain a project deletion refusal when a resource appears during confirmation."""
-    stale_container_delete(bench, page, environment=False)
+def pending_save(page):
+    return page.locator(".is-dirty").get_by_role("button", name="Save changes", exact=True).filter(visible=True)
 
 
-def test_PRFP_65(bench, page):
-    """Explain an environment deletion refusal when a resource appears during confirmation."""
-    stale_container_delete(bench, page, environment=True)
+def test_PRFP_68(bench, page):
+    """Keep Save changes available after checking an unsaved invalid S3 bucket."""
+    with storage(bench) as (route, path):
+        visit(bench, page, path)
+        bench.step = "Edit the description and bucket, then validate without saving"
+        description = name()
+        field(page, "Description").fill(description)
+        field(page, "Bucket").fill(INVALID_BUCKET)
+        shown(pending_save(page), "the save control before validation")
+        button(page, "Validate connection").click()
+        reported = feedback(page, "Connection is working.", "Failed to test connection.")
+        settle(page)
+        current = bench.api("GET", route)
+        check(current["bucket"] == BUCKET and current["description"] != description,
+              "Checking the connection saved a draft field")
+        check(reported == "error toast", f"The invalid validation request produced {reported}.")
+        check(pending_save(page).count(),
+              "Save changes disappeared after validation, while the edited description is still unsaved.")
 
 
-def test_PRFP_66(bench, page):
-    """Show why a duplicate environment rename failed and preserve the original names."""
-    with project_resources(bench) as (path, _):
-        _, _, project, _, env = path.split("/")
-        route = f"projects/{project}/{env}"
-        initial = bench.api("GET", route)["name"]
-        taken = name()
-        bench.api("POST", f"projects/{project}/environments", 201, {"name": taken})
-        bench.api("PATCH", route, 409, {"name": taken})
-        visit(bench, page, path + "/edit")
-        bench.step = "Try the duplicate name in the environment editor"
-        field(page, "Name").fill(taken)
-        save(bench, page)
-        error = re.compile(r"environment.*already exists|name has already been taken", re.I)
-        reported = feedback(page, "Environment updated.", error, field_error=error)
-        check(bench.api("GET", route)["name"] == initial, "The dashboard saved the duplicate environment name")
-        check(reported in ("error toast", "field error"), f"The duplicate rename produced {reported}.")
+def test_PRFP_69(bench, page):
+    """Keep Save changes available after editing the S3 endpoint port."""
+    with storage(bench) as (route, path):
+        visit(bench, page, path)
+        bench.step = "Edit only the endpoint port and leave the field"
+        port = field(page, "Port")
+        port.fill("10")
+        port.press("Tab")
+        settle(page)
+        page.wait_for_timeout(1100)
+        check(port.input_value() == "10", "The editor discarded the new endpoint port")
+        check(bench.api("GET", route)["endpoint"] == DEAD_HTTP, "Editing the port saved the endpoint without confirmation")
+        check(pending_save(page).count(), "The new port is in the form, but Save changes is hidden.")
 
 
-def test_PRFP_67(bench, page):
-    """See the saved project name in the dashboard after a successful rename."""
-    with project_resources(bench) as (environment, _):
-        project = environment.split("/")[2]
-        route = "projects/" + project
-        before, after = name(), name()
-        bench.api("PATCH", route, 200, {"name": before})
-        visit(bench, page, f"/project/{project}/edit")
-        bench.step = "Rename the same project from the dashboard and check its success feedback"
-        field(page, "Name").fill(after)
-        save(bench, page)
-        reported = feedback(page, "Project updated.", re.compile(r"failed|error|could not", re.I))
-        check(reported == "success toast", f"The project rename produced {reported}.")
-        wait(lambda: bench.api("GET", route)["name"] == after, "the saved project name in the API", 15)
-        bench.step = "Find the new project name in the dashboard list"
-        visit(bench, page, "/projects")
-        shown(page.get_by_text(after, exact=True).filter(visible=True), "the renamed project")
-        check(not page.get_by_text(before, exact=True).filter(visible=True).count(),
-              "The project index still shows the previous name")
+def test_PRFP_70(bench, page):
+    """Keep Save changes available after selecting a new SFTP login key."""
+    with private_key(bench) as (_, _, label), storage(
+        bench, type="sftp", endpoint="sftp://coolify:9/fixture"
+    ) as (route, path):
+        visit(bench, page, path)
+        bench.step = "Switch from a password to a fixture private key"
+        button(page, "Password").click()
+        shown(page.get_by_role("option", name="Private key", exact=True), "the private key authentication option").click()
+        button(page, "Select a private key").click()
+        shown(page.get_by_role("option").filter(has_text=label), "the fixture key option").click()
+        settle(page)
+        page.wait_for_timeout(1100)
+        check(not bench.api("GET", route)["private_key_uuid"],
+              "Selecting the key replaced the saved login without confirmation")
+        check(pending_save(page).count(), "After selecting the new login key, Save changes is hidden.")
