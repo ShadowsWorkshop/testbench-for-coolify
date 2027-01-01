@@ -87,7 +87,7 @@ def storage(bench, *, previously_usable=False, **values):
 
 
 @contextmanager
-def backup_form(bench):
+def stopped_postgres(bench):
     with project_resources(bench) as (path, _):
         _, _, project, _, env = path.split("/")
         uuid = bench.api("POST", "databases/postgresql", 201,
@@ -95,7 +95,7 @@ def backup_form(bench):
                           "server_uuid": bench.server, "instant_deploy": False})["uuid"]
         route = "databases/" + uuid
         try:
-            yield route + "/backups"
+            yield route, f"{path}/database/{uuid}"
         finally:
             bench.api("DELETE", route)
             bench.api("GET", route, 404)
@@ -103,7 +103,8 @@ def backup_form(bench):
 
 def test_PRFP_60(bench, page):
     """Keep the saved storage status when validation fails on an unsaved bucket edit."""
-    with storage(bench, previously_usable=True) as (route, path), backup_form(bench) as backups:
+    with storage(bench, previously_usable=True) as (route, path), stopped_postgres(bench) as (database, _):
+        backups = database + "/backups"
         check(bench.api("GET", route)["is_usable"], "The fixture must start with a saved usable status")
         schedule = {"frequency": "0 3 * * *", "enabled": False, "backup_now": False, "save_s3": True,
                     "s3_storage_uuid": route.split("/")[-1]}
