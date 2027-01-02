@@ -1,5 +1,6 @@
 """Check that an uploaded backup can be restored into a SQLite database."""
 
+import bz2
 from contextlib import closing
 import gzip
 import os
@@ -18,10 +19,10 @@ SQLITE_IMAGE = "peakimages/sqlite:3.55.0-v0.4.0"
 ACTIVE = {"queued", "pending", "running", "in_progress"}
 
 
-def _payload():
+def _payload(compress=gzip.compress):
     with closing(sqlite3.connect(":memory:")) as db:
         db.executescript("CREATE TABLE probe (marker TEXT NOT NULL); INSERT INTO probe VALUES ('restored')")
-        return gzip.compress(db.serialize())
+        return compress(db.serialize())
 
 
 def _read(container, file):
@@ -58,10 +59,10 @@ def _import(bench, route, body):
     return result["status"], " ".join(str(result.get("output") or "no output").split())[-110:]
 
 
-def _upload(bench, route, filename):
+def _upload(bench, route, filename, compress=gzip.compress):
     upload = str(uuid4())
     response = bench.http.post(route + "/imports/uploads", data={"upload_id": upload},
-                               files={"file": (filename, _payload(), "application/gzip")})
+                               files={"file": (filename, _payload(compress), "application/octet-stream")})
     check(response.status_code == 201, f"The backup upload returned HTTP {response.status_code}")
     return {"source": "upload", "upload_id": upload}
 
@@ -142,6 +143,24 @@ def test_PRTE_15(bench):
     bench.step = "Restore a backup that is named for the second file"
     status, output = _import(bench, route, _upload(bench, route, "sqlite-backup-second.db-1767350000.gz"))
     check(status == "finished", f"Control failed. The restore ended as {status}: {output}")
+    rows = _read(uuid, "first.db"), _read(uuid, "second.db")
+    check(rows == ("first.db", "restored"), "The restore replaced the first file, not the file named in the backup"
+          if rows == ("restored", "second.db") else "The restore changed other files than expected")
+
+
+def test_PRTE_16(bench):
+    """Restore an uploaded bzip2 backup into the SQLite file named in the backup."""
+    route, uuid, _ = _start(bench, ["first.db", "second.db"])
+    bench.step = "Restore a bzip2 backup into a selected file"
+    body = _upload(bench, route, "sqlite-backup-second.db-1767350000.bz2", bz2.compress)
+    status, output = _import(bench, route, body | {"sqlite_database": "second.db"})
+    check(status == "finished", f"Control failed. The restore ended as {status}: {output}")
+    rows = _read(uuid, "first.db"), _read(uuid, "second.db")
+    check(rows == ("first.db", "restored"), "Control failed. The selected file was not restored")
+    docker("exec", uuid, "sqlite3", "/var/lib/sqlite/second.db", "UPDATE probe SET marker = 'second.db'")
+    bench.step = "Restore the same backup without a selected file"
+    status, output = _import(bench, route, _upload(bench, route, "sqlite-backup-second.db-1767350000.bz2", bz2.compress))
+    check(status == "finished", f"Control failed. The second restore ended as {status}: {output}")
     rows = _read(uuid, "first.db"), _read(uuid, "second.db")
     check(rows == ("first.db", "restored"), "The restore replaced the first file, not the file named in the backup"
           if rows == ("restored", "second.db") else "The restore changed other files than expected")
