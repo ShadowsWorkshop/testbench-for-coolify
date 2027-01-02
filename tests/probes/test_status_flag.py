@@ -2,7 +2,8 @@
 
 from ..bench import check, name
 from ..deployment import encoded
-from ..running import inspect, service
+from ..running import host, inspect, service
+from .test_image_reports import fixture_registry
 from .test_running_parts import _part, _restart, _status, _stop, _web
 
 
@@ -16,6 +17,8 @@ def _flag(bench, route):
 
 def _removed(bench, line):
     """Compare a service that had the line once with a service that never had it."""
+    host(bench)
+    fixture_registry(bench)
     marker, rows = name(), {}
     for kind, extra in (("control", ""), ("edited", line)):
         rows[kind] = service(bench, _compose(marker, extra), "web", "worker")
