@@ -161,19 +161,20 @@ def test_PRPH_07(bench):
     """Keep a second team's invitation usable when the first team revokes its link."""
     team_name = name()
     email = name() + "@example.invalid"
-    bench.step = "Give the seeded owner a second team"
-    saved = _sql(f"INSERT INTO teams (name, show_boarding, created_at, updated_at) "
-                 f"VALUES ('{team_name}', FALSE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING id")
-    check(saved.isdigit(), "Actual: the second team fixture was not created")
-    team = int(saved)
-    _sql(f"INSERT INTO team_user (team_id, user_id, role) VALUES ({team}, 0, 'owner')")
-
     with httpx.Client(base_url=BASE, timeout=5, trust_env=False) as owner:
         bench.step = "Sign in as the owner and open the first team"
         login = _Page(owner.get("/login"))
         _post(owner, "/login", login, {"email": EMAIL, "password": os.environ["BENCH_PASSWORD"],
                                       "_token": login.csrf}, form=True)
-        _switch(owner, bench.php, 0)
+        # A user with two teams must choose one at the first sign-in, so add the second team afterwards.
+        _members(owner, bench.php)
+
+        bench.step = "Give the seeded owner a second team"
+        saved = _sql(f"INSERT INTO teams (name, show_boarding, created_at, updated_at) "
+                     f"VALUES ('{team_name}', FALSE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING id")
+        check(saved.isdigit(), "Actual: the second team fixture was not created")
+        team = int(saved)
+        _sql(f"INSERT INTO team_user (team_id, user_id, role) VALUES ({team}, 0, 'owner')")
 
         bench.step = "Create the first invitation and open it as a new user"
         first_id, first_link = _invite(owner, bench.php, 0, email)
