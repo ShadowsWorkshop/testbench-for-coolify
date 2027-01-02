@@ -83,12 +83,11 @@ def _open(bench, page, path):
         wait(lambda: actions.count() == 1 and actions.is_visible(), "the actions of the additional server", 12)
     except CheckFailed:
         # Only fixed names of the page, no content.
-        titles = page.locator("[data-settings-section-title]").evaluate_all(
-            "rows => rows.map(row => row.getAttribute('data-settings-section-title'))")
-        heads = page.locator("h1, h2, h3").all_inner_texts()[:8]
-        check(False, f"Control failed. Page {page.url.rstrip('/').split('/')[-1][:24]}, sections {titles}, "
-              f"headings {[text.strip()[:30] for text in heads]}, buttons named Actions "
-              f"{page.get_by_role('button', name='Actions').count()}, matches {actions.count()}")
+        heads = page.locator("h1:visible, h2:visible, h3:visible, h4:visible").all_inner_texts()
+        names = page.locator("main button:visible, main a:visible").evaluate_all(
+            "rows => rows.map(row => (row.title || row.innerText || '').trim().slice(0, 24))")
+        check(False, f"Control failed. {page.url.rstrip('/').split('/')[-1][:24]}. Headings "
+              f"{[text.strip()[:24] for text in heads][:14]}. Controls {[text for text in names if text][-22:]}")
 
 
 def _promote(bench, page, app, hosts):
