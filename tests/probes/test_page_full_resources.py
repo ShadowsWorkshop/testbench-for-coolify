@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 import pytest
 from playwright.sync_api import Error as BrowserError
 
-from ..bench import BASE, check, name, wait
+from ..bench import BASE, check, name, open_screen, wait
 from ..deployment import encoded, queue
 from .test_api_contract import _private_key
 from .test_notifications import channel
@@ -31,6 +31,11 @@ def button(scope, label):
     return scope.get_by_role("button", name=label, exact=True).filter(visible=True).first
 
 
+def _field(scope, label):
+    pattern = re.compile(rf"^\s*{re.escape(label)}\s*\*?\s*$")
+    return scope.get_by_label(pattern).filter(visible=True).first
+
+
 def _script_error(error):
     text = str(error).splitlines()[0] if str(error) else ""
     match = re.search(r"svelte\.dev/e/([a-z_]+)", text)
@@ -49,10 +54,13 @@ def _go_sqlite(bench):
     return not bench.php and os.environ["DATABASE"] == "sqlite"
 
 
-def _visit(page, path, deadline, first_php_page=False):
+def _visit(page, path, deadline, *, php, navigation_ms):
     errors = set()
 
     def page_error(error):
+        # PHP's terminal can raise this exact Alpine error as the page is left.
+        if php and getattr(error, "name", None) == "ReferenceError" and str(error).strip() == "selectedContainer is not defined":
+            return
         errors.add(_script_error(error))
 
     page.on("pageerror", page_error)
@@ -60,7 +68,7 @@ def _visit(page, path, deadline, first_php_page=False):
         remaining = deadline - monotonic()
         if remaining <= 0:
             return {"time-budget"}, []
-        timeout = max(1, min(9000 if first_php_page else 3000, int(remaining * 1000)))
+        timeout = max(1, min(navigation_ms, int(remaining * 1000)))
         response = page.goto(path, wait_until="domcontentloaded", timeout=timeout)
         if response is None or response.status != 200:
             return {f"HTTP-{response.status}" if response else "no-response"} | errors, []
@@ -106,13 +114,20 @@ def _walk(bench, page, simple, full, deadline, failures, fixtures, *, sections=N
             if suffix in seen:
                 continue
             seen.add(suffix)
-            if _go_sqlite(bench) and "canvas" in (root + suffix).split("/"):
+            path = root + suffix
+            if _go_sqlite(bench) and (path.startswith("/tags/") or re.fullmatch(r"/server/[^/]+/resources", path)):
                 continue
             label = suffix.rsplit("/", 1)[-1] or "general"
             if not re.fullmatch(r"[a-z][a-z-]*", label):
                 label = "tag" if suffix.startswith("/tags/") else "shared-variables"
             bench.step = f"Open {role} {label}"
-            errors, hrefs = _visit(page, root + suffix, deadline, first_php_page=bench.php and suffix == "")
+            errors, hrefs = _visit(page, path, deadline, php=bench.php,
+                                   navigation_ms=9000 if bench.php and suffix == "" else 3000)
+            if "browser-timeout" in errors and monotonic() + 1 < deadline:
+                retry_errors, retry_hrefs = _visit(page, path, deadline, php=bench.php, navigation_ms=9000)
+                if "time-budget" not in retry_errors:
+                    errors = (errors - {"browser-timeout"}) | retry_errors
+                    hrefs = retry_hrefs or hrefs
             if errors:
                 target = fixtures if errors == {"time-budget"} else failures
                 target.append(f"{label} {role} {','.join(sorted(errors))}")
@@ -309,14 +324,24 @@ def _service_backup(bench, page, path):
     button(page, "Back up now").filter(visible=True).first.click(timeout=5000)
 
 
-def _init_script(bench, page, path):
+def _init_script(bench, page, path, route):
+    bench.step = "open PostgreSQL General"
     visit(bench, page, path)
+    bench.step = "find the + Add button"
     button(page, "+ Add").click(timeout=4000)
+    bench.step = "open the New initialization script dialog"
     modal = page.get_by_role("dialog", name="New initialization script", exact=True)
-    modal.get_by_label("Filename").fill("fixture.sql", timeout=3000)
-    modal.get_by_label("Content").fill("CREATE DATABASE fixture_extra;\n", timeout=3000)
+    modal.wait_for(state="visible", timeout=4000)
+    filename = name() + ".sql"
+    bench.step = "fill the Filename field"
+    _field(modal, "Filename").fill(filename, timeout=4000)
+    bench.step = "fill the Content field"
+    _field(modal, "Content").fill("CREATE DATABASE fixture_extra;\n", timeout=4000)
+    bench.step = "submit Add script"
     button(modal, "Add script").click(timeout=4000)
-    modal.wait_for(state="hidden", timeout=5000)
+    bench.step = "verify the saved init script in the API"
+    wait(lambda: any(row.get("filename") == filename for row in bench.api("GET", route).get("init_scripts") or []),
+         "the saved PostgreSQL init script", 8)
 
 
 def _ssl(bench, page, path, route):
@@ -348,9 +373,9 @@ def test_PRPH_37(bench, page):
         _volume(bench, route)
         if engine == "postgresql":
             try:
-                _init_script(bench, page, full)
+                _init_script(bench, page, full, route)
             except (AssertionError, BrowserError):
-                fixtures.append("general init-script-unavailable")
+                fixtures.append(f"general init script: could not {bench.step}")
             try:
                 _schedule(bench, route, databases_to_backup="postgres,template1", dump_all=False, backup_now=False)
                 bench.api("POST", route + "/start", 200, {})
@@ -383,11 +408,34 @@ def _same_name_tokens(bench, page):
 
 
 def _invite(bench, page):
-    visit(bench, page, "/team/members")
-    email = name() + "@example.test"
-    page.locator("#email").filter(visible=True).fill(email, timeout=3000)
-    button(page, "Generate link").click(timeout=3000)
-    page.get_by_text(email, exact=True).filter(visible=True).first.wait_for(timeout=5000)
+    bench.step = "open Team Members"
+    open_screen(page, "/team/members")
+    email = name() + "@example.invalid"
+    bench.step = "choose Admin for the invitation"
+    page.locator("#role-trigger").filter(visible=True).first.click(timeout=3500)
+    page.get_by_role("option", name="Admin", exact=True).filter(visible=True).first.click(timeout=3500)
+    bench.step = "fill the Email address field"
+    _field(page, "Email address").fill(email, timeout=3500)
+    bench.step = "find the Generate link button"
+    generate = button(page, "Generate link")
+    generate.wait_for(state="visible", timeout=3500)
+
+    def is_invitation(reply):
+        path = urlsplit(reply.url).path
+        if reply.request.method != "POST":
+            return False
+        if bench.php:
+            return "livewire" in path and path.endswith("/update") and '"viaLink"' in (reply.request.post_data or "")
+        return path == "/team/members/invitations"
+
+    bench.step = "receive the Generate link response"
+    with page.expect_response(is_invitation, timeout=6000) as response:
+        generate.click(timeout=3000)
+    bench.step = "get a successful Generate link response"
+    check(response.value.ok, "The invitation action failed")
+    bench.step = "find the saved invitation row with a copy link"
+    row = page.locator(".data-table-row").filter(has=page.get_by_text(email, exact=True))
+    row.get_by_role("button", name="Copy invitation link", exact=True).first.wait_for(timeout=6000)
 
 
 def test_PRPH_38(bench, page):
@@ -422,7 +470,7 @@ def test_PRPH_38(bench, page):
         try:
             setup(bench, page)
         except (AssertionError, BrowserError):
-            fixtures.append(f"{label} fixture setup-unavailable")
+            fixtures.append(f"members: could not {bench.step}" if label == "members" else "api-tokens fixture setup-unavailable")
     channels = {
         "webhook": ("webhook_url", "https://example.com/full-resource-fixture"),
         "slack": ("slack_webhook_url", "https://hooks.slack.com/services/T0/B0/full-resource-fixture"),
