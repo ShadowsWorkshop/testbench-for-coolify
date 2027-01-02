@@ -61,6 +61,9 @@ def test_PRPH_24(bench, page, provider):
     chosen = _state(page, 2)
     page.reload()
     again = _state(page, 2)
+    variables = page.get_by_text("Environment variables", exact=False).filter(visible=True).count()
+    empty = not page.locator("main").first.inner_text().strip() if page.locator("main").count() else True
     check(chosen == again == ("shown", 2) and not errors,
           f"Actual: source saved. After the choice: section {chosen[0]}, {chosen[1]} of 2 fields. After a reload: "
-          f"section {again[0]}, {again[1]} of 2 fields. Page errors {sorted(set(errors))}")
+          f"section {again[0]}, {again[1]} of 2 fields, "
+          f"complete page empty {empty}, texts about environment variables {variables}. Page errors {sorted(set(errors))}")
