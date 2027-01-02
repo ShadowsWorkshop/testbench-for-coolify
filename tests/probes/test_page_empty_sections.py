@@ -15,7 +15,15 @@ def _visible(page, text):
 
 def _instance_url(bench, page, value=None):
     visit(bench, page, "/settings")
-    field = page.locator("#fqdn")
+    # The id can have a suffix, so use the label. Report only fixed names when it is missing.
+    field = page.get_by_label(re.compile(r"^\s*URL\s*\*?\s*$")).filter(visible=True)
+    try:
+        field.first.wait_for(timeout=8000)
+    except BrowserTimeout:
+        ids = page.locator("main input").evaluate_all("rows => rows.map(row => row.id.slice(0, 24))")
+        heads = [text.strip()[:24] for text in page.locator("main h1, main h2, main h3").all_inner_texts()]
+        check(False, f"Control failed. No URL field. Page {urlsplit(page.url).path[:30]}, headings {heads[:8]}, fields {ids[:14]}")
+    field = field.first
     original = field.input_value(timeout=5000)
     if value is not None and original != value:
         bench.step = "Save the instance URL through Settings"
@@ -24,7 +32,7 @@ def _instance_url(bench, page, value=None):
         bar.get_by_role("button", name="Save changes").click(timeout=5000)
         bar.first.wait_for(state="hidden", timeout=7000)
         visit(bench, page, "/settings")
-        check(page.locator("#fqdn").input_value(timeout=5000) == value, "Actual: Settings did not save the instance URL")
+        check(page.get_by_label(re.compile(r"^\s*URL\s*\*?\s*$")).filter(visible=True).first.input_value(timeout=5000) == value, "Actual: Settings did not save the instance URL")
     return original
 
 
