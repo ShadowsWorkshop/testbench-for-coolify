@@ -60,10 +60,12 @@ def test_PRTE_11(bench):
     job = bench.api("POST", route + "/imports", 202, {"source": "upload", "upload_id": upload_id})["id"]
 
     def terminal():
-        state = bench.api("GET", f"{route}/imports/{job}")["status"]
-        return None if state in {"queued", "pending", "running", "in_progress"} else state
+        state = bench.api("GET", f"{route}/imports/{job}")
+        return None if state["status"] in {"queued", "pending", "running", "in_progress"} else state
 
-    check(wait(terminal, "the SQLite restore result", 35) == "finished", "The SQLite restore did not finish")
+    result = wait(terminal, "the SQLite restore result", 35)
+    reason = " ".join(str(result.get("output") or "no output").split())[-160:]
+    check(result["status"] == "finished", f"The SQLite restore ended as {result['status']}: {reason}")
     bench.step = "Read both database files and check which one changed"
     first = _sqlite(container, "first.db", query)
     second = _sqlite(container, "second.db", query)
