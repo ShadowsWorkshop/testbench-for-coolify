@@ -78,10 +78,6 @@ def _pair(bench, hosts, *, build=False):
 def _open(bench, page, path):
     visit(bench, page, path)
     bench.step = "Find the actions of the additional server on the Scaling page"
-    dialog = page.locator('dialog[open][aria-labelledby="release-title"]')
-    if dialog.is_visible():
-        dialog.get_by_role("button", name="Got it", exact=True).click()
-        dialog.wait_for(state="hidden")
     page.locator('#additional-servers-section button[title="Server actions"]').wait_for(state="visible")
 
 
@@ -90,6 +86,11 @@ def _promote(bench, page, app, hosts):
     # destinations and refresh status without moving containers or queue rows.
     _, destination, local, _ = hosts
     bench.step = "Make the additional server primary and verify both destinations"
+    # An announcement can open while the deployment is reaching its health check.
+    dialog = page.locator('dialog[open][aria-labelledby="release-title"]')
+    if dialog.is_visible():
+        dialog.get_by_role("button", name="Got it", exact=True).click()
+        dialog.wait_for(state="hidden")
     page.locator('#additional-servers-section button[title="Server actions"]').click()
     page.get_by_role("menuitem", name="Make primary", exact=True).click()
     wait(lambda: _layout(bench, app, destination, local), "the new primary and the old primary attached", 10)
@@ -150,8 +151,12 @@ def _release_result(bench, app, parent, *, ready=False):
 
     bench.step = "Check the deployment and its additional deployment"
     states = wait(result, "the release to finish on both servers", 26)
-    pages = tuple(multi._read(engine, app, PAGES) for engine in multi.HOSTS)
-    return states, pages
+    end = time.monotonic() + 3
+    while True:
+        pages = tuple(multi._read(engine, app, PAGES) for engine in multi.HOSTS)
+        if "unavailable" not in pages or time.monotonic() >= end:
+            return states, pages
+        time.sleep(0.3)
 
 
 def _compare(bench, apps, parents, *, ready=False):
@@ -236,3 +241,120 @@ def test_PRPJ_26(bench, page, hosts):
         for engine, cid in pending:
             engine("exec", cid, "touch", "/tmp/ready")
     _compare(bench, apps, parents, ready=True)
+
+
+def _preview_ids(engine, app, *, stopped=False):
+    return engine("ps", "-aq" if stopped else "-q", "--filter", "label=coolify.applicationUuid=" + _uuid(app),
+                  "--filter", "label=coolify.pullRequestId=7").splitlines()
+
+
+def _preview_pages(app, path="/"):
+    pages = []
+    for engine in multi.HOSTS:
+        ids = _preview_ids(engine, app)
+        pages.append(_page(engine, ids[0], path) if len(ids) == 1 else f"{len(ids)} running")
+    return tuple(pages)
+
+
+def _publish(bench, apps, tag):
+    bench.step = "Deploy the " + tag + " image for the same preview on each application"
+    data = dict(pull_request_id=7, docker_tag=tag, instant_deploy=True)
+    jobs = []
+    for app in apps:
+        reply = bench.api("POST", app + "/previews", 201 if tag == "first" else 200, data)
+        check(reply.get("deployment_uuid"), "Actual: Coolify saved the preview without starting a deployment")
+        jobs.append(reply["deployment_uuid"])
+    second._finish(bench, *jobs)
+
+
+def _previews(bench, page, hosts):
+    # Previews run only on the primary. ApplicationDeploymentJob.php:4590-4592
+    # and deploy/servers.go:287-289 explicitly skip the additional servers.
+    apps, path = _pair(bench, hosts)
+    _publish(bench, apps, "first")
+    control, app = apps
+    bench.step = "Verify one live preview per application on its original primary"
+    wait(lambda: _preview_pages(control) == ("0 running", "first")
+         and _preview_pages(app) == ("first", "0 running"), "each original preview to serve first", 8)
+    for route in apps:
+        bench.api("GET", route + "/previews/7")
+    _open(bench, page, path)
+    return control, app
+
+
+def _remaining(app):
+    return tuple(len(_preview_ids(engine, app, stopped=True)) for engine in multi.HOSTS)
+
+
+def test_PRPJ_27(bench, page, hosts):
+    """Remove the original preview container when deleting a preview after Make primary."""
+    # CleanupPreviewDeployment.php:48,73-78 and previews/previews.go:188-192,236
+    # send the removal to the application's current primary.
+    control, app = _previews(bench, page, hosts)
+    _promote(bench, page, app, hosts)
+    bench.step = "Delete both previews and check that Coolify no longer lists them"
+    for route in (app, control):
+        bench.api("DELETE", route + "/previews/7")
+        bench.api("GET", route + "/previews/7", 404)
+    bench.step = "Check both servers for the deleted previews, including stopped containers"
+    wait(lambda: _remaining(control) == (0, 0), "control preview cleanup on both servers", 10)
+    end = time.monotonic() + 6
+    wait(lambda: _remaining(app) == (0, 0) or time.monotonic() >= end, "preview cleanup", 9)
+    old, new = _remaining(app)
+    before, after = _preview_pages(app)
+    check((old, new) == (0, 0),
+          f"Actual: both deleted previews return HTTP 404. Control has no containers. "
+          f"Former primary has {old} ({before}), new primary has {new} ({after})")
+
+
+def test_PRPJ_28(bench, page, hosts):
+    """Serve only the new release when redeploying an existing preview after Make primary."""
+    # ApplicationDeploymentJob.php:4089-4097,7061-7068 and deploy/rolling.go:96-116,
+    # deploy/rolling_stop.go:88-90
+    # stop the previous release on the deployment server only.
+    control, app = _previews(bench, page, hosts)
+    _promote(bench, page, app, hosts)
+    _publish(bench, (control, app), "second")
+    bench.step = "Compare the running preview releases on the two hosts"
+    expected = ("0 running", "second")
+    wait(lambda: _preview_pages(control) == expected, "only the second control release on its primary", 8)
+    end = time.monotonic() + 4
+    wait(lambda: _preview_pages(app) == expected or time.monotonic() >= end, "the preview switch", 7)
+    old, new = _preview_pages(app)
+    check((old, new) == expected,
+          f"Actual: preview redeployment finished. Former primary reports {old}, new primary reports {new}. "
+          "Only the new release runs for the control")
+
+
+def _preview_log(bench, app):
+    # Read a new access log entry, without returning the request or any log text.
+    marker = name()
+    pages = _preview_pages(app, "/?" + marker)
+    check(pages in (("first", "0 running"), ("0 running", "first")),
+          f"Actual: expected one working preview while reading logs. Replies {pages}")
+
+    end = time.monotonic() + 4
+    while True:
+        reply = bench.http.get(app + "/previews/7/logs?lines=80")
+        status = reply.status_code
+        found = status == 200 and marker in (reply.json().get("logs") or "")
+        if found or time.monotonic() >= end:
+            return status, found
+        time.sleep(0.5)
+
+
+def test_PRPJ_29(bench, page, hosts):
+    """Read a fresh access log entry for a live preview after Make primary."""
+    # ApplicationsController.php:3435-3440 and api/applications/logs.go:35-51
+    # look for the preview on the new primary even when it still runs elsewhere.
+    control, app = _previews(bench, page, hosts)
+    bench.step = "Verify that both preview logs include a new request before promotion"
+    for route in (control, app):
+        check(_preview_log(bench, route) == (200, True), "Control failed. Missing initial preview access log")
+    _promote(bench, page, app, hosts)
+    bench.step = "Request each live preview again and read its new access log entry"
+    check(_preview_log(bench, control) == (200, True), "Control failed. Missing current control access log")
+    status, found = _preview_log(bench, app)
+    check((status, found) == (200, True),
+          f"Actual: both previews serve first. Control logs show the request. After Make primary the logs "
+          f"return HTTP {status}, request found {found}")
