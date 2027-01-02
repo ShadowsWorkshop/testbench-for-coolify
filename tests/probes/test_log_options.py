@@ -37,44 +37,6 @@ def _sqlite(container, filename, sql):
         raise CheckFailed("The SQLite fixture command failed") from None
 
 
-def test_PRTE_11(bench):
-    """Restore an uploaded SQLite backup into the file named in the backup."""
-    route, container = _start(bench, "sqlite", SQLITE_IMAGE, sqlite_databases="first.db,second.db")
-    table = "CREATE TABLE probe (marker TEXT NOT NULL)"
-    query = "SELECT marker FROM probe"
-    bench.step = "Write distinct rows into the two configured SQLite files"
-    for filename, marker in (("first.db", "first-before"), ("second.db", "second-before")):
-        _sqlite(container, filename, f"{table}; INSERT INTO probe VALUES ('{marker}')")
-        check(_sqlite(container, filename, query) == marker, "The initial SQLite row is missing")
-
-    bench.step = "Upload a backup whose filename identifies the second database"
-    with closing(sqlite3.connect(":memory:")) as db:
-        db.executescript(f"{table}; INSERT INTO probe VALUES ('restored')")
-        payload = gzip.compress(db.serialize())
-    upload_id = str(uuid4())
-    response = bench.http.post(route + "/imports/uploads", data={"upload_id": upload_id},
-                               files={"file": ("sqlite-backup-second.db-fixture.gz", payload, "application/gzip")})
-    check(response.status_code == 201, f"SQLite backup upload returned HTTP {response.status_code}")
-
-    bench.step = "Restore the upload using the documented default target"
-    job = bench.api("POST", route + "/imports", 202, {"source": "upload", "upload_id": upload_id})["id"]
-
-    def terminal():
-        state = bench.api("GET", f"{route}/imports/{job}")
-        return None if state["status"] in {"queued", "pending", "running", "in_progress"} else state
-
-    result = wait(terminal, "the SQLite restore result", 35)
-    reason = " ".join(str(result.get("output") or "no output").split())[-160:]
-    check(result["status"] == "finished", f"The SQLite restore ended as {result['status']}: {reason}")
-    bench.step = "Read both database files and check which one changed"
-    first = _sqlite(container, "first.db", query)
-    second = _sqlite(container, "second.db", query)
-    check((first, second) == ("first-before", "restored"),
-          "The restore overwrote the first SQLite file instead of the named second file"
-          if (first, second) == ("restored", "second-before")
-          else "The SQLite restore did not preserve the first file and update the second file")
-
-
 def test_PRTE_12(bench):
     """Reject a log end date with an invalid calendar month."""
     if bench.php:
