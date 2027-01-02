@@ -67,6 +67,28 @@ def _upload(bench, route, filename, compress=gzip.compress):
     return {"source": "upload", "upload_id": upload}
 
 
+def confirm_restore(bench, page, restore):
+    bench.step = "Open the confirmation of the restore"
+    confirm = page.locator('[role="dialog"][aria-label="Restore Database from File?"]').filter(visible=True).last
+    for _ in range(3):
+        page.wait_for_timeout(1000)
+        try:
+            restore.click(timeout=4000)
+            confirm.wait_for(timeout=3000)
+            break
+        except BrowserTimeout:
+            continue
+    check(confirm.count() > 0, "Control failed. The confirmation of the restore did not open")
+    bench.step = "Enter the confirmation text and the password"
+    confirm.locator('input[type="text"]:not([readonly])').filter(visible=True).first.fill("Confirm Deletion", timeout=3000)
+    button = confirm.locator("button").filter(has_text=re.compile(r"^\s*(Continue|Confirm)\s*$"), visible=True).last
+    needs_password = button.inner_text().strip() == "Continue"
+    button.click(timeout=4000)
+    if needs_password:
+        confirm.locator('input[type="password"]').filter(visible=True).first.fill(os.environ["BENCH_PASSWORD"], timeout=4000)
+        confirm.locator("button").filter(has_text=re.compile(r"^\s*Confirm\s*$"), visible=True).last.click(timeout=4000)
+
+
 def test_PRTE_13(bench):
     """Restore an uploaded SQLite backup with the API."""
     route, uuid, _ = _start(bench, ["app.db"])
@@ -105,25 +127,7 @@ def test_PRTE_14(bench, page):
     restore = dialog.get_by_role("button", name="Restore from file", exact=True).filter(visible=True).first
     restore.wait_for(timeout=15000)
     page.wait_for_load_state("networkidle", timeout=10000)
-    bench.step = "Open the confirmation of the restore"
-    confirm = page.locator('[role="dialog"][aria-label="Restore Database from File?"]').filter(visible=True).last
-    for _ in range(3):
-        page.wait_for_timeout(1000)
-        try:
-            restore.click(timeout=4000)
-            confirm.wait_for(timeout=3000)
-            break
-        except BrowserTimeout:
-            continue
-    check(confirm.count() > 0, "Control failed. The confirmation of the restore did not open")
-    bench.step = "Enter the confirmation text and the password"
-    confirm.locator('input[type="text"]:not([readonly])').filter(visible=True).first.fill("Confirm Deletion", timeout=3000)
-    button = confirm.locator("button").filter(has_text=re.compile(r"^\s*(Continue|Confirm)\s*$"), visible=True).last
-    needs_password = button.inner_text().strip() == "Continue"
-    button.click(timeout=4000)
-    if needs_password:
-        confirm.locator('input[type="password"]').filter(visible=True).first.fill(os.environ["BENCH_PASSWORD"], timeout=4000)
-        confirm.locator("button").filter(has_text=re.compile(r"^\s*Confirm\s*$"), visible=True).last.click(timeout=4000)
+    confirm_restore(bench, page, restore)
     bench.step = "Read the restore output and the database row"
     refused = page.get_by_text(re.compile("Permission denied")).filter(visible=True)
     for _ in range(25):
