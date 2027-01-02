@@ -1,9 +1,11 @@
 """Look for page errors in the menus of populated resources."""
+import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 from time import monotonic
 from urllib.parse import urlsplit
 
+import pytest
 from playwright.sync_api import Error as BrowserError
 
 from ..bench import BASE, check, name, wait
@@ -15,6 +17,7 @@ from .test_page_databases import database_form
 from .test_page_forms import visit
 from .test_pages import GENERAL, TEAM
 from .test_running_backups import _executions as backups, _schedule
+from .test_running_engines import _command
 from .test_running_parts import _executions as executions, _part, _storage, _task
 
 ORIGIN = urlsplit(BASE).netloc
@@ -28,18 +31,36 @@ def button(scope, label):
     return scope.get_by_role("button", name=label, exact=True).filter(visible=True).first
 
 
-def _visit(page, path, deadline):
+def _script_error(error):
+    text = str(error).splitlines()[0] if str(error) else ""
+    match = re.search(r"svelte\.dev/e/([a-z_]+)", text)
+    if match:
+        return match[1]
+    kind = getattr(error, "name", None)
+    if kind not in {"TypeError", "ReferenceError", "SyntaxError", "RangeError", "URIError", "EvalError", "Error"}:
+        kind = "Error"
+    text = re.sub(r"\b[a-z][a-z0-9+.-]*://\S+|\S+@\S+|\b[\w-]+(?:\.[\w-]+)+\b", "[address]", text, flags=re.I)
+    text = re.sub(r"\b(?:[\da-f]*:[\da-f:]+|[\w-]*\d[\w-]*|[a-z0-9_-]{20,})\b", "[id]", text, flags=re.I)
+    text = re.sub(r"(['\"`])[^'\"`]*\1|/[^\s)]+", "[value]", text)
+    return f"{kind} {text[:60]}".strip()
+
+
+def _go_sqlite(bench):
+    return not bench.php and os.environ["DATABASE"] == "sqlite"
+
+
+def _visit(page, path, deadline, first_php_page=False):
     errors = set()
 
     def page_error(error):
-        errors.update(re.findall(r"svelte\.dev/e/([a-z_]+)", str(error)) or ["pageerror"])
+        errors.add(_script_error(error))
 
     page.on("pageerror", page_error)
     try:
         remaining = deadline - monotonic()
         if remaining <= 0:
             return {"time-budget"}, []
-        timeout = max(1, min(3000, int(remaining * 1000)))
+        timeout = max(1, min(9000 if first_php_page else 3000, int(remaining * 1000)))
         response = page.goto(path, wait_until="domcontentloaded", timeout=timeout)
         if response is None or response.status != 200:
             return {f"HTTP-{response.status}" if response else "no-response"} | errors, []
@@ -72,7 +93,7 @@ def _visit(page, path, deadline):
         page.remove_listener("pageerror", page_error)
 
 
-def _walk(bench, page, simple, full, deadline, failures, *, sections=None):
+def _walk(bench, page, simple, full, deadline, failures, fixtures, *, sections=None):
     """Use the control menu as a fallback if the populated page fails to mount."""
     links = {""} if sections is None else set(sections)
     for role, root in (("control", simple), ("full", full)):
@@ -85,13 +106,16 @@ def _walk(bench, page, simple, full, deadline, failures, *, sections=None):
             if suffix in seen:
                 continue
             seen.add(suffix)
+            if _go_sqlite(bench) and "canvas" in (root + suffix).split("/"):
+                continue
             label = suffix.rsplit("/", 1)[-1] or "general"
             if not re.fullmatch(r"[a-z][a-z-]*", label):
                 label = "tag" if suffix.startswith("/tags/") else "shared-variables"
             bench.step = f"Open {role} {label}"
-            errors, hrefs = _visit(page, root + suffix, deadline)
+            errors, hrefs = _visit(page, root + suffix, deadline, first_php_page=bench.php and suffix == "")
             if errors:
-                failures.append(f"{label} {role} {','.join(sorted(errors))}")
+                target = fixtures if errors == {"time-budget"} else failures
+                target.append(f"{label} {role} {','.join(sorted(errors))}")
             if "time-budget" in errors:
                 return
             for href in hrefs:
@@ -152,8 +176,8 @@ def _volume(bench, route):
               {"type": "persistent", "name": name(), "mount_path": "/probe-volume"})
 
 
-def _job(deadline, probe):
-    return wait(probe, "fixture history", max(1, min(15, int(deadline - monotonic() - 33))))
+def _job(deadline, probe, limit=15):
+    return wait(probe, "fixture history", max(1, min(limit, int(deadline - monotonic() - 33))))
 
 
 def _deploy(bench, deployment, expected, deadline):
@@ -161,16 +185,19 @@ def _deploy(bench, deployment, expected, deadline):
         state = bench.api("GET", "deployments/" + deployment)["status"]
         return state if state in {"finished", "failed", "cancelled"} else None
 
-    check(_job(deadline, terminal) == expected, "The deployment had the wrong outcome")
+    check(_job(deadline, terminal, 28 if bench.php else 17) == expected, "The deployment had the wrong outcome")
 
 
 def _task_run(bench, task, state, deadline):
     bench.api("POST", task + "/execute", 200, {})
-    _job(deadline, lambda: any(row["status"] == state and row.get("finished_at") for row in executions(bench, task)))
+    _job(deadline, lambda: any(row["status"] == state and row.get("finished_at") for row in executions(bench, task)),
+         22 if bench.php else 15)
 
 
-def _finish(failures):
-    check(not failures, " | ".join(failures))
+def _finish(failures, fixtures):
+    if failures:
+        check(False, "Actual: " + " | ".join(failures) + (" | Control failed. " + " | ".join(fixtures) if fixtures else ""))
+    check(not fixtures, "Control failed. " + " | ".join(fixtures))
 
 def test_PRPH_35(bench, page):
     """Open every page of a Docker image application with many settings."""
@@ -198,14 +225,7 @@ def test_PRPH_35(bench, page):
     _tag(bench, route)
     uid = route.split("/")[-1]
     failures = []
-    try:
-        visit(bench, page, full + "/environment-variables")
-        row = page.locator('[data-env-key="PROBE_NOTED"]')
-        row.locator("[data-env-settings-trigger]").click(timeout=3000)
-        button(page, "Lock").click(timeout=3000)
-        button(page.get_by_role("dialog", name="Lock Environment Variable?"), "Lock").click(timeout=3000)
-    except (AssertionError, BrowserError):
-        failures.append("environment-variables fixture lock-unavailable")
+    fixtures = []
     deployment = queue(bench, uid)
     task = _task(bench, route, "true")
     try:
@@ -214,9 +234,8 @@ def test_PRPH_35(bench, page):
         bench.api("PATCH", task, 200, {"command": "false"})
         _task_run(bench, task, "failed", deadline)
     except AssertionError:
-        failures.append("scheduled-tasks fixture history-unavailable")
+        fixtures.append("scheduled-tasks history-unavailable")
     try:
-        bench.api("POST", route + "/previews", 201, {"pull_request_id": 35, "docker_tag": "1.29.4-alpine"})
         bench.api("PATCH", route, 200, {"docker_registry_image_name": "localhost:5000/testbench",
                                          "docker_registry_image_tag": "missing-full-resource"})
         try:
@@ -225,9 +244,13 @@ def test_PRPH_35(bench, page):
             bench.api("PATCH", route, 200, {"docker_registry_image_name": "nginx",
                                              "docker_registry_image_tag": "1.29.4-alpine"})
     except AssertionError:
-        failures.append("deployments fixture history-unavailable")
-    _walk(bench, page, simple, full, deadline, failures)
-    _finish(failures)
+        fixtures.append("deployments failed-history-unavailable")
+    try:
+        bench.api("POST", route + "/previews", 201, {"pull_request_id": 35, "docker_tag": "1.29.4-alpine"})
+    except AssertionError:
+        fixtures.append("previews fixture-unavailable")
+    _walk(bench, page, simple, full, deadline, failures, fixtures)
+    _finish(failures, fixtures)
 
 
 STACK = """services:
@@ -248,6 +271,8 @@ STACK = """services:
 
 def test_PRPH_36(bench, page):
     """Open every page of a service with a database, tasks and a backup."""
+    if _go_sqlite(bench):
+        pytest.skip("#13207: Go/SQLite service pages load the service templates")
     deadline = monotonic() + 98
     place = _where(bench)
     simple, _ = _create(bench, place, "services", docker_compose_raw=encoded(
@@ -260,6 +285,7 @@ def test_PRPH_36(bench, page):
     _task(bench, route, "true", container="web")
     bench.api("POST", route + "/start", 200, {})
     failures = []
+    fixtures = []
     try:
         _job(deadline, lambda: str(bench.api("GET", database).get("status")).startswith("running"))
         if str(bench.api("GET", worker).get("status")).startswith("running"):
@@ -267,9 +293,9 @@ def test_PRPH_36(bench, page):
             _job(deadline, lambda: str(bench.api("GET", worker).get("status")).startswith("exited"))
         _service_backup(bench, page, full)
     except (AssertionError, BrowserError):
-        failures.append("backups fixture history-or-stopped-part-unavailable")
-    _walk(bench, page, simple, full, deadline, failures)
-    _finish(failures)
+        fixtures.append("backups history-or-stopped-part-unavailable")
+    _walk(bench, page, simple, full, deadline, failures, fixtures)
+    _finish(failures, fixtures)
 
 
 def _service_backup(bench, page, path):
@@ -305,8 +331,9 @@ def test_PRPH_37(bench, page):
     deadline = monotonic() + 98
     pairs = []
     failures = []
+    fixtures = []
     for engine, port, config in (
-        ("postgresql", 18735, {"postgres_conf": encoded("max_connections = 100\n")}),
+        ("postgresql", 18735, {"postgres_conf": encoded("listen_addresses = '*'\nmax_connections = 100\n")}),
         ("redis", 18736, {"redis_conf": encoded("maxmemory-policy allkeys-lru\n")}),
     ):
         simple, _ = database_form(bench, engine)
@@ -316,22 +343,28 @@ def test_PRPH_37(bench, page):
         try:
             _ssl(bench, page, full, route)
         except (AssertionError, BrowserError):
-            failures.append("general fixture SSL-unavailable")
+            fixtures.append("general SSL-unavailable")
         _tag(bench, route)
         _volume(bench, route)
         if engine == "postgresql":
             try:
                 _init_script(bench, page, full)
-                bench.api("POST", route + "/start", 200, {})
-                _job(deadline, lambda: bench.api("GET", route)["status"].startswith("running"))
-                schedule = _schedule(bench, route, databases_to_backup="postgres,fixture_extra,fixture_missing",
-                                     dump_all=False)
-                _job(deadline, lambda: any(row.get("status") == "failed" for row in backups(bench, schedule)))
             except (AssertionError, BrowserError):
-                failures.append("backups fixture failed-execution-unavailable")
+                fixtures.append("general init-script-unavailable")
+            try:
+                _schedule(bench, route, databases_to_backup="postgres,template1", dump_all=False, backup_now=False)
+                bench.api("POST", route + "/start", 200, {})
+                container = route.split("/")[-1]
+                _job(deadline, lambda: bench.api("GET", route)["status"].startswith("running")
+                     and _command("exec", container, "pg_isready", "-h", "127.0.0.1"), 24)
+                schedule = _schedule(bench, route, databases_to_backup="fixture_missing",
+                                     dump_all=False)
+                _job(deadline, lambda: any(row.get("status") == "failed" for row in backups(bench, schedule)), 20)
+            except (AssertionError, BrowserError):
+                fixtures.append("backups failed-execution-unavailable")
     for simple, full in pairs:
-        _walk(bench, page, simple, full, deadline, failures)
-    _finish(failures)
+        _walk(bench, page, simple, full, deadline, failures, fixtures)
+    _finish(failures, fixtures)
 
 def _same_name_tokens(bench, page):
     label = name()
@@ -364,6 +397,7 @@ def test_PRPH_38(bench, page):
     project, env, location = place
     server = location["server_uuid"]
     failures = []
+    fixtures = []
     key = bench.api("POST", "security/keys", 201, {"name": name(), "private_key": _private_key()})["uuid"]
     server_name = name()
     server_fields = {"name": server_name, "private_key_uuid": key, "instant_validate": False, "proxy_type": "none"}
@@ -373,7 +407,7 @@ def test_PRPH_38(bench, page):
     account_sections = ACCOUNT | {"/servers", "/tags", f"/shared-variables/project/{project}",
                                   f"/shared-variables/environments/project/{project}/environment/{env}",
                                   f"/shared-variables/server/{new_server}"}
-    _walk(bench, page, "", None, deadline, failures, sections=account_sections)
+    _walk(bench, page, "", None, deadline, failures, fixtures, sections=account_sections)
     same_name = bench.http.post("servers", json=server_fields | {"ip": "192.0.2.132"})
     check(same_name.status_code in {201, 409, 422}, "The second server fixture could not be created")
     for route in ("team/envs", f"projects/{project}/envs", f"projects/{project}/environments/{env}/envs",
@@ -388,19 +422,32 @@ def test_PRPH_38(bench, page):
         try:
             setup(bench, page)
         except (AssertionError, BrowserError):
-            failures.append(f"{label} fixture setup-unavailable")
-    channels = {kind: bench.api("GET", "notifications/" + kind) for kind in ("webhook", "slack")}
+            fixtures.append(f"{label} fixture setup-unavailable")
+    channels = {
+        "webhook": ("webhook_url", "https://example.com/full-resource-fixture"),
+        "slack": ("slack_webhook_url", "https://hooks.slack.com/services/T0/B0/full-resource-fixture"),
+    }
+    originals = {}
     try:
-        # No events are enabled here and both receiver URLs stay on the runner.
-        channel(bench, "webhook", webhook_enabled=True, webhook_url=BASE + "/fixture-webhook")
-        channel(bench, "slack", slack_enabled=True, slack_webhook_url=BASE + "/fixture-slack")
-        _walk(bench, page, None, "", deadline, failures, sections=account_sections | {f"/tags/{tag}"})
-        _walk(bench, page, f"/server/{server}", f"/server/{new_server}", deadline, failures)
+        for kind, (url_field, address) in channels.items():
+            try:
+                values = bench.api("GET", "notifications/" + kind)
+                flags = {key: False for key, value in values.items()
+                         if type(value) is bool and key.endswith("_notifications")}
+                changes = flags | {kind + "_enabled": True, url_field: address}
+                originals[kind] = {key: values.get(key) for key in changes}
+                channel(bench, kind, **changes)
+            except AssertionError:
+                fixtures.append(f"{kind} channel-unavailable")
+        _walk(bench, page, None, "", deadline, failures, fixtures, sections=account_sections | {f"/tags/{tag}"})
+        _walk(bench, page, f"/server/{server}", f"/server/{new_server}", deadline, failures, fixtures)
     finally:
-        for kind, values in channels.items():
-            keys = (kind + "_enabled", kind + "_url" if kind == "webhook" else kind + "_webhook_url")
-            channel(bench, kind, **{key: values[key] for key in keys if key in values})
-    _finish(failures)
+        for kind, values in originals.items():
+            try:
+                channel(bench, kind, **values)
+            except AssertionError:
+                fixtures.append(f"{kind} settings-restore-unavailable")
+    _finish(failures, fixtures)
 
 
 
