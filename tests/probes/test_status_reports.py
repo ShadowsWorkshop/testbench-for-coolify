@@ -1,8 +1,9 @@
-"""Use the runner's real Sentinel in pull mode and the test server's normal Sentinel token.
+"""POST reports with the runner's normal Sentinel token to /api/v1/sentinel/push.
 
-Read /api/push-payload as Coolify does. POST the complete, unchanged payload to
-/api/v1/sentinel/push. Holding a report delays delivery without editing its contents.
-An nginx deployment requests a direct Docker check on the same server.
+Use the local agent's unchanged /api/push-payload when available. For an older
+agent that returns HTTP 404, read live Docker state in Coolify's Sentinel test
+format. Delay delivery by holding the whole report. Deploy nginx to request
+a separate direct Docker check on the same server.
 """
 
 import json
@@ -23,37 +24,65 @@ from .test_running_parts import REDIS, _cache, _part, _redis_port
 from .test_status import POSTGRES, _app, _containers, _deployment, _location, _status, _uuid
 
 
+def _stage(label, deadline, probe):
+    """A probe returns only a safe reason to keep waiting, or None on success."""
+    while True:
+        reason = probe()
+        if not reason:
+            return
+        if time.monotonic() >= deadline:
+            raise CheckFailed(f"Sentinel {label}. {reason}")
+        time.sleep(1)
+
+
+def _agent():
+    # Docker prints only the state and two fixed matches. This works even
+    # during a restart, and never reads the whole environment into the test.
+    template = ('{{.State.Status}} {{range .Config.Env}}'
+                '{{if eq . "PUSH_ENABLED=false"}}mode {{end}}'
+                '{{if eq . "PUSH_INTERVAL_SECONDS=600"}}interval {{end}}{{end}}')
+    try:
+        fields = docker("container", "inspect", "-f", template, "coolify-sentinel").split()
+    except subprocess.CalledProcessError:
+        return "missing or replaced", []
+    states = ("created", "running", "paused", "restarting", "removing", "exited", "dead")
+    return fields[0] if fields[0] in states else "other", fields[1:]
+
+
+def _settings_pending():
+    state, matches = _agent()
+    if state != "running":
+        return f"Container state {state}"
+    different = [key for marker, key in (("mode", "PUSH_ENABLED"), ("interval", "PUSH_INTERVAL_SECONDS"))
+                 if marker not in matches]
+    if different:
+        return "Container running. Missing or different " + ", ".join(different)
+
+
 @pytest.fixture(scope="module", autouse=True)
 def _sentinel(instance):
-    # Validation starts Sentinel. Give the tests control over delivery until
-    # the next scheduled pull. Coolify requests the first pull after 10 s.
+    # Validation can still be starting the first agent. A changed setting
+    # queues a restart. The old container can exist until that job runs.
     route = f"servers/{host(instance)}/sentinel"
     settings = dict(is_sentinel_pull_enabled=True, sentinel_push_interval_seconds=600)
     before = instance.api("GET", route)
+    check(before.get("is_sentinel_enabled"), "Sentinel 1/3. Local server reports Sentinel disabled")
     saved = {key: before[key] for key in settings}
     del before
-
-    def ready():
-        try:
-            docker("exec", "coolify-sentinel", "sh", "-c",
-                   'test "$PUSH_ENABLED" = false && test "$PUSH_INTERVAL_SECONDS" = 600')
-        except subprocess.CalledProcessError:
-            return False
-        heartbeat = instance.api("GET", route).get("sentinel_updated_at")
-        if not heartbeat:
-            return False
-        # Both versions reset this to a date several days ago on agent start.
-        stamp = datetime.fromisoformat(heartbeat.replace("Z", "+00:00"))
-        if stamp.tzinfo is None:
-            stamp = stamp.replace(tzinfo=timezone.utc)
-        return (datetime.now(timezone.utc) - stamp).total_seconds() < 60
-
+    deadline = time.monotonic() + 86
     try:
-        instance.api("PATCH", route, 200, settings)
-        wait(ready, "the local Sentinel to start in pull mode and report once", 32)
+        updated = instance.api("PATCH", route, 200, settings)
+        for key, value in settings.items():
+            check(updated.get(key) == value, f"Sentinel 1/3. PATCH did not save {key}")
+        del updated
+        _stage("1/3 container", deadline, lambda: None if docker(
+            "ps", "-aq", "--filter", "name=^/coolify-sentinel$") else "Container missing after PATCH")
+        _stage("2/3 container settings", deadline, _settings_pending)
+        _first_report(instance, route, deadline)
         yield
     finally:
         instance.api("PATCH", route, 200, saved)
+        instance.sentinel_source = None
 
 
 @pytest.fixture(autouse=True)
@@ -76,17 +105,102 @@ def _authorization(bench):
     return "Bearer " + token
 
 
-def _snapshot(bench, *, running=(), absent=(), restarted=None):
-    bench.step = "Read a complete report from the local Sentinel"
+def _pull(bench):
     # Send the header on stdin, as in PullSentinelReportJob. No report data
     # or headers go to a process argument, test message or file.
     result = subprocess.run(
-        ["docker", "exec", "-i", "coolify-sentinel", "curl", "-fsS", "--max-time", "4",
-         "-H", "@-", "http://127.0.0.1:8888/api/push-payload"],
+        ["docker", "exec", "-i", "coolify-sentinel", "curl", "-sS", "--max-time", "3",
+         "-w", "\\n%{http_code}", "-H", "@-", "http://127.0.0.1:8888/api/push-payload"],
         input="Authorization: " + _authorization(bench) + "\n", text=True, capture_output=True, timeout=6,
     )
-    check(result.returncode == 0, "Control failed. Sentinel could not supply a report")
-    report = json.loads(result.stdout)
+    body, _, code = result.stdout.rpartition("\n")
+    if result.returncode or not code.isdecimal():
+        return 0, None
+    if code != "200":
+        return int(code), None
+    try:
+        report = json.loads(body)
+    except ValueError:
+        return 200, None
+    return 200, report if isinstance(report, dict) and isinstance(report.get("payload"), dict) else None
+
+
+def _docker_report():
+    # Same five fields as tests/Support/LaravelGoLiveJobs/servers_containers.php:38,82.
+    # Include stopped containers and TCP proxies. Never send a partial list.
+    ids = docker("ps", "-aq", "--no-trunc").splitlines()
+    check(ids, "Control failed. Docker returned an empty server")
+    template = ('{"name":{{json .Name}},"state":{{json .State.Status}},'
+                '"health_status":{{if .State.Health}}{{json .State.Health.Status}}{{else}}null{{end}},'
+                '"restart_count":{{.RestartCount}},"labels":{{json .Config.Labels}}}')
+    lines = docker("container", "inspect", "-f", template, *ids).splitlines()
+    check(len(lines) == len(ids), "Control failed. Docker returned a partial report")
+    containers = [json.loads(line) for line in lines]
+    for row in containers:
+        row["name"] = row["name"].lstrip("/")
+        row["labels"] = row["labels"] or {}
+    return {"payload": {"containers": containers}}
+
+
+def _first_report(bench, route, deadline):
+    # A failed pull cannot update the heartbeat. StartSentinel has already
+    # reserved the next scheduled pull for 590 s.
+    try:
+        docker("exec", "coolify-sentinel", "sh", "-c", "test 1 = 1")
+        shell = "ok"
+    except subprocess.CalledProcessError:
+        shell = "unavailable"
+    try:
+        docker("exec", "coolify-sentinel", "curl", "--version")
+    except subprocess.CalledProcessError:
+        raise CheckFailed(f"Sentinel 3/3 first report. sh/test {shell}, curl unavailable") from None
+
+    def endpoint():
+        code, report = _pull(bench)
+        if code == 404:
+            image = docker("container", "inspect", "-f", "{{.Config.Image}}", "coolify-sentinel")
+            tag = "1.1.5" if image.endswith(":1.1.5") else "other"
+            bench.sentinel_source = f"Docker in Sentinel format (pull HTTP 404, tag {tag})"
+        elif report is not None:
+            bench.sentinel_source = "Sentinel pull"
+        else:
+            state, _ = _agent()
+            return f"Container {state}, sh/test {shell}, curl available, pull HTTP {code or 'unavailable'}"
+
+    _stage("3/3 report endpoint", deadline, endpoint)
+    label = f"Sentinel 3/3 first report via {bench.sentinel_source}, sh/test {shell}, curl ok"
+    before = bench.api("GET", route).get("sentinel_updated_at")
+    # Leave room for the initial 10 s pull before changing any resources.
+    # If it failed, send a fresh report by the same route the cases use.
+    def arrived():
+        stamp = bench.api("GET", route).get("sentinel_updated_at")
+        return bool(stamp and stamp != before)
+
+    if bench.sentinel_source == "Sentinel pull" and _within(min(15, deadline - time.monotonic()), arrived):
+        return
+    try:
+        report = _snapshot(bench)
+        _push(bench, report)
+        if arrived():
+            return
+        # Both APIs can round two heartbeats in the same second to one value.
+        time.sleep(1)
+        _push(bench, report)
+    except CheckFailed as error:
+        raise CheckFailed(f"{label}. {error}") from None
+    row = bench.api("GET", route)
+    check("sentinel_updated_at" in row, f"{label}. sentinel_updated_at absent from API")
+    check(row["sentinel_updated_at"], f"{label}. sentinel_updated_at empty after POST")
+    check(row["sentinel_updated_at"] != before, f"{label}. sentinel_updated_at unchanged after POST")
+
+
+def _snapshot(bench, *, running=(), absent=(), restarted=None):
+    bench.step = "Read a complete report via " + bench.sentinel_source
+    if bench.sentinel_source == "Sentinel pull":
+        code, report = _pull(bench)
+        check(report, f"Control failed. Sentinel pull returned HTTP {code or 'unavailable'} without a report")
+    else:
+        report = _docker_report()
     payload = report["payload"]
     containers = payload.get("containers")
     check((payload.get("snapshot") or {}).get("complete", True) and isinstance(containers, (list, dict)),
@@ -163,7 +277,7 @@ def test_PRPJ_20(bench):
     check(via_docker and same, "Control failed. Direct inspection did not restore the same running Redis")
     check(via_report and status == "running",
           f"Actual: Sentinel shows Redis {status}. Public port answers after report {via_report}, "
-          f"after direct inspection {via_docker}. The same Redis container stayed up")
+          f"after direct inspection {via_docker}. The same Redis container stayed up. {bench.sentinel_source}")
 
 
 def _pair(bench):
@@ -208,7 +322,7 @@ def test_PRPJ_21(bench):
           "Control failed. Expected only PostgreSQL to remain running")
     check(direct == reported == "exited",
           f"Actual: both Redis containers are gone. Direct inspection shows the control exited and the "
-          f"one sharing a number with PostgreSQL {direct}. Sentinel shows it {reported}")
+          f"one sharing a number with PostgreSQL {direct}. Sentinel shows it {reported}. {bench.sentinel_source}")
 
 
 def _one_restart(bench, limit):
@@ -257,7 +371,7 @@ def test_PRPJ_22(bench):
     status = _state(bench, site)
     check(up and restarts == count == 0 and not limited and status == "running",
           f"Actual: after the old report, replacement running {up}, Docker restarts {restarts}. "
-          f"Coolify shows {status}, restarts {count}, limit reached {limited}")
+          f"Coolify shows {status}, restarts {count}, limit reached {limited}. {bench.sentinel_source}")
 
 
 def _public_redis(port):
@@ -306,7 +420,7 @@ def test_PRPJ_23(bench):
     check(same and status == "running" and replies and proxy_present and recovered,
           f"Actual: same Redis still running {same}. Late report shows {status}, "
           f"proxy present {proxy_present}, public Redis replies {replies}. "
-          f"Running and reachable after the next current report {recovered}")
+          f"Running and reachable after the next current report {recovered}. {bench.sentinel_source}")
 
 
 def test_PRPJ_24(bench):
@@ -334,4 +448,4 @@ def test_PRPJ_24(bench):
           "Control failed. Could not compare both checks within the 30-second grace period")
     check(status == "degraded",
           f"Actual: {elapsed:.1f}s after reporting one restart, direct inspection showed degraded, "
-          f"Sentinel shows {status}. The control with no restart shows exited")
+          f"Sentinel shows {status}. The control with no restart shows exited. {bench.sentinel_source}")
