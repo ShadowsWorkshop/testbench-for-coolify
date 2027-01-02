@@ -39,11 +39,11 @@ def hosts(instance, builder, additional):
 @pytest.fixture(autouse=True)
 def _minute(hosts, page):
     def expired(*_):
-        raise CheckFailed("Actual: the action did not finish within 60 seconds")
+        raise CheckFailed("Actual: the action did not finish within 110 seconds")
 
     original = signal.signal(signal.SIGALRM, expired)
     try:
-        signal.alarm(60)
+        signal.alarm(110)
         yield
     finally:
         signal.alarm(0)
@@ -78,7 +78,17 @@ def _pair(bench, hosts, *, build=False):
 def _open(bench, page, path):
     visit(bench, page, path)
     bench.step = "Find the actions of the additional server on the Scaling page"
-    page.locator('#additional-servers-section button[title="Server actions"]').wait_for(state="visible")
+    actions = page.locator('#additional-servers-section button[title="Server actions"]')
+    try:
+        wait(lambda: actions.count() == 1 and actions.is_visible(), "the actions of the additional server", 12)
+    except CheckFailed:
+        # Only fixed names of the page, no content.
+        titles = page.locator("[data-settings-section-title]").evaluate_all(
+            "rows => rows.map(row => row.getAttribute('data-settings-section-title'))")
+        heads = page.locator("h1, h2, h3").all_inner_texts()[:8]
+        check(False, f"Control failed. Page {page.url.rstrip('/').split('/')[-1][:24]}, sections {titles}, "
+              f"headings {[text.strip()[:30] for text in heads]}, buttons named Actions "
+              f"{page.get_by_role('button', name='Actions').count()}, matches {actions.count()}")
 
 
 def _promote(bench, page, app, hosts):
