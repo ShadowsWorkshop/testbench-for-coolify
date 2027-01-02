@@ -22,10 +22,11 @@ def _removed(bench, line):
     flags = [_flag(bench, rows[kind][0]) for kind in rows]
     check(flags == [False, True], f"Control failed. Excluded from the status without and with the line {flags}")
 
-    for route, _ in rows.values():
+    for route, parts in rows.values():
         bench.step = "Save the Compose file without the line"
         bench.api("PATCH", route, 200, {"docker_compose_raw": encoded(_compose(marker))})
-        _restart(bench, route, *rows[next(k for k in rows if rows[k][0] == route)][1], settled=False)
+        # The status is saved after the first start has finished.
+        _restart(bench, route, *parts)
     policies = [inspect("worker-" + route.split("/")[1])["HostConfig"]["RestartPolicy"]["Name"]
                 for route, _ in rows.values()]
     check(policies == ["unless-stopped"] * 2, f"Control failed. Restart policies {policies}")
