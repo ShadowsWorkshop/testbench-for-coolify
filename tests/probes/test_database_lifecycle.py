@@ -61,9 +61,11 @@ def test_PRTE_10(bench):
 
     password = secrets.token_hex(16)
     username = "probe_operator"
-    route, container = _create(bench, "redis", redis_password=password, health_check_enabled=True,
-                               health_check_interval=2, health_check_timeout=2, health_check_retries=2,
-                               health_check_start_period=0)
+    route, container = _create(bench, "redis", redis_password=password)
+    bench.step = "Save short health check times before the first start"
+    bench.api("PATCH", route, 200, {"health_check_enabled": True, "health_check_interval": 2,
+                                    "health_check_timeout": 2, "health_check_retries": 2,
+                                    "health_check_start_period": 0})
     bench.step = "Start Redis with its original credentials"
     bench.api("POST", route + "/start", 200, {})
     old = observe(lambda: _running(container), "the initial Redis container", 33)
