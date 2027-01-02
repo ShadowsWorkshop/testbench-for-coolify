@@ -58,7 +58,7 @@ def test_PRPH_26(bench, page):
     bench.step = "Create a local GitHub App source and stop before registration"
     page.get_by_role("button", name="New source", exact=True).click(timeout=5000)
     page.get_by_role("menuitem", name="GitHub App", exact=True).click(timeout=5000)
-    page.locator("#name").filter(visible=True).fill(name(), timeout=5000)
+    page.get_by_label(re.compile(r"^\s*Name\s*\*?\s*$")).filter(visible=True).first.fill(name(), timeout=5000)
     page.get_by_role("button", name="Continue", exact=True).click(timeout=5000)
     page.get_by_text("Automated installation", exact=True).filter(visible=True).first.wait_for(timeout=8000)
     path = urlsplit(page.url).path
