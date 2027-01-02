@@ -318,54 +318,78 @@ def _served(app, original, changed):
             return {original: "original", changed: "new"}.get(reply.text, "other")
 
 
-@_bounded
-def test_PRSJ_82(bench):
+def test_PRSJ_82(bench, capsys):
     """Keep the original page when Coolify ends a waiting application deployment as failed."""
-    app, original = releases.prepare(bench, dockerfile=deployment.DOCKERFILE)
-    deployment.deploy(bench, app)
-    deployment.verify(bench, app, original)
-    changed = name()
-    deployment.set_marker(bench, app, changed)
-    seen = []
+    @_bounded
+    def run(bench):
+        signal.alarm(112)
+        app, original = releases.prepare(bench, dockerfile=deployment.DOCKERFILE)
+        deployment.deploy(bench, app)
+        deployment.verify(bench, app, original)
+        before = releases.live_release(bench, app)["Id"]
+        changed = name()
+        deployment.set_marker(bench, app, changed)
+        seen = []
 
-    def observe():
-        row = bench.api("GET", "deployments/" + job)
-        state = row["status"]
-        if state not in ("queued", "in_progress", "finished", "failed"):
-            state = "other"
-        # A worker can take the job between two reads. PHP sets in_progress
-        # without clearing the finish time written by startup.
-        if state == "in_progress" and row.get("finished_at"):
-            state = "in progress with end time"
-        if not seen or state != seen[-1]:
-            seen.append(state)
-        return state
+        def observe():
+            row = bench.api("GET", "deployments/" + job)
+            state = row["status"]
+            if state not in ("queued", "in_progress", "finished", "failed"):
+                state = "other"
+            # A worker can take the job between two reads. PHP sets in_progress
+            # without clearing the finish time written by startup.
+            if state == "in_progress" and row.get("finished_at"):
+                state = "in progress with end time"
+            if not seen or state != seen[-1]:
+                seen.append(state)
+            return state
 
-    with _waiting(bench, observe):
-        job = deployment.queue(bench, app)
-        time.sleep(1.2)
-        check(observe() in ("queued", "in_progress") and _served(app, original, changed) == "original",
-              "The new deployment did not wait with the old page online")
+        with _waiting(bench, observe):
+            job = deployment.queue(bench, app)
+            time.sleep(1.2)
+            check(observe() in ("queued", "in_progress") and _served(app, original, changed) == "original",
+                  "The new deployment did not wait with the old page online")
 
-    bench.step = "Watch the same deployment after the worker resumes and read the live page"
-    started = time.monotonic()
+        bench.step = "Watch the same deployment after the worker resumes and read the live page"
+        started = time.monotonic()
 
-    def settled():
-        state = observe()
-        # Give the queued job time to reach the worker even if boot has
-        # already returned a final result to the API.
-        if state == "finished" or (state == "failed" and time.monotonic() - started >= 18):
-            return _served(app, original, changed)
+        def settled():
+            state = observe()
+            # The worker may start the job after startup has marked it failed.
+            if state == "finished" or (state == "failed" and time.monotonic() - started >= 18):
+                return _served(app, original, changed)
 
-    try:
-        page = wait(settled, "one live page and a final deployment status", 43)
-    except CheckFailed:
-        page = _served(app, original, changed) or "no single page"
-        raise CheckFailed(f"Deployment stayed at {seen[-1]}, site serves {page}") from None
-    ended = "failed" in seen or "in progress with end time" in seen
-    expected = "original" if ended else "new"
-    check(page == expected and seen[-1] == ("failed" if ended else "finished"),
-          f"One deployment showed {' then '.join(seen)}, site serves the {page} page without a retry")
+        # Leave time to read each container even when the rollout never settles.
+        budget = min(43, max(1, int(signal.getitimer(signal.ITIMER_REAL)[0]) - 12))
+        try:
+            host_page = wait(settled, "one live page and a final deployment status", budget)
+        except CheckFailed:
+            observe()
+            host_page = _served(app, original, changed)
+
+        bench.step = "Count live application containers and check each page"
+        pages = []
+        for cid in releases.release_ids(app):
+            row = inspect(cid)
+            if not row or not row["State"]["Running"] or row["State"]["Restarting"]:
+                continue
+            # Read each fixture on its own loopback even if its proxy network is gone.
+            body = releases.in_container(row, "python", "-c",
+                                         "from urllib.request import urlopen\n"
+                                         "print(urlopen('http://127.0.0.1:8080/', timeout=2).read().decode())")
+            page = {original: "original", changed: "new", None: "no HTTP reply"}.get(body, "other")
+            pages.append(("old" if row["Id"] == before else "replacement", page))
+        detail = f"running={len(pages)}, " + (", ".join(f"{part} serves {page}" for part, page in sorted(pages))
+                                              or "no live page")
+        detail += f", host check {host_page or 'no single reply'}, deployment {' then '.join(seen)}"
+        with capsys.disabled():
+            print("PRSJ-82 " + detail, flush=True)
+        ended = "failed" in seen or "in progress with end time" in seen
+        expected = "original" if ended else "new"
+        check(len(pages) == 1 and pages[0][1] == host_page == expected
+              and seen[-1] == ("failed" if ended else "finished"), detail)
+
+    run(bench)
 
 
 def _database_result(uuid):
