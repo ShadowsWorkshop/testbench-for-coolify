@@ -92,3 +92,34 @@ def test_PRPH_18(bench, git_http, tmp_path):
     good = ("with path", "host only")
     check(git == part == good, f"Actual: Git Compose URL {git[0]}, SERVICE_FQDN {git[1]}. "
           f"Service URL {part[0]}, SERVICE_FQDN {part[1]}")
+
+
+def test_PRPH_25(bench, git_http, tmp_path):
+    """Give a new Git Compose application its generated URL in the first and the second deployment."""
+    # application.go:234-265 adds the domain, then :440-447 and :308-318 empty the variables without one.
+    kinds = {"path": "/console", "plain": '""'}
+    result, apps = {}, {}
+    for kind, value in kinds.items():
+        bench.step = "Publish a Compose file that asks for a generated URL"
+        repo = Repository(git_http, tmp_path / kind)
+        repo.publish({COMPOSE: "services:\n" + web(f"""    environment:
+      SERVICE_URL_WEB: {value}
+      PUBLIC_URL: ${{SERVICE_URL_WEB}}
+      PUBLIC_HOST: ${{SERVICE_FQDN_WEB}}
+""")})
+        # Keep the default of autogenerate_domain: a new application gets a domain.
+        apps[kind] = register(bench, repo, autogenerate_domain=True)
+
+    for turn in ("first", "second"):
+        jobs = {kind: queue(bench, app) for kind, app in apps.items()}
+        for kind, app in apps.items():
+            bench.step = f"Read the {turn} deployment"
+            wait(lambda: bench.api("GET", f"deployments/{jobs[kind]}")["status"] == "finished", "a finished deployment", 60)
+            ids = docker_checked("Actual: could not list the container", "ps", "-q", "--filter", f"name={app}",
+                                 "--filter", "label=com.docker.compose.service=web").splitlines()
+            check(len(ids) == 1, "Control failed. Expected one running container")
+            domains = "domain" if bench.api("GET", f"applications/{app}").get("docker_compose_domains") else "no domain"
+            result[kind, turn] = (*_kind(inspect(ids[0])), domains)
+    good = {"path": ("with path", "host only", "domain"), "plain": ("without path", "host only", "domain")}
+    check(all(result[kind, turn] == good[kind] for kind, turn in result),
+          "Actual: " + ". ".join(f"{kind} {turn}: URL {row[0]}, host {row[1]}, {row[2]}" for (kind, turn), row in result.items()))
