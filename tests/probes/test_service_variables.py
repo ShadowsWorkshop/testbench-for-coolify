@@ -123,3 +123,68 @@ def test_PRPH_25(bench, git_http, tmp_path):
     good = {"path": ("with path", "host only", "domain"), "plain": ("without path", "host only", "domain")}
     check(all(result[kind, turn] == good[kind] for kind, turn in result),
           "Actual: " + ". ".join(f"{kind} {turn}: URL {row[0]}, host {row[1]}, {row[2]}" for (kind, turn), row in result.items()))
+
+
+def _values(bench, app, job, service, turn):
+    bench.step = f"Read the {turn} in the running container"
+    wait(lambda: bench.api("GET", f"deployments/{job}")["status"] == "finished", "a finished deployment", 60)
+    ids = docker_checked("Actual: could not list the container", "ps", "-q", "--filter", f"name={app}",
+                         "--filter", f"label=com.docker.compose.service={service}").splitlines()
+    check(len(ids) == 1, "Control failed. Expected one running container")
+    part = inspect(ids[0])
+    password = read_env(part, "PUBLIC_PASSWORD") or ""
+    saved = {row["key"]: row.get("real_value") or row.get("value") or ""
+             for row in bench.api("GET", f"applications/{app}/envs") if not row.get("is_preview")}
+    stored = (saved.get("SERVICE_PASSWORD_" + service.upper()) or "").strip("'")
+    return (*_kind(part), "empty" if not password else "saved" if password == stored else "set")
+
+
+def _generated(service):
+    key = service.upper()
+    return f"""    environment:
+      SERVICE_URL_{key}: /console
+      PUBLIC_URL: ${{SERVICE_URL_{key}}}
+      PUBLIC_HOST: ${{SERVICE_FQDN_{key}}}
+      PUBLIC_PASSWORD: ${{SERVICE_PASSWORD_{key}}}
+"""
+
+
+def test_PRPH_31(bench, git_http, tmp_path):
+    """Give generated values to a Compose service that arrives with a new commit."""
+    # deploy/compose.go loads the new file, reads the variables (validateEnvironmentVariableKeys),
+    # then parseComposeFile makes the new ones and saveRuntimeEnvironment writes the .env file.
+    repo = Repository(git_http, tmp_path / "checkout")
+    first = "services:\n" + web(_generated("web"))
+    repo.publish({COMPOSE: first})
+    app = register(bench, repo, autogenerate_domain=True)
+    bench.step = "Wait until Coolify has read the first Compose file"
+    wait(lambda: bench.api("GET", f"applications/{app}").get("docker_compose_domains"), "the first domain", 30)
+    good = ("with path", "host only")
+    base = _values(bench, app, queue(bench, app), "web", "first release")
+    check(base[:2] == good and base[2] != "empty", f"Control failed. Values of the first release {base}")
+
+    bench.step = "Add a second service in a new commit"
+    second = web(_generated("api"), service="api")
+    repo.publish({COMPOSE: first.rstrip("\n") + "\n" + second})
+    added = _values(bench, app, queue(bench, app), "api", "release with the new service")
+    again = _values(bench, app, queue(bench, app), "api", "same release again")
+    check(added[:2] == again[:2] == good and "empty" not in added + again,
+          f"Actual: new service in its first deployment: URL {added[0]}, host {added[1]}, password {added[2]}. "
+          f"Second deployment: URL {again[0]}, host {again[1]}, password {again[2]}")
+
+
+def test_PRPH_32(bench, git_http, tmp_path):
+    """Give generated values to a Git Compose application that is deployed at once."""
+    repo = Repository(git_http, tmp_path / "checkout")
+    repo.publish({COMPOSE: "services:\n" + web(_generated("web"))})
+    app = register(bench, repo, autogenerate_domain=True, instant_deploy=True)
+    bench.step = "Find the deployment of the new application"
+    job = wait(lambda: next((row["deployment_uuid"] for row in
+                             bench.api("GET", f"deployments/applications/{app}")["deployments"]), None),
+               "the first deployment", 20)
+    first = _values(bench, app, job, "web", "first release")
+    again = _values(bench, app, queue(bench, app), "web", "second release")
+    good = ("with path", "host only")
+    check(first[:2] == again[:2] == good and "empty" not in first + again,
+          f"Actual: first deployment: URL {first[0]}, host {first[1]}, password {first[2]}. "
+          f"Second deployment: URL {again[0]}, host {again[1]}, password {again[2]}")
