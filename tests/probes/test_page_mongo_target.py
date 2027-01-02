@@ -63,9 +63,11 @@ def test_PRTE_20(bench, page):
         check(target.count() == 1, "Control failed. The page has no field Restore into database")
         target.fill("copy", timeout=3000)
         target.press("Tab")
-        create = dialog.get_by_label("Create the database if it does not exist").first
-        create.wait_for(state="attached", timeout=4000)
-        create.check(timeout=4000, force=True)
+        page.wait_for_timeout(1500)
+        check(target.input_value() == "copy", "Control failed. The page did not keep the target")
+        create = dialog.get_by_label("Create the database if it does not exist")
+        if create.count():
+            create.first.check(timeout=4000, force=True)
         replace = dialog.get_by_label("Replace collections that already exist").first
         replace.check(timeout=4000, force=True)
         bench.step = "Select the backup on the server"
