@@ -82,7 +82,7 @@ def _post(client, path, page, payload, *, livewire=False, form=False):
 
 def _livewire(client, page, component, method, *, updates=None, args=()):
     snapshot = page.snapshots.get(component)
-    check(snapshot, "Actual: the dashboard did not show the required team form")
+    check(snapshot, f"Actual: the dashboard did not show the form {component}, only {sorted(page.snapshots)}")
     _post(client, "/livewire/update", page, {"_token": page.csrf, "components": [{
         "snapshot": snapshot, "updates": updates or {},
         "calls": [{"path": "", "method": method, "params": list(args)}],
@@ -163,6 +163,8 @@ def test_PRPH_07(bench):
     email = name() + "@example.invalid"
     with httpx.Client(base_url=BASE, timeout=5, trust_env=False) as owner:
         bench.step = "Sign in as the owner and open the first team"
+        # The first-run setup is not part of this test.
+        _sql("UPDATE teams SET show_boarding=FALSE WHERE id=0 RETURNING id")
         login = _Page(owner.get("/login"))
         _post(owner, "/login", login, {"email": EMAIL, "password": os.environ["BENCH_PASSWORD"],
                                       "_token": login.csrf}, form=True)
