@@ -73,7 +73,10 @@ def _visit(page, path, deadline, *, php, navigation_ms):
         if response is None or response.status != 200:
             return {f"HTTP-{response.status}" if response else "no-response"} | errors, []
         if urlsplit(page.url).path.rstrip("/") != path.rstrip("/"):
-            return {"redirect"} | errors, []
+            went = re.sub(r"[a-z0-9]{20,}", "[id]", urlsplit(page.url).path)
+            again = page.goto(path, wait_until="domcontentloaded", timeout=timeout)
+            same = urlsplit(page.url).path.rstrip("/") == path.rstrip("/")
+            return {f"redirect to {went}, second try {'opens' if same and again and again.status == 200 else 'fails'}"} | errors, []
         try:
             page.wait_for_function("() => document.querySelector('main')?.innerText.trim().length > 0",
                                    timeout=min(timeout, 750))
