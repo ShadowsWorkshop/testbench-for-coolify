@@ -3,6 +3,7 @@
 import os
 import re
 import signal
+from time import sleep
 
 import pytest
 
@@ -120,10 +121,11 @@ def test_PRCR_25(bench):
     bench.step = "Check the active container and the removed name after undoing the rename"
     current = bench.api("GET", _part(bench, route, "web"))
     former = bench.api("GET", site)
-    if current.get("fqdn") != url and former.get("fqdn") == url:
-        check(routed(), "The domain stayed on the removed name and no longer serves the running website")
-    check(current.get("fqdn") == url, "Undoing the rename lost the domain of the running container")
-    wait(routed, "the original domain to serve the replacement container", 15)
+    owners = [part["name"] for part in (current, former) if part.get("fqdn") == url]
+    check(owners, "Undoing the rename removed the domain from both names")
+    sleep(8)  # For a moment, the proxy can still use the address of the removed container.
+    check(routed(), f"The domain belongs to {owners} and does not serve the running container web")
+    check(owners == ["web"], f"The domain belongs to {owners}, not to the running container web")
 
 
 def _delete_worker(bench, page, where, route):
