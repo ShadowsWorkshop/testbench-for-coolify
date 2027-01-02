@@ -74,8 +74,9 @@ def registry(instance, request):
         with second._builder(instance, builder), TemporaryDirectory() as folder:
             user, password = name(), secrets.token_urlsafe(24)
             auth = Path(folder) / "htpasswd"
-            entry = run("docker", "run", "--rm", "-i", "httpd:2.4.66-alpine", "htpasswd", "-niB", user,
-                        data=password + "\n", failure="Could not prepare the registry fixture")
+            # Same call as test_running_upkeep._seed_registry, which works.
+            entry = run("docker", "run", "--rm", "httpd:2.4.66-alpine", "htpasswd", "-nbB", user, password,
+                        failure="Could not prepare the registry fixture")
             auth.write_text(entry + "\n")
             docker("cp", str(auth), box + ":/tmp/htpasswd")
             private = second._inside(
