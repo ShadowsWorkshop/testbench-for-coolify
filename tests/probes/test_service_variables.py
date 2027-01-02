@@ -51,14 +51,24 @@ def _runtime(bench, app, deployment, service, deadline):
         raise CheckFailed(message if message.startswith("Actual:") else f"Actual: {message}") from None
 
 
-def _public_host(container, kind):
-    try:
-        url = urlsplit(read_env(container, "PUBLIC_URL") or "")
-        valid = url.scheme in {"http", "https"} and bool(url.hostname) and url.path == "/console"
-    except ValueError:
-        valid = False
-    check(valid, f"Actual: the {kind} container did not receive a generated URL with the console path")
-    return url.hostname
+def _kind(container):
+    """Describe both values without the generated name."""
+    raw, name_value = read_env(container, "PUBLIC_URL") or "", read_env(container, "PUBLIC_HOST") or ""
+    url = urlsplit(raw)
+    if not url.hostname:
+        address = "empty" if not raw else "only the path" if raw == "/console" else "no host"
+    else:
+        address = "with path" if url.path == "/console" else "without path" if url.path in ("", "/") else "other path"
+    bare = url.hostname or ""
+    if not name_value:
+        host_value = "empty"
+    elif bare and name_value == bare:
+        host_value = "host only"
+    elif name_value.endswith("/console"):
+        host_value = "host and path"
+    else:
+        host_value = "other"
+    return address, host_value
 
 
 def test_PRPH_18(bench, git_http, tmp_path):
@@ -77,13 +87,8 @@ def test_PRPH_18(bench, git_http, tmp_path):
     service = _start_service(bench, compose)
     git_part, service_part = _runtime(bench, app, deployment, service, deadline)
 
-    bench.step = "Check the URL path and hostname in the Git Compose control"
-    git_host = _public_host(git_part, "Git Compose")
-    check(read_env(git_part, "PUBLIC_HOST") == git_host,
-          "Actual: the Git Compose control did not receive the bare hostname")
-
-    bench.step = "Compare the service's generated hostname with its URL"
-    host_name = _public_host(service_part, "service")
-    actual = read_env(service_part, "PUBLIC_HOST")
-    check(actual == host_name, "Actual: the generated service hostname includes the console path"
-          if actual == host_name + "/console" else "Actual: the service did not receive the bare hostname")
+    bench.step = "Compare the generated URL and host name of both kinds"
+    git, part = _kind(git_part), _kind(service_part)
+    good = ("with path", "host only")
+    check(git == part == good, f"Actual: Git Compose URL {git[0]}, SERVICE_FQDN {git[1]}. "
+          f"Service URL {part[0]}, SERVICE_FQDN {part[1]}")
