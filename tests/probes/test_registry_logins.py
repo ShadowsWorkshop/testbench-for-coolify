@@ -5,8 +5,10 @@ can reach the same private registry. The build test also uses the ordinary
 test registry for its output, so a push cannot hide a missing base image.
 """
 
+import re
 import secrets
 import signal
+import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -73,21 +75,25 @@ def registry(instance, request):
         second._validate(instance, builder, True)
         with second._builder(instance, builder), TemporaryDirectory() as folder:
             user, password = name(), secrets.token_urlsafe(24)
-            auth = Path(folder) / "htpasswd"
             # Same call as test_running_upkeep._seed_registry, which works.
             entry = run("docker", "run", "--rm", "httpd:2.4.66-alpine", "htpasswd", "-nbB", user, password,
                         failure="Could not prepare the registry fixture")
-            auth.write_text(entry + "\n")
-            docker("cp", str(auth), box + ":/tmp/htpasswd")
+            # Write it inside the host. A copy into its rootfs can be hidden by a mount.
+            run("docker", "exec", "-i", box, "sh", "-c", "cat > /root/registry-users && test -s /root/registry-users",
+                data=entry + "\n", failure="Could not save the registry fixture on the second host")
             private = second._inside(
-                "run", "-d", "-p", "18501:5000", "-v", "/tmp/htpasswd:/auth/htpasswd:ro",
+                "run", "-d", "-p", "18501:5000", "-v", "/root/registry-users:/auth/htpasswd:ro",
                 "-e", "REGISTRY_AUTH=htpasswd", "-e", "REGISTRY_AUTH_HTPASSWD_REALM=Testbench",
                 "-e", "REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd", "registry:2.8.3")
             upkeep._status(PRIVATE, 401, "/v2/", header="www-authenticate", port=18501)
             config = Path(folder) / "docker"
             config.mkdir()
-            run("docker", "--config", str(config), "login", PRIVATE, "--username", user, "--password-stdin",
-                data=password + "\n", failure="Could not prepare the publisher login")
+            login = subprocess.run(["docker", "--config", str(config), "login", PRIVATE, "--username", user,
+                                    "--password-stdin"], input=password + "\n", text=True, timeout=30,
+                                   capture_output=True)
+            # Report only the HTTP status or a fixed word, no other text.
+            found = re.findall(r"\b[45]\d\d\b|unauthorized|refused|timeout|EOF|HTTPS|credentials", login.stderr)
+            check(login.returncode == 0, f"Could not prepare the publisher login. Reason {sorted(set(found))[:5]}")
             instance.step = "Save and check the registry login on both servers"
             with _login(instance, primary, user, password), _login(instance, builder, user, password):
                 yield str(config), private, builder
