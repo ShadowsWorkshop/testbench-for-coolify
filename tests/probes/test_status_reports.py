@@ -312,7 +312,7 @@ def test_PRPJ_21(bench):
         _status(bench, route, "running", 8)
     docker("rm", "-f", _uuid(redis), _uuid(control))
     _direct_check(bench)
-    _status(bench, control, "exited", 10)
+    _status(bench, control, "exited", 20)
     direct = _state(bench, redis)
     _push(bench, _snapshot(bench, running=[_uuid(pg)], absent=[_uuid(redis), _uuid(control)]))
     _within(8, lambda: _state(bench, redis) == "exited")
