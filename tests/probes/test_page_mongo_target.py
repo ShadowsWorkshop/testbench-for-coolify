@@ -1,6 +1,7 @@
 """Check the restore target of a MongoDB backup in the dashboard."""
 
 from pathlib import Path
+import subprocess
 
 import pytest
 
@@ -15,7 +16,7 @@ LOGIN = '-u "$MONGO_INITDB_ROOT_USERNAME" -p "$MONGO_INITDB_ROOT_PASSWORD" --aut
 
 def _mongo(container, database, script):
     return docker("exec", container, "sh", "-c",
-                  f'mongosh {LOGIN} --quiet "$1" --eval "$2"', "sh", database, script).strip()
+                  f'mongosh --host "$(hostname -i)" {LOGIN} --quiet "$1" --eval "$2"', "sh", database, script).strip()
 
 
 def _marker(container, database):
@@ -35,6 +36,14 @@ def test_PRTE_20(bench, page):
         "name": name(), "image": MONGO, "mongo_initdb_database": "shop"})["uuid"]
     bench.api("POST", f"databases/{uuid}/start", 200, {})
     wait(lambda: bench.api("GET", f"databases/{uuid}")["status"].startswith("running"), "the running MongoDB", 60)
+
+    def ready():
+        try:
+            return _mongo(uuid, "admin", "print(db.runCommand({ping: 1}).ok)").endswith("1")
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            return False
+
+    wait(ready, "a MongoDB login", 40)
     bench.step = "Save a backup of the database shop, then change its row"
     _mongo(uuid, "shop", "db.probe.insertOne({_id: 1, marker: 'backup'})")
     docker("exec", uuid, "sh", "-c", f"mongodump {LOGIN} --db shop --archive=/tmp/probe.gz --gzip")
