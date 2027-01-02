@@ -176,7 +176,7 @@ def test_PRPF_93(bench):
 }
 """
     with repository(bench, {"index.html": "fixture"}) as url:
-        route = from_repo(bench, url, "static", 80, static_image=NGINX)
+        route = from_repo(bench, url, "static", 80, static_image="nginx:alpine")
         app = route.split("/")[1]
         bench.api("PATCH", route, 200, HEALTH | {"custom_nginx_configuration": encoded(config)})
         check(_deploy(bench, app, deadline)["status"] == "finished", "The default-port control deployment failed")
