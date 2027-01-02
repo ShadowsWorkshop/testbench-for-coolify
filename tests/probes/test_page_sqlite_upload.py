@@ -8,9 +8,10 @@ import re
 import sqlite3
 from uuid import uuid4
 
+from playwright.sync_api import TimeoutError as BrowserTimeout
+
 from ..bench import check, docker, name, open_screen, wait
 from ..running import host
-from .test_image_reports import REPO, fixture_registry, run
 from .test_page_team_roles import dismiss_release
 
 SQLITE_IMAGE = "peakimages/sqlite:3.55.0-v0.4.0"
@@ -102,19 +103,26 @@ def test_PRTE_14(bench, page):
         {"name": "app.db.gz", "mimeType": "application/gzip", "buffer": _payload()})
     restore = dialog.get_by_role("button", name="Restore from file", exact=True).filter(visible=True).first
     restore.wait_for(timeout=15000)
-    page.wait_for_timeout(1500)
-    bench.step = "Confirm the restore"
-    restore.click(timeout=4000)
-    confirm = page.get_by_role("dialog").filter(has_text="Restore Database from File?", visible=True).last
-    confirm.wait_for(timeout=5000)
+    page.wait_for_load_state("networkidle", timeout=10000)
+    bench.step = "Open the confirmation of the restore"
+    confirm = page.get_by_role("dialog", name="Restore Database from File?", exact=True).filter(visible=True).last
     for _ in range(3):
-        if not confirm.is_visible():
+        page.wait_for_timeout(1000)
+        restore.click(timeout=4000)
+        try:
+            confirm.wait_for(timeout=3000)
             break
-        password = confirm.locator('input[type="password"]').filter(visible=True)
-        if password.count():
-            password.first.fill(os.environ["BENCH_PASSWORD"])
-        confirm.get_by_role("button", name=re.compile(r"^(Continue|Confirm)$")).filter(visible=True).last.click(timeout=4000)
-        page.wait_for_timeout(1500)
+        except BrowserTimeout:
+            continue
+    check(confirm.count() > 0, "Control failed. The confirmation of the restore did not open")
+    bench.step = "Enter the confirmation text and the password"
+    confirm.locator('input[type="text"]:not([readonly])').filter(visible=True).first.fill("Confirm Deletion", timeout=3000)
+    button = confirm.get_by_role("button", name=re.compile(r"^(Continue|Confirm)$")).filter(visible=True).last
+    needs_password = button.inner_text().strip() == "Continue"
+    button.click(timeout=4000)
+    if needs_password:
+        confirm.locator('input[type="password"]').filter(visible=True).first.fill(os.environ["BENCH_PASSWORD"], timeout=4000)
+        confirm.get_by_role("button", name="Confirm", exact=True).filter(visible=True).last.click(timeout=4000)
     bench.step = "Read the restore output and the database row"
     refused = page.get_by_text(re.compile("Permission denied")).filter(visible=True)
     for _ in range(25):
@@ -127,13 +135,10 @@ def test_PRTE_14(bench, page):
 
 def test_PRTE_15(bench):
     """Restore an uploaded backup into the SQLite file named in the backup."""
-    fixture_registry(bench)
-    image = REPO + ":" + name()
-    bench.step = "Build a SQLite image that runs as root"
-    run("docker", "build", "-t", image, "-", data=f"FROM {SQLITE_IMAGE}\nUSER root\n", timeout=60,
-        failure="Could not build the SQLite fixture image")
-    run("docker", "push", image, failure="Could not push the SQLite fixture image")
-    route, uuid, _ = _start(bench, ["first.db", "second.db"], image)
+    route, uuid, _ = _start(bench, ["first.db", "second.db"])
+    bench.step = "Make uploaded backups readable in the container, so that the restore can run"
+    docker("exec", "-d", "-u", "root", uuid, "timeout", "60", "sh", "-c",
+           "while true; do chmod a+r /tmp/restore_* 2>/dev/null; done")
     bench.step = "Restore a backup that is named for the second file"
     status, output = _import(bench, route, _upload(bench, route, "sqlite-backup-second.db-1767350000.gz"))
     check(status == "finished", f"Control failed. The restore ended as {status}: {output}")
